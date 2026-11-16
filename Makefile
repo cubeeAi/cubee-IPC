@@ -4,6 +4,7 @@ help:
 	@echo 'build-go        Build the host-side Go application'
 	@echo 'build-media     Build the C stub backend'
 	@echo 'build-go-arm    Cross-compile the Go application for Linux ARMv7'
+	@echo 'prepare-inventory Write MAIN metadata and separate executable checksums (no OTA)'
 	@echo 'build-media-arm CROSS_COMPILE=/path/to/prefix- MPP_ROOT=/matching/SDK/source'
 
 build-go:
@@ -23,6 +24,8 @@ build-media-arm:
 	@test -n "$(MPP_ROOT)" || { echo 'Set MPP_ROOT to matching SDK smp/a7_linux/source'; exit 1; }
 	cmake -S media -B build/media-armv7 -DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/hi3516cv610-toolchain.cmake -DCUBEE_CROSS_COMPILE=$(CROSS_COMPILE) -DCUBEE_MEDIA_BACKEND=hi3516 -DCUBEE_MPP_ROOT=$(MPP_ROOT)
 	cmake --build build/media-armv7
+	mkdir -p build/armv7
+	$(CROSS_COMPILE)strip -o build/armv7/cubee-media build/media-armv7/cubee-media
 
 .PHONY: build-memory-guard build-memory-guard-arm
 
@@ -44,3 +47,8 @@ build-file-receiver-arm:
 	@test -n "$(CROSS_COMPILE)" || { echo 'Set CROSS_COMPILE to the SDK compiler prefix'; exit 1; }
 	mkdir -p build/armv7
 	$(CROSS_COMPILE)gcc -std=c11 -Os -Wall -Wextra -Werror -o build/armv7/cubee-file-receiver tools/board-file-receiver/main.c
+
+.PHONY: prepare-inventory
+
+prepare-inventory:
+	python3 scripts/prepare-installed-inventory.py --go-binary build/armv7/cubee-ipc --media-binary build/armv7/cubee-media --output-directory build/install-metadata

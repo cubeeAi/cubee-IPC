@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -21,18 +22,30 @@ func main() {
 	probe := flag.Bool("probe-mqtt", false, "verify MQTT TLS, subscriptions and getConfig, then exit without telemetry or media")
 	hold := flag.Duration("probe-hold", 0, "observe the diagnostic MQTT connection after getConfig, up to 10m")
 	probeMedia := flag.Bool("probe-media", false, "verify real C/Go capture and requested IDR without platform connections")
+	probeBoot := flag.Bool("probe-boot", false, "read actual OS boot UUID and supported reset evidence without network or media")
 	flag.Parse()
 	modes := 0
-	for _, selected := range []bool{*connect, *probe, *probeMedia} {
+	for _, selected := range []bool{*connect, *probe, *probeMedia, *probeBoot} {
 		if selected {
 			modes++
 		}
 	}
 	if modes > 1 || *hold < 0 || *hold > device.MaxProbeHold || *hold != 0 && !*probe {
-		fmt.Fprintln(os.Stderr, "choose --connect, --probe-mqtt or --probe-media; --probe-hold requires --probe-mqtt and must be within 0..10m")
+		fmt.Fprintln(os.Stderr, "choose --connect, --probe-mqtt, --probe-media or --probe-boot; --probe-hold requires --probe-mqtt and must be within 0..10m")
 		os.Exit(2)
 	}
 
+	if *probeBoot {
+		info, err := device.InspectBoot()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "boot diagnostic:", err)
+			os.Exit(1)
+		}
+		if err = json.NewEncoder(os.Stdout).Encode(info); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	cfg, err := config.Load(*path)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "configuration:", err)

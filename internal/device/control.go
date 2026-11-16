@@ -37,7 +37,7 @@ type controller struct {
 	id           string
 	topics       cubee.Topics
 	inventory    Inventory
-	bootID       string
+	bootInfo     BootInformation
 	interval     time.Duration
 	request      *configRequest
 	pending      []queuedReport
@@ -78,11 +78,11 @@ func Run(ctx context.Context, cfg config.Config) error {
 	if err != nil {
 		return err
 	}
-	bootID, err := readBootID()
+	bootInfo, err := InspectBoot()
 	if err != nil {
 		return err
 	}
-	if _, err := inv.telemetry(bootID, time.Now()); err != nil {
+	if _, err := inv.telemetry(bootInfo, time.Now()); err != nil {
 		return err
 	}
 	options, err := connectionOptions(cfg)
@@ -96,7 +96,7 @@ func Run(ctx context.Context, cfg config.Config) error {
 	}
 	check.Close()
 	c := controller{id: cfg.DeviceID, topics: cubee.DeviceTopics(cfg.DeviceID), inventory: inv,
-		bootID: bootID, interval: 60 * time.Second, ackCache: make(map[string][]byte)}
+		bootInfo: bootInfo, interval: 60 * time.Second, ackCache: make(map[string][]byte)}
 	if cfg.Media.Executable != "" {
 		c.live, err = newLiveCoordinator(ctx, cfg)
 		if err != nil {
@@ -252,7 +252,7 @@ func (c *controller) session(ctx context.Context, client mqtt.Client) error {
 				}
 			}
 		case <-full.C:
-			data, err := c.inventory.telemetry(c.bootID, time.Now())
+			data, err := c.inventory.telemetry(c.bootInfo, time.Now())
 			if err == nil && c.live != nil {
 				data, err = c.live.withStatus(data)
 			}

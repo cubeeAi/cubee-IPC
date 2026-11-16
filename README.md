@@ -12,6 +12,8 @@
 
 Linux/MMZ 固定方案、原配置备份与回退步骤见 [内存布局](docs/memory-layout-20261116.md)。当前保持开发进程在线挂测；应用自启动、持久网络和可靠校时仍待后续部署，不把本轮连续运行当作掉电自动恢复。
 
+版本与型号规范：单一 MAIN / FIRMWARE，当前 VERSION=0.1.0，型号 CB-CAM-001 / 芯片 Hi3516CV610；当前安装和启动原因识别边界见 [版本上报记录](docs/version-reporting-20261116.md)。OTA 当前不做。
+
 ## 目录
 
 ```text
@@ -53,6 +55,6 @@ make build-go-arm
 make build-media-arm CROSS_COMPILE=/path/to/arm-v01c02-linux-musleabi- MPP_ROOT=/matching/SDK/smp/a7_linux/source
 ```
 
-Go/C 主机、ARMv7 和真实媒体构建已验证。默认只读取配置；--connect 要求设备密钥环境变量及描述实际安装产物的清单，配置 media.executable 后启用真实媒体控制。--probe-mqtt / --probe-hold 验证 TLS、订阅和 getConfig；--probe-media 只验证真实 C/Go 取帧和 IDR，三个运行入口互斥。未配置真实媒体执行器时控制明确拒绝，不伪造硬件状态。依赖与许可见 [THIRD_PARTY.md](THIRD_PARTY.md)。
+Go/C 主机、ARMv7 和真实媒体构建已验证。默认只读取配置；--connect 要求设备密钥环境变量及描述实际安装产物的清单，配置 media.executable 后启用真实媒体控制。--probe-mqtt / --probe-hold 验证 TLS、订阅和 getConfig；--probe-media 只验证真实 C/Go 取帧和 IDR，网络/媒体运行入口与 --probe-boot 互斥。未配置真实媒体执行器时控制明确拒绝，不伪造硬件状态。依赖与许可见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
 一年排期见 [docs/roadmap.md](docs/roadmap.md)，详细接口见 [docs/interfaces.md](docs/interfaces.md)，后续开发顺序见 [docs/development.md](docs/development.md)，长期编码规则见 [AGENTS.md](AGENTS.md)。

@@ -77,3 +77,8 @@ SDK/工具与所有产物仍在忽略目录。本次普通应用文件部署使�
 挂测不自动停止/重启应用，不等于物理内存隔离。内存布局已持久，开发应用、网络和校时尚未做掉电自启动。用户已明确“本地提交完，今天任务完成”；本次只创建本地 Git 提交，不推送或新建远程仓库。
 
 最终证据：live-2-complete-evidence.json、live-2-final-control.json、live-2-stopped.json、policy0-media-final.json、persistent-media-3-final.json、live-3-online-check.json、soak-monitor-working.json，均在 build/live-bringup-20261116/。历史失败和阶段记录保留。
+
+
+## 按用户新规范修正版本上报
+
+用户随后要求统一 MAIN / FIRMWARE、纯三段版本 0.1.0、型号 CB-CAM-001 / 芯片 Hi3516CV610，并补充实际 bootReason。已获准仅切换主控后上线，新 PID=4852，内核 bootId 不变，当前原因 UNKNOWN。原 PID 1158 的挂测记录保留，新进程继续挂测。未做 OTA，也未再次重启板卡。最新安装路径、摘要对象及识别限制以 [版本与部署记录](version-reporting-20261116.md) 为准。

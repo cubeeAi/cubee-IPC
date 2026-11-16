@@ -27,20 +27,17 @@ type Module struct {
 }
 
 // Inventory is trusted installation metadata, not desired hardware state.
-// It must describe every installed managed module with its actual version.
+// Modules are independently released upgrade objects, not executable processes.
 type Inventory struct {
 	Hardware Hardware `json:"hardware"`
 	Modules  []Module `json:"modules"`
 }
-type boot struct {
-	ID string `json:"bootId"`
-}
 type versionInfo struct {
-	SchemaVersion int      `json:"schemaVersion"`
-	Hardware      Hardware `json:"hardware"`
-	Boot          boot     `json:"boot"`
-	Modules       []Module `json:"modules"`
-	ReportedAt    string   `json:"reportedAt"`
+	SchemaVersion int             `json:"schemaVersion"`
+	Hardware      Hardware        `json:"hardware"`
+	Boot          BootInformation `json:"boot"`
+	Modules       []Module        `json:"modules"`
+	ReportedAt    string          `json:"reportedAt"`
 }
 
 func textValid(s string, max int, required bool) bool {
@@ -132,6 +129,9 @@ func loadInventory(path string) (Inventory, error) {
 	}
 	seen := make(map[string]bool)
 	for _, m := range inv.Modules {
+		if m.ArtifactType == "FIRMWARE" && (m.Code != "MAIN" || strings.ContainsAny(m.Version, "-+")) {
+			return Inventory{}, errors.New("application firmware requires MAIN and a numeric MAJOR.MINOR.PATCH version")
+		}
 		validType := m.ArtifactType == "FIRMWARE" || m.ArtifactType == "MODEL" || m.ArtifactType == "RESOURCE" ||
 			m.ArtifactType == "CONFIG" || m.ArtifactType == "FACTORY_IMAGE" || m.ArtifactType == "CREDENTIAL"
 		if !textValid(m.Code, 50, true) || !textValid(m.Version, 100, true) || !semver(m.Version) ||
@@ -156,26 +156,15 @@ func loadInventory(path string) (Inventory, error) {
 	}
 	return inv, nil
 }
-func readBootID() (string, error) {
-	// Kernel boot ID remains stable across application restarts in one OS boot.
-	f, err := os.Open("/proc/sys/kernel/random/boot_id")
-	if err != nil {
-		return "", errors.New("cannot read actual Linux boot ID")
+func (inv Inventory) telemetry(boot BootInformation, now time.Time) ([]byte, error) {
+	if !validBootID(boot.ID) || (boot.Reason != BootReasonUnknown && boot.Reason != BootReasonWatchdog) {
+		return nil, errors.New("invalid observed boot information")
 	}
-	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, 102))
-	id := strings.TrimSpace(string(raw))
-	if err != nil || !textValid(id, 100, true) || len(raw) > 101 {
-		return "", errors.New("invalid Linux boot ID")
-	}
-	return id, nil
-}
-func (inv Inventory) telemetry(bootID string, now time.Time) ([]byte, error) {
 	data, err := json.Marshal(struct {
 		SchemaVersion int         `json:"schemaVersion"`
 		Timestamp     int64       `json:"ts"`
 		VersionInfo   versionInfo `json:"versionInfo"`
-	}{1, now.Unix(), versionInfo{1, inv.Hardware, boot{bootID}, inv.Modules, now.UTC().Format(time.RFC3339)}})
+	}{1, now.Unix(), versionInfo{1, inv.Hardware, boot, inv.Modules, now.UTC().Format(time.RFC3339)}})
 	if err != nil {
 		return nil, err
 	}

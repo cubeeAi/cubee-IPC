@@ -130,7 +130,7 @@ func TestScheduleRanges(t *testing.T) {
 }
 func TestInventoryAndActualReport(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "inventory.json")
-	data := []byte(`{"hardware":{"model":"fixture-hardware"},"modules":[{"moduleCode":"FIXTURE","artifactType":"FIRMWARE","version":"1.2.3-test+build.7"}]}`)
+	data := []byte(`{"hardware":{"model":"fixture-hardware"},"modules":[{"moduleCode":"MAIN","artifactType":"FIRMWARE","version":"1.2.3"}]}`)
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestInventoryAndActualReport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	report, err := inv.telemetry("fixture-boot", time.Unix(1794614400, 0))
+	report, err := inv.telemetry(BootInformation{ID: "11111111-1111-4111-8111-111111111111", Reason: BootReasonUnknown}, time.Unix(1794614400, 0))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -61,4 +61,18 @@ C 已实现显式序列化、Unix server、完整帧与 IDR 请求；Go 拥有 C
 
 ## MQTT 基础实现状态
 
-完整包优先级与本地验证见 [MQTT 验证记录](mqtt-verification-20261116.md)。配置 media.executable 后启用真实 cameraEnabled 执行器、容量 1 的观看控制与持久幂等日志。cameraEnabled 表示采集许可：启用时实际起采集并验证首个可恢复帧后释放空闲采集器，观看时再启动；关闭则停止当前观看并释放硬件，完成后才回执和增量上报。启动验证失败时报告 false，不伪报成功。其余属性与服务仍明确 UNSUPPORTED。\n\ncontrol_state_file 为私有原子日志，最多 128 条命令、64 个待发 ACK、512 个结束 sessionId、256 KiB；容量耗尽或无法持久化则停止控制，不能当作无限长期服务。ACK 最多保留 24 小时；重启保留 ACCEPTED/最终 ACK 顺序，结束旧观看并拒绝复活，不保存 Token。配置缺少真实媒体执行器时保持基础控制明确拒绝的行为。\n\n首个媒体配置固定 1280x720@15 H.264 Baseline，main/sub 暂使用同一实际配置，不宣称双码流。正式 SDK 只转封装预编码 Annex B，未解码/重编码；当前 OnRemoteOpus 和 PublishOpus 明确未实现。完整播放及资源结论见 [联调记录](live-bringup-20261116.md)。
+完整包优先级与本地验证见 [MQTT 验证记录](mqtt-verification-20261116.md)。配置 media.executable 后启用真实 cameraEnabled 执行器、容量 1 的观看控制与持久幂等日志。cameraEnabled 表示采集许可：启用时实际起采集并验证首个可恢复帧后释放空闲采集器，观看时再启动；关闭则停止当前观看并释放硬件，完成后才回执和增量上报。启动验证失败时报告 false，不伪报成功。其余属性与服务仍明确 UNSUPPORTED。
+
+control_state_file 为私有原子日志，最多 128 条命令、64 个待发 ACK、512 个结束 sessionId、256 KiB；容量耗尽或无法持久化则停止控制，不能当作无限长期服务。ACK 最多保留 24 小时；重启保留 ACCEPTED/最终 ACK 顺序，结束旧观看并拒绝复活，不保存 Token。配置缺少真实媒体执行器时保持基础控制明确拒绝的行为。
+
+首个媒体配置固定 1280x720@15 H.264 Baseline，main/sub 暂使用同一实际配置，不宣称双码流。正式 SDK 只转封装预编码 Annex B，未解码/重编码；当前 OnRemoteOpus 和 PublishOpus 明确未实现。完整播放及资源结论见 [联调记录](live-bringup-20261116.md)。
+
+## 应用版本及启动信息
+
+按用户最新规范，两个应用进程是一个发布/升级对象：仅报 MAIN / FIRMWARE。产品型号报 CB-CAM-001，芯片型号保留 Hi3516CV610；当前 VERSION 为 0.1.0，固件版本只使用数字 MAJOR.MINOR.PATCH，不带 dev/预发布/构建后缀。两个执行文件摘要放在本地 component-checksums.json；当前没有正式 OTA 包，模块级 sha256 省略，不借用任一执行文件或配置归档的摘要。
+
+后续若开展 OTA，按一个应用包同时交付主控、媒体与配套配置；本次不实现打包、下载、安装、切换或回滚。详细现状与旧编码迁移见 [版本与部署记录](version-reporting-20261116.md)。
+
+versionInfo.boot.bootId 直接读取 Linux /proc/sys/kernel/random/boot_id，应用启动时捕获一次，重报、MQTT 重连及同次系统启动内的应用重启保持同一 UUID；缺失或非标准 UUID 时拒绝生成版本报告，不以进程随机值代替。
+
+bootReason 总是给出实际观测结果。当前实现仅在标准 watchdog bootstatus 明确含 WDIOF_CARDRESET 时给 WATCHDOG_RESET；无证据、零、全 1、异常或不支持时给 UNKNOWN。没有打开 /dev/watchdog、操作寄存器或写入重启意图。本板当前无该 sysfs 接口，也无 chosen boot-reason/其他已核对启动原因节点，因此现有系统只能可靠上报 UNKNOWN。POWER_ON、SOFTWARE_RESET、OTA_REBOOT 的板端识别尚未接入，不能固定推断；OTA 本次明确不做。上述原因字符串是板端约定，TSL 本身允许长度最多 100 的字符串而未列出枚举。

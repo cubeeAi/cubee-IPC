@@ -1,6 +1,7 @@
 {
   "hardware": {
-    "model": ""
+    "model": "CB-CAM-001",
+    "chipModel": "Hi3516CV610"
   },
   "modules": []
 }
