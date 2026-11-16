@@ -155,7 +155,15 @@ func validLiveSession(id string) bool {
 	}
 	return true
 }
-func (l *liveCoordinator) command(ctx context.Context, client mqtt.Client, e cubee.Envelope) (bool, error) {
+func (l *liveCoordinator) command(ctx context.Context, client mqtt.Client, e cubee.Envelope) (handled bool, err error) {
+	defer func() {
+		if errors.Is(err, errControlCapacity) {
+			// No action was admitted or performed; do not disconnect healthy MQTT
+			// or replace protected records to make room for a rejection.
+			ack, _ := l.journal.ackBytes(e.RequestID, false, "BUSY")
+			err = client.Publish(ctx, mqtt.Message{Topic: l.topics.CommandAck, Payload: ack, QoS: 1})
+		}
+	}()
 	if e.Type != "startLive" && e.Type != "stopLive" && e.Type != "writeProperty" {
 		return false, nil
 	}
@@ -166,6 +174,11 @@ func (l *liveCoordinator) command(ctx context.Context, client mqtt.Client, e cub
 		if saved.Fingerprint != liveFingerprint(e) {
 			ack, _ := l.journal.ackBytes(e.RequestID, false, "BAD_PAYLOAD")
 			return true, client.Publish(ctx, mqtt.Message{Topic: l.topics.CommandAck, Payload: ack, QoS: 1})
+		}
+		// Drain older phases before replaying the durable latest result. This
+		// also avoids consuming capacity reserved for in-flight final ACKs.
+		if err := l.flush(ctx, client); err != nil {
+			return true, err
 		}
 		if err := l.journal.enqueue(saved.Ack); err != nil {
 			return true, err

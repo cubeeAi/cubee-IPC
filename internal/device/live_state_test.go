@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/cubeeAi/cubee-IPC/internal/cubee"
 	"github.com/cubeeAi/cubee-IPC/internal/mqtt"
@@ -24,7 +25,8 @@ func (f *liveCaptureClient) Publish(_ context.Context, m mqtt.Message) error {
 	return nil
 }
 func liveCommand(id, kind, payload string) cubee.Envelope {
-	return cubee.Envelope{SchemaVersion: 1, RequestID: id, Type: kind, Payload: json.RawMessage(payload)}
+	stamp := cubee.Seconds(time.Now().Unix())
+	return cubee.Envelope{Timestamp: &stamp, SchemaVersion: 1, RequestID: id, Type: kind, Payload: json.RawMessage(payload)}
 }
 func testLive(t *testing.T) *liveCoordinator {
 	t.Helper()
@@ -98,7 +100,7 @@ func TestLiveJournalCapacityFailsBeforeMutation(t *testing.T) {
 	for i := 0; i < maxLiveOutbox; i++ {
 		l.journal.Outbox = append(l.journal.Outbox, []byte("{}"))
 	}
-	if err := l.journal.record(liveCommand("new", "startLive", `{}`), "x", true, "ACCEPTED"); !errors.Is(err, errControlState) || len(l.journal.Commands) != 0 {
+	if err := l.journal.record(liveCommand("new", "startLive", `{}`), "x", true, "ACCEPTED"); !errors.Is(err, errControlCapacity) || len(l.journal.Commands) != 0 {
 		t.Fatal("capacity failure mutated admission")
 	}
 }
