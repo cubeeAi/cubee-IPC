@@ -28,15 +28,16 @@ build-media-arm:
 	$(CROSS_COMPILE)strip -o build/armv7/cubee-media build/media-armv7/cubee-media
 
 .PHONY: build-memory-guard build-memory-guard-arm
+MEMORY_GUARD_MAX_FILE_BYTES ?= 131072
 
 build-memory-guard:
 	mkdir -p build/host
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -o build/host/cubee-memory-guard tools/board-memory-guard/main.c
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DCUBEE_GUARD_MAX_FILE_BYTES=$(MEMORY_GUARD_MAX_FILE_BYTES) -o build/host/cubee-memory-guard tools/board-memory-guard/main.c
 
 build-memory-guard-arm:
 	@test -n "$(CROSS_COMPILE)" || { echo 'Set CROSS_COMPILE to the SDK compiler prefix'; exit 1; }
 	mkdir -p build/armv7
-	$(CROSS_COMPILE)gcc -std=c11 -Os -Wall -Wextra -Werror -o build/armv7/cubee-memory-guard tools/board-memory-guard/main.c
+	$(CROSS_COMPILE)gcc -std=c11 -Os -Wall -Wextra -Werror -DCUBEE_GUARD_MAX_FILE_BYTES=$(MEMORY_GUARD_MAX_FILE_BYTES) -o build/armv7/cubee-memory-guard tools/board-memory-guard/main.c
 
 .PHONY: build-file-receiver build-file-receiver-arm
 build-file-receiver:

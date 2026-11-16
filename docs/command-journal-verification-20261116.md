@@ -11,7 +11,7 @@
 - 时间边界来自 cmd.ts，与设备墙钟校时无关；不改变 MQTT 结构和现有 BUSY/BAD_PAYLOAD 回执编码。上游未明确去重 TTL，本次不自定 TTL。缓存以外无法恢复原结果，保守拒绝；落在边界以前的未知延迟命令也被拒绝。128 个同秒记录全部受边界限制时，新身份可能 BUSY，后续时间的新请求仍可接纳。
 - v2 不供旧程序直接读取；旧版本回退必须单独处理状态兼容，不删除状态绕过去重。ACK 原有 24 小时预算及过期故障处理没有改变。
 
-源码：internal/device/live_state.go、live_service.go；回归：live_capacity_test.go 和原 live_state_test.go。接口细节见 [接口约定](interfaces.md)。未实现 OTA，VERSION 与当前挂测的 0.1.0 保持现状，本次 ARM 程序只是未发布候选产物。
+源码：internal/device/live_state.go、live_service.go；回归：live_capacity_test.go 和原 live_state_test.go。接口细节见 [接口约定](interfaces.md)。本轮提交时仍为未发布候选；随后获准部署，按兼容修复升为 MAIN 0.1.1，只重启主控并完成实板/手机验证，见 [部署记录](command-journal-deployment-20261116.md)。未实现 OTA。
 
 ## 实际主机验证
 
@@ -40,13 +40,15 @@ ARMv7 构建退出码 0，ELF 32-bit ARM/EABI5、静态链接，21037216 字节�
 
 原始证据在忽略目录 build/command-journal-20261116/：host-race.log/json、host-vet.log/json、arm-build.log/json；不提交二进制或开发缓存。
 
-## 板端挂测保持运行
+## 最初提交时的板端状态（部署前）
 
-本次只通过 COM8 做只读检查，没有部署修复、替换文件、重启应用或重启板卡。不能将主机验证计为新修复的实板回归。
+该轮提交前只通过 COM8 做只读检查，没有部署修复、替换文件、重启应用或重启板卡。不能将主机验证计为新修复的实板回归。
 
 - 2026-11-16 22:40（Asia/Shanghai）左右，主控 PID 4852、挂测 PID 4862 仍在运行；内核 bootId 仍为 fc449999-6473-4687-921d-abed19d97861。
 - overcommit_memory=0、oom_kill=0。主控 RSS 19588 KiB、HWM 22232 KiB；最新 CSV 样本 Linux 可用 33960 KiB，空闲 MMZ 使用 392 KiB。
 - 挂测 CSV 继续写入 /run/cubee-soak-main-0.1.0-20261116/samples.csv，日志保留 /run/cubee-main/main.log；日志包含 14:31:14 UTC 的观看释放记录。
-- 当前板端仍是此前已部署的 MAIN 0.1.0，仍包含旧 128 条限制。此次提交只交付源码修复和主机/交叉验证；应用切换、实板累计命令与网络故障回归未执行。下一次切换需保留日志并安排应用窗口，无需为这项应用修复重启板卡。
+- 该轮检查时板端仍是此前已部署的 MAIN 0.1.0，仍包含旧 128 条限制。此次提交只交付源码修复和主机/交叉验证；应用切换、实板累计命令与网络故障回归未执行。下一次切换需保留日志并安排应用窗口，无需为这项应用修复重启板卡。
 
 串口只读原始记录：build/command-journal-20261116/board-soak-readonly.json。上述资源只是该时刻快照，不是新修复实测，也不是 24 小时连续视频结论。
+
+后续部署已按用户授权完成：当前主控 MAIN 0.1.1 / PID 6813、监控 PID 6814，板卡未重启，原状态保留并迁移到 v2；本节为历史快照，不代表当前部署状态。完整结果见 [部署记录](command-journal-deployment-20261116.md)。

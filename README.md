@@ -12,7 +12,7 @@
 
 Linux/MMZ 固定方案、原配置备份与回退步骤见 [内存布局](docs/memory-layout-20261116.md)。当前保持开发进程在线挂测；应用自启动、持久网络和可靠校时仍待后续部署，不把本轮连续运行当作掉电自动恢复。
 
-版本与型号规范：单一 MAIN / FIRMWARE，当前 VERSION=0.1.0，型号 CB-CAM-001 / 芯片 Hi3516CV610；当前安装和启动原因识别边界见 [版本上报记录](docs/version-reporting-20261116.md)。OTA 当前不做。
+版本与型号规范：单一 MAIN / FIRMWARE，当前 VERSION=0.1.1，型号 CB-CAM-001 / 芯片 Hi3516CV610；当前安装和启动原因识别边界见 [版本上报记录](docs/version-reporting-20261116.md)。OTA 当前不做。128 条命令记录修复已部署，手机直播复验和后续挂测见 [0.1.1 部署记录](docs/command-journal-deployment-20261116.md)。
 
 ## 目录
 

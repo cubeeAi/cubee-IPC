@@ -12,6 +12,13 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef CUBEE_GUARD_MAX_FILE_BYTES
+#define CUBEE_GUARD_MAX_FILE_BYTES (128 * 1024)
+#endif
+#if CUBEE_GUARD_MAX_FILE_BYTES < 1024 || CUBEE_GUARD_MAX_FILE_BYTES > 1024 * 1024
+#error "diagnostic file limit must be between 1 KiB and 1 MiB"
+#endif
+
 /* Developer diagnostic only. RSS/available-memory checks are sampled, not a
  * kernel-enforced physical-memory limit. Only the child process group is killed.
  */
@@ -85,7 +92,7 @@ static void cubee_child(const char *output, char **command, unsigned long second
         _exit(126);
     }
     if (close(fd) != 0 || cubee_limit(RLIMIT_CORE, 0) != 0 ||
-        cubee_limit(RLIMIT_FSIZE, 128 * 1024) != 0 ||
+        cubee_limit(RLIMIT_FSIZE, CUBEE_GUARD_MAX_FILE_BYTES) != 0 ||
         cubee_limit(RLIMIT_CPU, seconds + 2) != 0 ||
         cubee_limit(RLIMIT_NOFILE, 32) != 0 ||
         cubee_limit(RLIMIT_AS, (rlim_t)1024 * 1024 * 1024) != 0 ||

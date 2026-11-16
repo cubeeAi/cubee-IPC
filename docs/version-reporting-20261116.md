@@ -1,12 +1,18 @@
 # 2026-11-16 版本清单、启动信息与现有安装方式
 
-用户确认：现在不做 OTA；两个程序作为一个 MAIN / FIRMWARE 发布对象，当前版本 0.1.0，型号 CB-CAM-001，芯片仍为 Hi3516CV610。此产品型号是上报标识，物理开发板仍为 iTOP-Hi3516CV610。
+用户确认：现在不做 OTA；两个程序作为一个 MAIN / FIRMWARE 发布对象，当前版本 0.1.1，型号 CB-CAM-001，芯片仍为 Hi3516CV610。此产品型号是上报标识，物理开发板仍为 iTOP-Hi3516CV610。
 
-## 已上线结果
+## 最新 0.1.1 应用修复部署
+
+命令日志容量修复已按授权部署，当前主控 PID 6813、监控 PID 6814，配置为 /tmp/cubee-go-check-66ad9641/live-main-0.1.1.json。MAIN / FIRMWARE / 0.1.1、buildId=files-a4738b468b57cae9；Go 执行文件摘要 3d1c912c9708ad66504de81ac80b729f828e46caf57b459c6b95c8cb2726ab77，C 媒体保持原文件。型号与芯片、模块 sha256 省略策略不变。
+
+只重启主控，内核 bootId 不变；真实 getConfig、v1→v2 保留 32 条旧命令、ARM 独立回归 8/8 和手机直播/退出均已验证，继续新窗口挂测。当前安装、旧程序/状态备份和验证边界以 [0.1.1 部署记录](command-journal-deployment-20261116.md) 为准。下节保留最初 MAIN 编码修正时的历史结果。
+
+## 此前 0.1.0 上线结果（历史）
 
 用户随后明确允许“现在切换并继续挂测”。只重启主控应用，没有重启板卡。新主控 PID=4852，已实际取得 getConfig；新配置和已安装清单均已核对摘要，主控读取清单后只上报 MAIN / FIRMWARE / 0.1.0，型号 CB-CAM-001、芯片 Hi3516CV610，模块 sha256 省略。
 
-当前实际安装目录（此板 /tmp 在 UBI/UBIFS 根文件系统上，并非 RAM；TF 未挂载）：
+该轮实际安装目录（此板 /tmp 在 UBI/UBIFS 根文件系统上，并非 RAM；TF 未挂载）：
 
 ~~~text
 /tmp/cubee-go-check-66ad9641/
@@ -61,11 +67,11 @@ Go 用 --config .../live.json --connect 启动，从 installed_inventory_file �
 
 ## 本次源码修正及元数据入口
 
-VERSION 为当前共同应用版本 0.1.0。按 SemVer 语义，不兼容变更升主版本，向后兼容的新功能升次版本，兼容修复升修订版本；整个 MAIN 作为同一发布单位递增，不以进程名、日期或开发后缀代替版本。新固件清单只允许 MAIN，并要求纯数字三段版本；不再接受 CUBEE_IPC、CUBEE_MEDIA、未独立发布的 MEDIA，或 dev/+build 固件版本。
+VERSION 当前共同应用版本为 0.1.1；此前 0.1.0 的部署记录保留在上方历史小节。按 SemVer 语义，不兼容变更升主版本，向后兼容的新功能升次版本，兼容修复升修订版本；整个 MAIN 作为同一发布单位递增，不以进程名、日期或开发后缀代替版本。新固件清单只允许 MAIN，并要求纯数字三段版本；不再接受 CUBEE_IPC、CUBEE_MEDIA、未独立发布的 MEDIA，或 dev/+build 固件版本。
 
 scripts/prepare-installed-inventory.py 从实际 ARM ELF 文件计算单独摘要，输出：
 
-- installed-inventory.json：CB-CAM-001 / Hi3516CV610，单条 MAIN / FIRMWARE / 0.1.0 和可追溯 buildId。没有正式升级包，模块 sha256 省略。
+- installed-inventory.json：CB-CAM-001 / Hi3516CV610，单条 MAIN / FIRMWARE / 当前 VERSION 和可追溯 buildId。没有正式升级包，模块 sha256 省略。
 - component-checksums.json：本地两执行文件路径和各自 sha256；不进入 versionInfo.modules 拆成两个模块。
 
 该工具不打包、不安装、不发布；构建前生成的清单仅是候选安装记录，实际校验部署成功后才能作为已安装清单使用。make build-go-arm 和 make build-media-arm 产出 build/armv7/ 下的发布执行文件，make prepare-inventory 生成元数据；工具拒绝覆盖已有输出以保留记录。后续 OTA 若单独启动开发，将使用一个 MAIN 应用升级包；届时模块 sha256 才指向该包完整字节，执行文件校验仍留在包内清单。本次不实现 OTA。

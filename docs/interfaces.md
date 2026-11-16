@@ -20,7 +20,7 @@ ACCEPTED 表示接单，DONE 表示实际执行完成，与 MQTT PUBACK 不同�
 
 ## IPC 观看与 LiveKit 凭据
 
-服务端已经交付正式合同；本工程 MQTT TLS/getConfig 已实板验证，C 后端已实板取得真实 H.264；RTC 和按次观看状态机已有源码与主机验证，真实客户端播放仍待验收。完整报文与 API 以服务端 [IPC 直播接入](https://github.com/cubeeAi/AiBot/blob/66ad964118c671d4c1d386d136755c88c8ba6f02/doc/接入/设备/IPC直播接入.md) 为准。
+服务端已经交付正式合同；本工程 MQTT TLS/getConfig 已实板验证，C 后端已实板取得真实 H.264；RTC 和按次观看状态机已有源码与主机验证，真实客户端播放已验收，含 0.1.1 主控切换后的手机复验。完整报文与 API 以服务端 [IPC 直播接入](https://github.com/cubeeAi/AiBot/blob/66ad964118c671d4c1d386d136755c88c8ba6f02/doc/接入/设备/IPC直播接入.md) 为准。
 
 1. 用户在 Cubee 客户端发起观看，平台分配独立 sessionId 并下发 startLive，含 sessionId 和 streamType。
 2. 设备校验并预留容量后，对原命令回 ACCEPTED；准备中的观看也占容量，超额回 BUSY。
@@ -69,13 +69,13 @@ control_state_file 为私有原子日志，保留最多 128 条命令结果、64
 
 这是板端有界去重的保守策略；上游合同未规定无限历史结果查询或明确重试保留期。已回收的旧请求不能再恢复原 ACK，只安全拒绝；未见过但延迟到达且落在边界以前的请求同样拒绝。合法重投须保持原 reqId、ts 和 payload，新动作使用新身份。v1 日志没有原 cmd.ts，迁移时保留其原始 ID，不能用 ACK 时间代替。升级后写入 v2，旧程序不能直接读取 v2，回退前须单独处理兼容与状态保留，不可删除日志绕过去重。
 
-ACK 既有保留预算仍为 24 小时；过期未确认 ACK 不被覆盖，仍按原故障策略处理。重启保留 ACCEPTED/最终 ACK 顺序，结束旧观看并拒绝复活，不保存 Token。配置缺少真实媒体执行器时保持基础控制明确拒绝的行为。本次源码修复的主机/交叉编译结果及未部署边界见 [命令日志修复记录](command-journal-verification-20261116.md)。
+ACK 既有保留预算仍为 24 小时；过期未确认 ACK 不被覆盖，仍按原故障策略处理。重启保留 ACCEPTED/最终 ACK 顺序，结束旧观看并拒绝复活，不保存 Token。配置缺少真实媒体执行器时保持基础控制明确拒绝的行为。修复的主机/交叉编译见 [命令日志修复记录](command-journal-verification-20261116.md)，后续已获授权上线 0.1.1 并继续挂测，实板及手机结果见 [部署记录](command-journal-deployment-20261116.md)。
 
 首个媒体配置固定 1280x720@15 H.264 Baseline，main/sub 暂使用同一实际配置，不宣称双码流。正式 SDK 只转封装预编码 Annex B，未解码/重编码；当前 OnRemoteOpus 和 PublishOpus 明确未实现。完整播放及资源结论见 [联调记录](live-bringup-20261116.md)。
 
 ## 应用版本及启动信息
 
-按用户最新规范，两个应用进程是一个发布/升级对象：仅报 MAIN / FIRMWARE。产品型号报 CB-CAM-001，芯片型号保留 Hi3516CV610；当前 VERSION 为 0.1.0，固件版本只使用数字 MAJOR.MINOR.PATCH，不带 dev/预发布/构建后缀。两个执行文件摘要放在本地 component-checksums.json；当前没有正式 OTA 包，模块级 sha256 省略，不借用任一执行文件或配置归档的摘要。
+按用户最新规范，两个应用进程是一个发布/升级对象：仅报 MAIN / FIRMWARE。产品型号报 CB-CAM-001，芯片型号保留 Hi3516CV610；当前 VERSION 为 0.1.1，固件版本只使用数字 MAJOR.MINOR.PATCH，不带 dev/预发布/构建后缀。两个执行文件摘要放在本地 component-checksums.json；当前没有正式 OTA 包，模块级 sha256 省略，不借用任一执行文件或配置归档的摘要。
 
 后续若开展 OTA，按一个应用包同时交付主控、媒体与配套配置；本次不实现打包、下载、安装、切换或回滚。详细现状与旧编码迁移见 [版本与部署记录](version-reporting-20261116.md)。
 
