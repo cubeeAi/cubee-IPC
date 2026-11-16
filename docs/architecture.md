@@ -10,11 +10,13 @@ App 对讲 -> LiveKit -> Go -> bridge -> Opus 解码 -> AO/扬声器
 Go Cubee MQTT 适配 -> Cubee 设备认证、控制、状态和会话协调
 ```
 
+视频通路已在实板和手机 App 验证；图中的麦克风、Opus 下行播放及 AEC 为后续设计，尚未接通。
+
 C 层管理硬件和编码，Go 层传输已经编码的媒体。视频不经过软件解码/重编码；不在 C 层嵌入 Go runtime 或让网络回调直接操作 SDK。
 
-本地通信使用 Unix stream socket，帧按长度读取，单帧上限 2 MiB。连接、写入、队列和超时策略尚待实现；并发写必须串行化。
+本地通信使用 Unix stream socket，帧按长度读取，单帧上限 2 MiB。当前真实视频限制为 512 KiB 完整 AU，单订阅者一帧队列、溢出等待 IDR、写入超时与子进程退出已实现；音频队列及播放时钟策略仍待接入。
 
-实现 LiveKit 时优先评估官方 Go realtime SDK/Pion，采用 Token 入房、H.264/Opus 发布、指定对讲者音频订阅和关键帧反馈。依赖尚未添加，不把旧版示例当作已固定版本。
+已固定官方 LiveKit server-sdk-go/v2 v2.19.0/Pion，完成平台 Token 入房、预编码 H.264 发布及关键帧反馈。Opus 发布、授权发话者订阅和下行播放仍未实现，按下一阶段逐项验收。
 
 MQTT 适配遵循正式 [服务端交接](server-handoff-20261116.md)：平台按次下发 startLive，设备预留容量并 ACCEPTED，再用 startLiveSession 获取本次房间凭据；入房/发布/首帧准备后才 DONE。每次观看独立 sessionId、房间和媒体连接，首路容量为 1，准备态占容量。自动触发 AI 语音会话不属于监控启动流程。
 
