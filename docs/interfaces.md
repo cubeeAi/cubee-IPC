@@ -1,0 +1,64 @@
+# 接口约定
+
+## Cubee MQTT
+
+正式依据为 [2026-11-16 服务端交接](server-handoff-20261116.md)所列固定提交。产品 RNHLKVOHWCHQ 的完整 TSL 包含 13 个属性、4 个服务、0 个事件；CPU / 进程内存 / MMZ 暂不属于平台遥测属性。
+
+设备连接 mqtt.cubee.chat:8883，验证 TLS 证书链与主机名；ClientId = Username = deviceId，密码为设备密钥。绑定授权码不作为 MQTT 密码，密钥不写日志。
+
+| 方向 | Topic 后缀 | QoS |
+| --- | --- | --- |
+| 设备订阅 | cmd、resp | 1 |
+| 设备发布 | 普通 telemetry | 0 |
+| 设备发布 | 完整 versionInfo、cmd/ack、event、req | 1 |
+
+完整 Topic 前缀为 cubee/{deviceId}/。当前 cmd.ts 及设备上行 ts 为 Unix 秒整数；历史字符串及 resp.ts 十进制字符串按秒兼容解析。reqId、sessionId 均按字符串保存，重试保持业务身份和载荷不变。
+
+Keep Alive 为 40 秒；getConfig 返回普通全量基准周期，缺省 60 秒，设备按 80%～120% 独立随机调度，变化立即增量。重连、发送额度和缓存遵守固定版 MQTT 主稿。
+
+ACCEPTED 表示接单，DONE 表示实际执行完成，与 MQTT PUBACK 不同。没有真实执行器的属性和服务明确失败，不保存或上报伪状态。
+
+## IPC 观看与 LiveKit 凭据
+
+服务端已经交付正式合同；本工程 MQTT TLS/getConfig 已实板验证，C 后端已实板取得真实 H.264；RTC 和按次观看状态机已有源码与主机验证，真实客户端播放仍待验收。完整报文与 API 以服务端 [IPC 直播接入](https://github.com/cubeeAi/AiBot/blob/66ad964118c671d4c1d386d136755c88c8ba6f02/doc/接入/设备/IPC直播接入.md) 为准。
+
+1. 用户在 Cubee 客户端发起观看，平台分配独立 sessionId 并下发 startLive，含 sessionId 和 streamType。
+2. 设备校验并预留容量后，对原命令回 ACCEPTED；准备中的观看也占容量，超额回 BUSY。
+3. 设备用新的设备请求 reqId 发送 startLiveSession，payload.sessionId 取自原命令，从受信任 resp 领取本次凭据。
+4. 入房、发布 camera 来源的 H.264 并完成首帧准备后，才对原 startLive 回 DONE；客户端收到真实视频帧才显示播放中。
+5. stopLive 只释放匹配 sessionId；writeProperty(cameraEnabled=false) 全局关闭全部观看。故障后释放旧观看，由平台重新授权新会话。
+
+每次观看有独立房间 ipc/{deviceId}/{sessionId} 和设备媒体连接。设备与客户端进入该次观看的同一房间；设备 identity 为 device:{deviceId}，观看者为 viewer:{userId}:{sessionId}。可以共享采集和编码资源，但各观看的停止、失败和回收边界独立。
+
+凭据含 sessionId、room、livekitUrl、token、identity、expiresAt，新入房有效期 120 秒，expiresAt 为 UTC ISO 8601。已连接会话不能只依赖 Token 到期回收。凭据不进入 ACK、遥测、持久状态或普通日志，设备不保存 LiveKit API Secret。
+
+手动 Token 仅用于隔离媒体库的辅助调试，正式联调采用平台预留及 req/resp 流程。视频、SDP、ICE 不经 MQTT 传输。桌面 Python demo 的 RGB 编码和默认 3 路容量不作为板端接口或资源结论。
+
+## C/Go 本地帧协议 v1
+
+Unix stream socket，不依赖一次 read 对应一帧。32 字节头部之后紧跟 payload；所有多字节字段为 little-endian。
+
+| 字节偏移 | 大小 | 字段 |
+| --- | --- | --- |
+| 0 | 4 | ASCII CIPC |
+| 4 | 1 | version=1 |
+| 5 | 1 | kind |
+| 6 | 2 | flags，bit0 表示关键帧 |
+| 8 | 8 | timestamp_us：生产端单调时钟 |
+| 16 | 4 | duration_us |
+| 20 | 4 | payload_bytes，最多 2 MiB |
+| 24 | 2 | width，非视频为 0 |
+| 26 | 2 | height，非视频为 0 |
+| 28 | 4 | reserved=0 |
+
+kind：1=H.264 上行，2=Opus 上行，3=Opus 下行，4=请求 IDR（payload 为空）。未知版本、消息类型、非零保留字段和超长 payload 拒绝处理。
+
+H.264 payload 为完整 Annex B access unit，关键帧包含 SPS/PPS；Opus payload 为标准编码帧，duration_us 反映实际帧时长。timestamp_us 不能冒充 Unix 时间；后续适配需明确映射 RTP 时钟和音视频同步。
+
+Go 中 Frame 的 payload 由调用方拥有；C 回调借用 SDK 数据时必须在返回前发送或复制，随后释放 SDK 缓冲区。C 原生结构体不直接 memcpy 到 socket。
+
+C 已实现显式序列化、Unix server、完整帧与 IDR 请求；Go 拥有 C 子进程及单订阅者一帧队列，溢出时丢弃直到新 IDR，实际单帧上限 512 KiB。两侧进程退出与 SDK 缓冲释放有界。音频播放和抖动缓冲尚未实现；当前无音频链路。
+
+## MQTT 基础实现状态
+
+完整包优先级与本地验证见 [MQTT 验证记录](mqtt-verification-20261116.md)。配置 media.executable 后启用真实 cameraEnabled 执行器、容量 1 的观看控制与持久幂等日志。cameraEnabled 表示采集许可：启用时实际起采集并验证首个可恢复帧后释放空闲采集器，观看时再启动；关闭则停止当前观看并释放硬件，完成后才回执和增量上报。启动验证失败时报告 false，不伪报成功。其余属性与服务仍明确 UNSUPPORTED。\n\ncontrol_state_file 为私有原子日志，最多 128 条命令、64 个待发 ACK、512 个结束 sessionId、256 KiB；容量耗尽或无法持久化则停止控制，不能当作无限长期服务。ACK 最多保留 24 小时；重启保留 ACCEPTED/最终 ACK 顺序，结束旧观看并拒绝复活，不保存 Token。配置缺少真实媒体执行器时保持基础控制明确拒绝的行为。\n\n首个媒体配置固定 1280x720@15 H.264 Baseline，main/sub 暂使用同一实际配置，不宣称双码流。正式 SDK 只转封装预编码 Annex B，未解码/重编码；当前 OnRemoteOpus 和 PublishOpus 明确未实现。完整播放及资源结论见 [联调记录](live-bringup-20261116.md)。

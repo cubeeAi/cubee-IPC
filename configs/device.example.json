@@ -1,0 +1,21 @@
+{
+  "device_id": "ipc-example-001",
+  "installed_inventory_file": "",
+  "mqtt": {
+    "broker": "ssl://mqtt.example.invalid:8883",
+    "secret_env": "CUBEE_DEVICE_SECRET"
+  },
+  "livekit": {
+    "url": "wss://livekit.example.invalid",
+    "token_env": "CUBEE_LIVEKIT_TOKEN",
+    "talker_identity": ""
+  },
+  "media": {
+    "socket_path": "/run/cubee-ipc/media.sock",
+    "max_payload_bytes": 2097152
+  },
+  "storage": {
+    "application_root": "/mnt/mmcblk0p1/cubee/app",
+    "recording_root": "/mnt/mmcblk0p1/cubee/recordings"
+  }
+}

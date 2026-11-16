@@ -1,0 +1,29 @@
+{
+  "model": null,
+  "soc": "Hi3516CV610",
+  "soc_variant": null,
+  "sensor": "SC4336P",
+  "ram_mib": 128,
+  "flash_mib": 128,
+  "flash_type": "spi-nand",
+  "flash_model": "Winbond W25N01GVZEIG",
+  "sdk_version": null,
+  "mpp_version": "HI3516CV610_MPP_V1.0.2.0 B051 Release",
+  "kernel_version": "5.10.221",
+  "tf_supported": true,
+  "tf_device": null,
+  "mipi_lanes": null,
+  "i2c_bus": null,
+  "gpio": null,
+  "audio_wiring": null,
+  "mmz_mib": 96,
+  "linux_mem_mib": 32,
+  "initial_media_profile": {
+    "video_codec": "H264",
+    "width": 1280,
+    "height": 720,
+    "fps": 15,
+    "audio_codec": "Opus",
+    "capture_sample_rate": 16000
+  }
+}

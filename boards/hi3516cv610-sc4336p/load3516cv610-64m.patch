@@ -1,0 +1,38 @@
+--- load3516cv610_20s_debug.original
++++ load3516cv610_20s_debug.64m
+@@ -26,12 +26,12 @@
+ BOARD=dmeb_qfn;                  # dmeb_qfn dmeb_bga
+ # DDR start:    0x40000000
+ # kernel start: 0x40000000
+-# 32M, os mem
+-# MMZ start:    0x42000000
+-# 96M, mmz mem
+-
+-mmz_start=0x42000000;         # mmz start addr, default:0x42000000 (0x40000000+0x2000000(OS))
+-mmz_size=96M;               # mmz size, default:96M (128M-32M)
++# 64M, os mem
++# MMZ start:    0x44000000
++# 64M, mmz mem
++
++mmz_start=0x44000000;         # mmz start addr, default:0x44000000 (0x40000000+0x4000000(OS))
++mmz_size=64M;               # mmz size, default:64M (128M-64M)
+ ##################################################################
+ 
+ function report_error()
+@@ -163,13 +163,13 @@
+     echo "    -r                       remove modules"
+     echo "    -a                       remove modules first, then insert modules"
+     echo "    -sensor0~1 sensor_name   config sensor type    [default: sc4336p]"
+-    echo "    -mmz_start               config MMZ start addr [default: 0x42000000]"
+-    echo "    -mmz_size                config MMZ mem size [unit: M, default: 96M]"
++    echo "    -mmz_start               config MMZ start addr [default: 0x44000000]"
++    echo "    -mmz_size                config MMZ mem size [unit: M, default: 64M]"
+     echo "    -ir_auto                 config ir_auto enable [default: 0]"
+     echo "    -profile                 config sys_profile [default: 0]"
+     echo "    -h                       help information"
+     echo -e "Available sensors:sc4336p gc4023 sc450ai sc500ai bt1120/bt656/bt601"
+-    echo -e "for example: $0 -i -sensor0 sc4336p -sensor1 sc4336p -mmz_start 0x42000000 -mmz_size 96M -ir_auto 1\n"
++    echo -e "for example: $0 -i -sensor0 sc4336p -sensor1 sc4336p -mmz_start 0x44000000 -mmz_size 64M -ir_auto 1\n"
+ }
+ 
+ b_arg_insmod=0

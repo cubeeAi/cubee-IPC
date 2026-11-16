@@ -1,0 +1,22 @@
+--- S50_autorun.original
++++ S50_autorun.64m
+@@ -1,4 +1,10 @@
+ #! /bin/sh
++
++# Cubee iTOP profile: refuse overlapping Linux/MMZ ranges.
++case " $(cat /proc/cmdline) " in
++    *" mem=64m "*) ;;
++    *) echo "Cubee: expected mem=64m; MPP startup refused" >&2; exit 1 ;;
++esac
+ 
+ ifconfig eth0 192.168.1.222 netmask 255.255.255.0
+ route add default gw 192.168.1.1
+@@ -6,7 +12,7 @@
+ #./start_uvc.sh sc4336p 
+ 
+ cd /topeet_test/ko/load3516cv610
+-./load3516cv610_20s_debug -i -sensor0 sc4336p
++./load3516cv610_20s_debug -i -sensor0 sc4336p -mmz_start 0x44000000 -mmz_size 64M || exit 1
+ sleep 1
+ cd /topeet_test/
+ # 设置蜂鸣器PWM引脚复用
