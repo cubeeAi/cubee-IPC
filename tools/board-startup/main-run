@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+. "${CUBEE_PREFIX:-/opt/cubee}/libexec/common.sh"
+while ! cubee_ready_network || [ ! -f "$CUBEE_RUN/clock.ready" ]; do sleep 2; done
+cubee_time_sane || exit 1
+case " $(cat "$CUBEE_PROC/cmdline") " in *" mem=64m "*) ;; *) exit 1;; esac
+[ -r "$CUBEE_PROC/umap/media-mem" ] || exit 1
+if cubee_app_running || pidof cubee-ipc >/dev/null; then cubee_fail 'another MAIN already exists'; exit 1; fi
+cubee_private "$CUBEE_ETC/device-secret" || exit 1
+IFS= read -r CUBEE_DEVICE_SECRET < "$CUBEE_ETC/device-secret"
+[ -n "$CUBEE_DEVICE_SECRET" ] && [ "${#CUBEE_DEVICE_SECRET}" -le 512 ] || exit 1
+export CUBEE_DEVICE_SECRET GOMAXPROCS=1 GOGC=50 GOMEMLIMIT=12MiB
+ulimit -c 0
+ulimit -n 64
+cubee_uptime > started
+mkdir -p "$(dirname "$CUBEE_MAIN_PID")" "$CUBEE_MEDIA_RUN"
+printf '%s\n' "$$" > "$CUBEE_MAIN_PID"
+exec "$CUBEE_APP" --config "$CUBEE_APP_CONFIG" --connect

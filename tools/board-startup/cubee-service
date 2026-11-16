@@ -1,0 +1,70 @@
+#!/bin/sh
+set -eu
+. "${CUBEE_PREFIX:-/opt/cubee}/libexec/common.sh"
+cubee_check() {
+    [ "$(id -u)" = 0 ] || { cubee_fail 'root is required'; return 1; }
+    cubee_private "$CUBEE_ETC/runtime.conf" || { cubee_fail 'private runtime configuration required'; return 1; }
+    cubee_private "$CUBEE_ETC/device-secret" || { cubee_fail 'private device credential required'; return 1; }
+    [ "$(stat -c %u:%a "$CUBEE_ETC")" = 0:700 ] || return 1
+    [ "$(wc -c < "$CUBEE_ETC/device-secret")" -le 513 ] || return 1
+    [ "$(wc -l < "$CUBEE_ETC/device-secret")" = 1 ] || return 1
+    [ -s "$CUBEE_ETC/device-secret" ] || return 1
+    IFS= read -r cubee_check_secret < "$CUBEE_ETC/device-secret" || return 1
+    [ -n "$cubee_check_secret" ] || return 1
+    unset cubee_check_secret
+    if LC_ALL=C grep -q '[^ -~]' "$CUBEE_ETC/device-secret"; then return 1; fi
+    [ -x "$CUBEE_APP" ] && [ -r "$CUBEE_APP_CONFIG" ] || return 1
+    [ -x "$CUBEE_PREFIX/bin/busybox-net" ] || return 1
+    [ "$CUBEE_IFACE" = eth0 ] || return 1
+    cubee_uint "$CUBEE_TIME_MIN" || return 1
+    [ "$CUBEE_FAILURE_LIMIT" -ge 1 ] && [ "$CUBEE_FAILURE_LIMIT" -le 10 ] || return 1
+    [ "$CUBEE_RESTART_DELAY" -ge 1 ] || return 1
+    [ "$CUBEE_NTP_WAIT" -ge 1 ] && [ "$CUBEE_NTP_WAIT" -le 120 ] || return 1
+    [ -n "$CUBEE_NTP_PEERS" ] || return 1
+    set -- $CUBEE_NTP_PEERS
+    [ "$#" -le 4 ] || return 1
+    for cubee_peer do
+        case "$cubee_peer" in -*|*[!a-zA-Z0-9.-]*) return 1;; esac
+        [ "${#cubee_peer}" -le 253 ] || return 1
+    done
+    sha256sum -c "$CUBEE_ETC/installed-files.sha256" || return 1
+    printf 'Cubee startup configuration and installed files verified\n'
+}
+case "${1:-status}" in
+    check) cubee_check;;
+    status)
+        if cubee_app_running; then
+            printf 'MAIN running pid=%s; startup installation does not restart it\n' "$cubee_observed_pid"
+        else printf 'MAIN not running\n'; fi
+        if cubee_supervised; then
+            "$CUBEE_PREFIX/bin/busybox-net" sv status "$CUBEE_RUN"/services/*
+        else printf 'Boot supervision not active; staged for the next boot\n'; fi
+        ;;
+    start)
+        cubee_check
+        # Adoption is checked BEFORE DHCP, NTP, or creating another controller.
+        if cubee_app_running; then
+            printf 'Existing MAIN pid=%s preserved; network/time services not started\n' "$cubee_observed_pid"
+            exit 0
+        fi
+        if pidof cubee-ipc >/dev/null; then cubee_fail 'unmanaged MAIN process exists'; exit 1; fi
+        mkdir -p "$CUBEE_RUN"
+        exec 9>"$CUBEE_RUN/start.lock"
+        flock -n 9 || exit 0
+        if cubee_supervised; then exit 0; fi
+        mkdir -p "$CUBEE_RUN/services" "$CUBEE_RUN/logs"
+        for cubee_kind in network clock main; do
+            cubee_service="$CUBEE_RUN/services/$cubee_kind"
+            mkdir -p "$cubee_service/log" "$CUBEE_RUN/logs/$cubee_kind"
+            printf 's131072\nn3\n' > "$CUBEE_RUN/logs/$cubee_kind/config"
+            ln -sf "$CUBEE_PREFIX/libexec/$cubee_kind-run" "$cubee_service/run"
+            ln -sf "$CUBEE_PREFIX/libexec/service-finish" "$cubee_service/finish"
+            ln -sf "$CUBEE_PREFIX/libexec/log-run" "$cubee_service/log/run"
+        done
+        ( exec 9>&-; exec "$CUBEE_PREFIX/bin/busybox-net" runsvdir -P "$CUBEE_RUN/services" ) </dev/null >/dev/null 2>&1 &
+        cubee_master=$!
+        printf '%s\n' "$cubee_master" > "$CUBEE_RUN/runsvdir.pid"
+        cut -d ' ' -f22 "$CUBEE_PROC/$cubee_master/stat" > "$CUBEE_RUN/runsvdir.started"
+        ;;
+    *) printf 'usage: cubee-service check|status|start\n' >&2; exit 2;;
+esac

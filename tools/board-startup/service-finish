@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+. "${CUBEE_PREFIX:-/opt/cubee}/libexec/common.sh"
+cubee_now=$(cubee_uptime)
+cubee_started=$cubee_now
+[ ! -r started ] || cubee_started=$(cat started)
+cubee_uint "$cubee_started" || exit 1
+cubee_failures=0
+[ ! -r failures ] || cubee_failures=$(cat failures)
+cubee_uint "$cubee_failures" || exit 1
+if [ "$((cubee_now-cubee_started))" -ge 300 ]; then cubee_failures=0; fi
+cubee_failures=$((cubee_failures+1))
+printf '%s\n' "$cubee_failures" > failures
+printf 'Service exited code=%s signal=%s failures=%s\n' "${1:-unknown}" "${2:-unknown}" "$cubee_failures"
+cubee_fatal=0
+if [ "$(basename "$(pwd)")" = main ] && [ "${1:--1}" -gt 0 ]; then cubee_fatal=1; fi
+if [ "$cubee_fatal" = 1 ] || [ "$cubee_failures" -ge "$CUBEE_FAILURE_LIMIT" ]; then
+    : > down
+    printf 'Service held down after fatal exit or restart budget; explicit recovery required\n' >&2
+    # BusyBox runsv ignores finish exit 125; request down through its FIFO.
+    printf d > supervise/control
+    exit 0
+fi
+sleep "$CUBEE_RESTART_DELAY"

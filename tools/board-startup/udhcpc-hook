@@ -1,0 +1,52 @@
+#!/bin/sh
+set -eu
+. "${CUBEE_PREFIX:-/opt/cubee}/libexec/common.sh"
+[ "${interface:-}" = "$CUBEE_IFACE" ] || exit 1
+case "${1:-}" in
+    deconfig|nak)
+        rm -f "$CUBEE_RUN/network.ready"
+        ip -4 addr flush dev "$CUBEE_IFACE"
+        ;;
+    bound|renew)
+        cubee_unicast "${ip:-}" && cubee_ipv4 "${subnet:-}" || exit 1
+        cubee_prefix=$(ipcalc -p "$ip" "$subnet" | sed -n 's/^PREFIX=//p')
+        cubee_uint "$cubee_prefix" && [ "$cubee_prefix" -ge 1 ] && [ "$cubee_prefix" -le 32 ] || exit 1
+        # Reject non-contiguous netmasks; ipcalc alone need not reject them.
+        cubee_mask=$(ipcalc -m "$ip/$cubee_prefix" | sed -n 's/^NETMASK=//p')
+        [ "$cubee_mask" = "$subnet" ] || exit 1
+        cubee_gateway=
+        for cubee_router in ${router:-}; do
+            cubee_unicast "$cubee_router" || exit 1
+            [ -n "$cubee_gateway" ] || cubee_gateway=$cubee_router
+        done
+        [ -n "$cubee_gateway" ] || exit 1
+        cubee_dns=
+        cubee_dns_count=0
+        for cubee_server in ${dns:-}; do
+            cubee_unicast "$cubee_server" || exit 1
+            cubee_dns_count=$((cubee_dns_count+1))
+            [ "$cubee_dns_count" -le 3 ] || break
+            cubee_dns="${cubee_dns}nameserver $cubee_server
+"
+        done
+        [ -n "$cubee_dns" ] || exit 1
+        # Validate all external inputs before the first interface mutation.
+        cubee_address=$(ip -o -4 addr show dev "$CUBEE_IFACE")
+        case "$cubee_address" in
+            *" $ip/$cubee_prefix "*) ;;
+            *) ip -4 addr flush dev "$CUBEE_IFACE"
+               ip addr add "$ip/$cubee_prefix" dev "$CUBEE_IFACE";;
+        esac
+        ip route replace default via "$cubee_gateway" dev "$CUBEE_IFACE"
+        printf '%s' "$cubee_dns" > "$CUBEE_RESOLV.new"
+        chmod 644 "$CUBEE_RESOLV.new"
+        if cmp -s "$CUBEE_RESOLV.new" "$CUBEE_RESOLV"; then
+            rm "$CUBEE_RESOLV.new"
+        else mv "$CUBEE_RESOLV.new" "$CUBEE_RESOLV"; fi
+        printf '%s/%s\n' "$ip" "$cubee_prefix" > "$CUBEE_RUN/network.ready.new"
+        mv "$CUBEE_RUN/network.ready.new" "$CUBEE_RUN/network.ready"
+        printf 'DHCP %s address=%s/%s gateway=%s\n' "$1" "$ip" "$cubee_prefix" "$cubee_gateway"
+        ;;
+    leasefail) printf 'DHCP lease unavailable; retry is bounded by client interval\n';;
+    *) exit 0;;
+esac

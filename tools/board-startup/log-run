@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+. "${CUBEE_PREFIX:-/opt/cubee}/libexec/common.sh"
+cubee_kind=$(basename "$(dirname "$(pwd)")")
+case "$cubee_kind" in network|clock|main) ;; *) exit 1;; esac
+exec "$CUBEE_PREFIX/bin/busybox-net" svlogd "$CUBEE_RUN/logs/$cubee_kind"

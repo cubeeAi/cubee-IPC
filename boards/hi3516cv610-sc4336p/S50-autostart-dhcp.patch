@@ -1,0 +1,10 @@
+--- a/etc/init.d/S50_autorun
++++ b/etc/init.d/S50_autorun
+@@ -9,2 +9,5 @@
+-ifconfig eth0 192.168.1.222 netmask 255.255.255.0
+-route add default gw 192.168.1.1
++# DHCP is managed by S90cubee when the verified service is enabled.
++if [ ! -x /etc/init.d/S90cubee ]; then
++    ifconfig eth0 192.168.1.222 netmask 255.255.255.0
++    route add default gw 192.168.1.1
++fi

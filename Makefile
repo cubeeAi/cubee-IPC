@@ -5,6 +5,7 @@ help:
 	@echo 'build-media     Build the C stub backend'
 	@echo 'build-go-arm    Cross-compile the Go application for Linux ARMv7'
 	@echo 'prepare-inventory Write MAIN metadata and separate executable checksums (no OTA)'
+	@echo 'build-startup-net-tools Build fixed DHCP/NTP/service tools for ARM (host suffix for tests)'
 	@echo 'build-media-arm CROSS_COMPILE=/path/to/prefix- MPP_ROOT=/matching/SDK/source'
 
 build-go:
@@ -53,3 +54,10 @@ build-file-receiver-arm:
 
 prepare-inventory:
 	python3 scripts/prepare-installed-inventory.py --go-binary build/armv7/cubee-ipc --media-binary build/armv7/cubee-media --output-directory build/install-metadata
+
+.PHONY: build-startup-net-tools build-startup-net-tools-host
+build-startup-net-tools:
+	python3 scripts/build-startup-net-tools.py --target armv7
+
+build-startup-net-tools-host:
+	python3 scripts/build-startup-net-tools.py --target host

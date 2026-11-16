@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+. "${CUBEE_PREFIX:-/opt/cubee}/libexec/common.sh"
+cubee_uptime > started
+rm -f "$CUBEE_RUN/clock.ready"
+cubee_child=
+trap 'if [ -n "$cubee_child" ]; then kill -TERM "$cubee_child" 2>/dev/null || :; wait "$cubee_child" 2>/dev/null || :; fi; exit 0' TERM INT
+if ! cubee_time_sane; then hwclock -s -u || :; fi
+while :; do
+    while ! cubee_ready_network; do sleep 2; done
+    set --
+    for cubee_peer in $CUBEE_NTP_PEERS; do set -- "$@" -p "$cubee_peer"; done
+    timeout -s KILL "$CUBEE_NTP_WAIT" "$CUBEE_PREFIX/bin/busybox-net" ntpd -n -q "$@" &
+    cubee_child=$!
+    cubee_synced=0
+    if wait "$cubee_child"; then cubee_synced=1; fi
+    cubee_child=
+    if [ "$cubee_synced" = 1 ] && cubee_time_sane; then
+        "$CUBEE_PREFIX/libexec/ntp-hook" bootstrap
+        exec "$CUBEE_PREFIX/bin/busybox-net" ntpd -n -S "$CUBEE_PREFIX/libexec/ntp-hook" "$@"
+    fi
+    printf 'NTP bootstrap unavailable; MAIN remains gated until time is synchronized\n'
+    sleep 30
+done

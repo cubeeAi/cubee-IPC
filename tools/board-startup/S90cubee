@@ -1,0 +1,3 @@
+#!/bin/sh
+# The active manual soak is adopted; installation never restarts it.
+exec /opt/cubee/sbin/cubee-service "${1:-start}"

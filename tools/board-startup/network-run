@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+. "${CUBEE_PREFIX:-/opt/cubee}/libexec/common.sh"
+[ "$(id -u)" = 0 ] || exit 1
+cubee_uptime > started
+ifconfig lo 127.0.0.1 up
+ip link set dev "$CUBEE_IFACE" up
+exec "$CUBEE_PREFIX/bin/busybox-net" udhcpc -f -i "$CUBEE_IFACE" -p "$CUBEE_RUN/udhcpc.pid" -s "$CUBEE_PREFIX/libexec/udhcpc-hook" -t 3 -T 3 -A 30 -a1000
