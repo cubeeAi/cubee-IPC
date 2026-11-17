@@ -1,24 +1,49 @@
 #!/bin/sh
+# 先完成有界 NTP 同步，再转入持续校时。
+# 网络与时间未就绪时 MAIN 保持等待。
+# clock-run 先完成首轮校时，再以同一受管 PID 接替常驻 NTP 客户端。
+# 主控由就绪文件门控，校时失败不伪造成功，也不结束其他服务。
 set -eu
+# NTP 诊断需要进入监督器的日志管道，重定向必须早于配置加载。
+exec 2>&1
 . "${CUBEE_PREFIX:-/opt/cubee}/libexec/common.sh"
 cubee_uptime > started
+# 每次启动清除旧时间标记。
+# 清除前一轮服务的就绪标记，防止重试期间新主控使用旧结果。
 rm -f "$CUBEE_RUN/clock.ready"
+# 仅跟踪本脚本启动的首轮校时子进程；退出时由陷阱负责回收。
 cubee_child=
+# 取消时终止并等待首轮 ntpd 子进程。
+# 避免服务退出后遗留校时任务。
 trap 'if [ -n "$cubee_child" ]; then kill -TERM "$cubee_child" 2>/dev/null || :; wait "$cubee_child" 2>/dev/null || :; fi; exit 0' TERM INT
+# RTC 只是初始时间种子，读取失败仍须等待 NTP。
+# 异常日期先尝试读取 RTC，但仍需网络校时通过才能放行主控。
 if ! cubee_time_sane; then hwclock -s -u || :; fi
 while :; do
+    # 等待已应用的 DHCP 租约和物理链路，避免无地址时反复解析域名。
     while ! cubee_ready_network; do sleep 2; done
+    # 逐项组装经过校验的 NTP 主机参数。
+    # 把显式配置的各个服务器拼成独立参数，不执行服务器文本。
     set --
     for cubee_peer in $CUBEE_NTP_PEERS; do set -- "$@" -p "$cubee_peer"; done
+    # 首轮校时使用目标 BusyBox 支持的超时选项。
+    # 使用厂家 timeout 实际支持的选项，只给本次 NTP 进程限定时长。
+    # 该命令不触发设备重启；超时作为本轮失败进入后续退避。
     timeout -s KILL "$CUBEE_NTP_WAIT" "$CUBEE_PREFIX/bin/busybox-net" ntpd -n -q "$@" &
     cubee_child=$!
+    # wait 的结果代表本次进程是否成功完成，不能仅看日期是否合理。
     cubee_synced=0
     if wait "$cubee_child"; then cubee_synced=1; fi
     cubee_child=
+    # 命令成功且时间合理才发布就绪。
+    # exec 后监督器直接管理持续 ntpd。
     if [ "$cubee_synced" = 1 ] && cubee_time_sane; then
+        # 先写入就绪状态并按额度保存 RTC，再交给常驻客户端维护。
         "$CUBEE_PREFIX/libexec/ntp-hook" bootstrap
         exec "$CUBEE_PREFIX/bin/busybox-net" ntpd -n -S "$CUBEE_PREFIX/libexec/ntp-hook" "$@"
     fi
+    # 失败不放开 MAIN 闸门，延迟后重试。
     printf 'NTP bootstrap unavailable; MAIN remains gated until time is synchronized\n'
+    # 失败后保留主控门禁，等待下一轮；不关闭 TLS 时间校验。
     sleep 30
 done

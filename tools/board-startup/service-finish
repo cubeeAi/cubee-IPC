@@ -1,24 +1,45 @@
 #!/bin/sh
+# 退出钩子限制重启次数。
+# MAIN 的明确错误退出直接保持 down。
+# service-finish 由监督器在 run 结束后调用，参数为退出码与终止信号。
+# 计数和 down 标记只保存在本服务运行目录，不修改业务控制日志。
 set -eu
+# 退出诊断也须进入日志管道，保留致命错误保持 down 的原因。
+exec 2>&1
 . "${CUBEE_PREFIX:-/opt/cubee}/libexec/common.sh"
+# 使用开机单调时间，避免首次 NTP 从旧日期跳变影响失败窗口。
 cubee_now=$(cubee_uptime)
+# 缺少启动记录时视作本轮刚开始，配置异常不能绕过短时预算。
 cubee_started=$cubee_now
 [ ! -r started ] || cubee_started=$(cat started)
 cubee_uint "$cubee_started" || exit 1
+# 读取前一轮计数并验证整数，拒绝把损坏状态当成合法重试预算。
 cubee_failures=0
 [ ! -r failures ] || cubee_failures=$(cat failures)
 cubee_uint "$cubee_failures" || exit 1
+# 稳定运行五分钟后重置计数。
+# 使用 uptime 避免校时干扰时长。
+# 服务稳定运行满五分钟后，下一次退出重新计算连续失败。
 if [ "$((cubee_now-cubee_started))" -ge 300 ]; then cubee_failures=0; fi
+# 计划内 down 也会进入 finish，计数不能直接等同于进程崩溃次数。
 cubee_failures=$((cubee_failures+1))
 printf '%s\n' "$cubee_failures" > failures
 printf 'Service exited code=%s signal=%s failures=%s\n' "${1:-unknown}" "${2:-unknown}" "$cubee_failures"
+# 退出码与信号分别处理。
+# MAIN 正退出码表示需修复的错误。
+# 主控非零退出直接保持 down，避免错误凭据或持久化故障被快重试。
 cubee_fatal=0
 if [ "$(basename "$(pwd)")" = main ] && [ "${1:--1}" -gt 0 ]; then cubee_fatal=1; fi
 if [ "$cubee_fatal" = 1 ] || [ "$cubee_failures" -ge "$CUBEE_FAILURE_LIMIT" ]; then
+    # 同时写 down 并发送 runsv 控制命令。
+    # 仅靠 finish 返回值不能可靠停止 BusyBox 重启。
+    # 先留下本服务的停用标记，再通过本实例控制 FIFO 请求 down。
     : > down
     printf 'Service held down after fatal exit or restart budget; explicit recovery required\n' >&2
-    # BusyBox runsv ignores finish exit 125; request down through its FIFO.
+    # BusyBox 不解释 finish 的 125 特殊码，必须发出实际控制字节。
     printf d > supervise/control
     exit 0
 fi
+# 预算未耗尽时延迟后允许监督器重启。
+# 仅对可重试退出退避；是否再次启动仍由监督器的期望状态决定。
 sleep "$CUBEE_RESTART_DELAY"

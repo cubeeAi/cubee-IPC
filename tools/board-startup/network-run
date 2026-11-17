@@ -1,8 +1,19 @@
 #!/bin/sh
+# 仅管理配置指定的板载网口。
+# DHCP 前台运行，由监督器负责恢复。
+# network-run 由监督器启动一个前台 DHCP 客户端，租约由事件钩子应用。
+# 接口名和脚本路径来自受限配置，不在这里猜测静态备用地址。
 set -eu
+# 监督器只接 stdout；提前合并诊断流，避免客户端错误落入 /dev/null。
+exec 2>&1
 . "${CUBEE_PREFIX:-/opt/cubee}/libexec/common.sh"
 [ "$(id -u)" = 0 ] || exit 1
+# 记录单调启动秒数，供退出脚本判断短时连续失败。
 cubee_uptime > started
+# 先启用 loopback 与网口，再申请租约。
+# 先准备回环和链路，地址、路由及 DNS 等待真实租约。
 ifconfig lo 127.0.0.1 up
 ip link set dev "$CUBEE_IFACE" up
+# 快速重试后按固定间隔继续申请，租约交给 hook。
+# exec 保留受管 PID；三次探测无租约后按 30 秒间隔继续等待。
 exec "$CUBEE_PREFIX/bin/busybox-net" udhcpc -f -i "$CUBEE_IFACE" -p "$CUBEE_RUN/udhcpc.pid" -s "$CUBEE_PREFIX/libexec/udhcpc-hook" -t 3 -T 3 -A 30 -a1000

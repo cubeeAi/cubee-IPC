@@ -2,7 +2,11 @@
 
 用户确认：现在不做 OTA；两个程序作为一个 MAIN / FIRMWARE 发布对象，当前版本 0.1.1，型号 CB-CAM-001，芯片仍为 Hi3516CV610。此产品型号是上报标识，物理开发板仍为 iTOP-Hi3516CV610。
 
-## 最新 0.1.1 应用修复部署
+## 11月17日正常重启后的当前状态
+
+板卡已按授权正常 reboot 一次，bootId 为 b9c46349-2822-4c07-846d-a62cd9e64b36；自动 DHCP=192.168.0.102、NTP/RTC 已同步。最初自动主控 PID 1153，因 stderr 漏接修正后仅重启主控服务，当前 PID 1342、只读监控 PID 1378；MAIN 0.1.1 及两个执行文件摘要不变。真实 getConfig、手机直播和停止回收通过，当前日志 /run/cubee/logs/main/current。完整证据、一次板卡重启与一次应用切换边界见 [验收记录](boot-acceptance-20261117.md)。
+
+## 11月16日 0.1.1 应用修复部署（历史）
 
 命令日志容量修复已按授权部署，当前主控 PID 6813、监控 PID 6814，配置为 /tmp/cubee-go-check-66ad9641/live-main-0.1.1.json。MAIN / FIRMWARE / 0.1.1、buildId=files-a4738b468b57cae9；Go 执行文件摘要 3d1c912c9708ad66504de81ac80b729f828e46caf57b459c6b95c8cb2726ab77，C 媒体保持原文件。型号与芯片、模块 sha256 省略策略不变。
 

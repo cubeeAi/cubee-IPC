@@ -10,7 +10,7 @@
 
 正式流程为 startLive → ACCEPTED → startLiveSession → 入房/发布/首帧 → DONE，容量 1；720p15 H.264 输入由海思硬件编码，Go 不解码或重编码。cameraEnabled 接通真实采集许可与停止；其余未接通硬件能力明确失败。双向音频、AEC、录像、检测和 OpenIPC 固件镜像尚未完成。
 
-Linux/MMZ 固定方案、原配置备份与回退步骤见 [内存布局](docs/memory-layout-20261116.md)。当前保持开发进程在线挂测；开机 DHCP、阿里 NTP、私有凭据和主控自启动已安装供下次开机使用，当前挂测未被接管；[实际验证和待重启验收](docs/startup-network-time-20261117.md) 分别记录，不把配置安装或本轮连续运行当作掉电自动恢复。
+Linux/MMZ 固定方案、原配置备份与回退步骤见 [内存布局](docs/memory-layout-20261116.md)。当前保持开发进程在线挂测；开机 DHCP、阿里 NTP/RTC、私有凭据和主控自启动已通过一次正常重启验证，手机直播/退出也已复验，继续受管挂测；[实际重启结果](docs/boot-acceptance-20261117.md) 区分日志修正和应用切换，断电冷启动/RTC 掉电保持尚未执行。
 
 版本与型号规范：单一 MAIN / FIRMWARE，当前 VERSION=0.1.1，型号 CB-CAM-001 / 芯片 Hi3516CV610；当前安装和启动原因识别边界见 [版本上报记录](docs/version-reporting-20261116.md)。OTA 当前不做。128 条命令记录修复已部署，手机直播复验和后续挂测见 [0.1.1 部署记录](docs/command-journal-deployment-20261116.md)。
 
