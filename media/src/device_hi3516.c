@@ -90,7 +90,9 @@ static int cubee_snapshot(unsigned char *output, size_t capacity, size_t *writte
         goto cleanup;
     }
     encoder = 1;
-    if (ss_mpi_venc_set_jpeg_enc_mode(1, OT_VENC_JPEG_ENC_SNAP) != TD_SUCCESS) {
+    // 手动送入的 VPSS 帧没有硬件抓拍标记，ALL 模式接收普通帧。
+    // 本次仍只启动一个接收名额，封面 PTS 来自下方送入的同一帧。
+    if (ss_mpi_venc_set_jpeg_enc_mode(1, OT_VENC_JPEG_ENC_ALL) != TD_SUCCESS) {
         goto cleanup;
     }
     ot_venc_start_param start = {.recv_pic_num = 1};
