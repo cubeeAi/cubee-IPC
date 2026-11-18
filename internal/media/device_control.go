@@ -30,6 +30,11 @@ const (
 	DeviceClock    byte = 1
 	DeviceSnapshot byte = 2
 	DeviceNight    byte = 3
+	// DeviceDetect 从同一个控制服务取得一帧实际分析数据；Stop 释放独占的分析通道。
+	DeviceDetect     byte = 4
+	DeviceDetectStop byte = 5
+	// DeviceOSD 载荷为模式字节加可选时间；旧 CLOCK 操作保持原编号。
+	DeviceOSD byte = 6
 )
 
 // DeviceControl 在一个有限寿命连接中完成一次命令。
@@ -45,7 +50,7 @@ const (
 // Go 端不执行厂商 SDK 或硬件寄存器操作。
 // 没有媒体服务时返回明确失败，不创建模拟响应。
 func (p *Process) DeviceControl(ctx context.Context, operation byte, input []byte) ([]byte, error) {
-	if !p.Running() || operation < 1 || operation > 3 || len(input) > 32 {
+	if !p.Running() || operation < 1 || operation > DeviceOSD || len(input) > 32 {
 		return nil, errors.New("media device operation unavailable")
 	}
 	dialer := net.Dialer{}
@@ -87,7 +92,8 @@ func (p *Process) DeviceControl(ctx context.Context, operation byte, input []byt
 	if code != 0 {
 		return nil, &AudioError{Code: code}
 	}
-	if size > 512*1024 {
+	// 检测端点每个结果最多 32 个框；损坏长度不能触发 JPEG 级别分配。
+	if operation == DeviceDetect && size > 12+32*9 || (operation == DeviceDetectStop || operation == DeviceOSD) && size != 0 || size > 512*1024 {
 		return nil, errors.New("device control response exceeds budget")
 	}
 	result := make([]byte, int(size))

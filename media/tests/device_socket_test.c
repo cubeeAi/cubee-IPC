@@ -10,6 +10,12 @@
 // 服务关闭之后必须删除自己创建的 socket。
 // 同目录其他对象不属于服务的清理范围。
 // 该测试不证明 MPP Region、JPEG 或红外硬件可用。
+// 本测试不验证日期或图像字模，相关输入约束由 osd 回归直接覆盖。
+// 它专门验证新的操作编号已经穿过生产服务而没有改变旧编号的错误语义。
+// 等待有截止时间，服务或客户端异常不能把整个测试流程永久挂起。
+// 所有路径由 mkdtemp 派生，外部平台输入不会参与文件路径构造。
+// 后端上下文与线程生命周期配对，关闭后才检查 socket 是否已释放。
+// 测试中无设备凭据，失败输出也不会打印请求或媒体内容。
 #define _POSIX_C_SOURCE 200809L
 #include "cubee_device_control.h"
 #include <errno.h>
@@ -77,50 +83,71 @@ int main(void)
         snprintf(path, sizeof(path), "%s/video.control", directory) < 0) {
         return 1;
     }
-    struct cubee_media_backend backend = {0};
+    struct cubee_media_backend backend = {0}; // 故意没有注册控制处理器，测试仅检查传输和明确的占位错误。
     struct cubee_device_service *service = NULL;
     if (cubee_device_service_open(video, &backend, &service)) {
         return 1;
     }
+    // 操作号 4 已用于取真实 NPU 观察，5 用于释放资源。无 SDK 时这两项必须返回错误包。
+    // 覆盖的编号都是已分配的本地命令，空后端必须显式返回未实现。
+    // 新增六号之后不能继续将四号检测错误地当作未知操作测试。
+    // OSD 在此没有真实执行器，不能凭零载荷产生一个成功的关闭事实。
+    const unsigned char operations[] = {CUBEE_DEVICE_SNAPSHOT, CUBEE_DEVICE_DETECT,
+                                        CUBEE_DEVICE_DETECT_STOP, CUBEE_DEVICE_OSD};
+    unsigned char request[12] = {'C', 'C', 'P', '1', 0, 0, 0, 0, 0, 0, 0, 0};
+    // 回包头固定八字节，即使后端失败仍能区分错误码和有效载荷长度。
+    // 缓冲每次由完整响应覆盖，不把旧响应里的零值当作本次返回。
+    unsigned char reply[8]; // 零长度错误包仍须包含完整状态和长度字段。
+    // 数组元素是一字节，sizeof 就是已登记操作个数，不包含请求长度字段。
+    // 每项使用独立连接，服务关闭连接的行为也属于本地 RPC 协议。
+    for (size_t i = 0; i < sizeof(operations); i++) {
+        int fd = connect_control(path); // 每个 CCP1 连接只表示一次调用。
+        if (fd < 0) {
+            return 1;
+        }
+        // 服务层只检查外层版本、操作和长度，具体载荷约束由真实后端负责。
+        // 缺少后端时任何已知命令都必须先得到 ENOSYS，而非伪造业务状态。
+        request[4] = operations[i]; // 这组均无请求体，避免 fixture 依赖媒体硬件。
+        // 发出十二字节完整头，未分配操作才应该直接被服务器拒绝连接。
+        // 这里实际读取生产服务线程返回的字节，没有直接调用内部函数。
+        if (send(fd, request, sizeof(request), MSG_NOSIGNAL) != (ssize_t)sizeof(request) ||
+            receive_all(fd, reply, sizeof(reply))) {
+            return 1;
+        }
+        // 占位错误是小端有符号值；返回空检测成功会使上层把硬件故障当成空场。
+        // 四字节错误码按小端逐字节组合，不能依赖主机原生 int 表示。
+        // 回包长度必须同时为零，不能将出错前残留的图像发给调用者。
+        uint32_t code = (uint32_t)reply[0] | (uint32_t)reply[1] << 8 | (uint32_t)reply[2] << 16 |
+                        (uint32_t)reply[3] << 24;
+        if ((int32_t)code != -ENOSYS || reply[4] || reply[5] || reply[6] || reply[7] || close(fd)) {
+            return 1;
+        }
+    }
+    // 未分配的编号与已分配但缺少后端的编号有不同语义，前者直接拒绝这个请求。
     int fd = connect_control(path);
     if (fd < 0) {
         return 1;
     }
-    unsigned char request[12] = {'C', 'C', 'P', '1', CUBEE_DEVICE_SNAPSHOT, 0, 0, 0, 0, 0, 0, 0};
+    // 使用未分配的 255 与新增 OSD 的六号明确区分，避免扩展后误报回归。
+    // 无效操作不携带任何体，不需要用半包超时来间接模拟拒绝。
+    request[4] = 255; // 使用不与当前操作表重合的保留编号。
     if (send(fd, request, sizeof(request), MSG_NOSIGNAL) != (ssize_t)sizeof(request)) {
         return 1;
     }
-    unsigned char reply[8];
-    if (receive_all(fd, reply, sizeof(reply))) {
-        return 1;
-    }
-    uint32_t code = (uint32_t)reply[0] | (uint32_t)reply[1] << 8 | (uint32_t)reply[2] << 16 |
-                    (uint32_t)reply[3] << 24;
-    if ((int32_t)code != -ENOSYS || reply[4] || reply[5] || reply[6] || reply[7]) {
+    if (recv(fd, reply, sizeof(reply), 0) != 0) { // 拒绝协议头时直接 EOF，与无硬件的八字节响应区分。
         return 1;
     }
     if (close(fd)) {
         return 1;
     }
-    // 新连接不会继承上一次的结果或请求头。
-    fd = connect_control(path);
-    if (fd < 0) {
-        return 1;
-    }
-    request[4] = 4;
-    if (send(fd, request, sizeof(request), MSG_NOSIGNAL) != (ssize_t)sizeof(request)) {
-        return 1;
-    }
-    if (recv(fd, reply, sizeof(reply), 0) != 0) {
-        return 1;
-    }
-    if (close(fd)) {
-        return 1;
-    }
-    cubee_device_service_close(service);
+    // 先关闭客户端再等待服务线程，清理不能依赖仍有请求占用的连接。
+    // 当前服务关闭只释放它自己的监听路径，不回收测试目录之外对象。
+    cubee_device_service_close(service); // 先等串行服务线程返回，再核对监听路径释放。
     if (access(path, F_OK) == 0 || errno != ENOENT) {
         return 1;
     }
+    // 目录必须已经没有服务遗留文件，rmdir 失败说明清理边界存在问题。
+    // 不使用递归删除来隐藏遗留 socket 或其他意外产物。
     if (rmdir(directory)) {
         return 1;
     }

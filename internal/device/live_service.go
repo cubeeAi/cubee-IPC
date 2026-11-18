@@ -83,6 +83,8 @@ type liveRequest struct {
 // 除 requests 外的可变状态由控制循环拥有。
 // requests 同时被授权后台与响应分派访问，须由 requestMu 保护。
 type liveCoordinator struct {
+	// playbackMedia 是可信配置中的媒体程序，仅用于回放软件编解码。
+	playbackMedia string
 	// 目的域名由设备所有者显式授权，平台响应不能修改。
 	allowedUploadHosts []string
 
@@ -91,9 +93,16 @@ type liveCoordinator struct {
 
 	// display 是供 OSD 工作者只读的不可变配置快照。
 	display atomic.Pointer[propertyState]
+	// displayMu 串行化秒级绘制、启动恢复及显示配置持久事务。
+	// 不持有媒体帧锁，也不在 MQTT 或 RTC 回调里执行硬件操作。
+	displayMu sync.Mutex
+	// zoneCache 由 displayMu 保护。只持有当前时区，属性回滚按恢复的名称重新匹配。
+	zoneCache displayZone
+	// catalog 在录像写者、上报任务和所有回放会话间共享同一张卡的有界元数据。
+	catalog recording.Catalog
 
-	// lastOrdinary 是上次已发送的普通快照，仅由控制循环访问。
-	lastOrdinary map[string]json.RawMessage
+	// 普通属性共用同一个按顶层字段比较的发送基线，只由控制循环修改。
+	ordinaryTelemetry
 
 	// sharedAudio 与设备同寿命，观看退出不切断录像采音。
 	sharedAudio *media.SharedAudio
@@ -191,11 +200,12 @@ func newLiveCoordinator(ctx context.Context, cfg config.Config) (*liveCoordinato
 	}
 	// 此处仅创建管理器，真实设备操作由 Start 负责。
 	// 媒体路径错误在联网前暴露。
-	camera, err := media.NewProcess(ctx, media.ProcessOptions{Executable: cfg.Media.Executable, BoardConfig: cfg.Media.BoardConfig, SocketPath: cfg.Media.SocketPath, Diagnostics: os.Stderr})
+	live := &liveCoordinator{playbackMedia: cfg.Media.Executable, root: ctx, id: cfg.DeviceID, topics: cubee.DeviceTopics(cfg.DeviceID), journal: journal, events: make(chan liveEvent, 8), requests: make(map[string]*liveRequest)}
+	camera, err := media.NewProcess(ctx, media.ProcessOptions{Prepare: live.prepareDisplay, Executable: cfg.Media.Executable, BoardConfig: cfg.Media.BoardConfig, SocketPath: cfg.Media.SocketPath, Diagnostics: os.Stderr})
 	if err != nil {
 		return nil, err
 	}
-	live := &liveCoordinator{root: ctx, id: cfg.DeviceID, topics: cubee.DeviceTopics(cfg.DeviceID), journal: journal, camera: camera, events: make(chan liveEvent, 8), requests: make(map[string]*liveRequest)}
+	live.camera = camera
 	live.thumbnailJobs = make(chan recording.Index, 8)
 	if cfg.ThumbnailUpload != nil {
 		live.allowedUploadHosts = append([]string(nil), cfg.ThumbnailUpload.AllowedHosts...)
@@ -278,10 +288,14 @@ func newLiveCoordinator(ctx context.Context, cfg config.Config) (*liveCoordinato
 		options.Audio = live.properties.Recording.AudioEnabled && live.microphone.Load()
 		options.OpenAudio = live.sharedAudio.Open
 		options.OnRecording = live.queueCover
+		options.Catalog = &live.catalog
 		runner, makeErr := recording.NewRunner(ctx, camera, options)
 		err = makeErr
 		live.recording.Store(runner)
 		if err != nil {
+			return nil, err
+		}
+		if err = runner.SetDetection(ctx, live.properties.Detection); err != nil {
 			return nil, err
 		}
 		if err = live.recording.Load().SetAllowed(ctx, live.enabled); err != nil {

@@ -343,8 +343,13 @@ static void *cubee_audio_run(void *user)
         }
         if (s->client >= 0) {
             uint32_t generation = 0;
-            int fault = cubee_audio_device_fault(s->device, &generation);
-            if (fault) {
+            unsigned direction = CUBEE_AUDIO_MIC;
+            int fault = cubee_audio_device_fault(s->device, &direction, &generation);
+            if (fault && direction == CUBEE_AUDIO_RECORD) {
+                // 采样时钟断裂已由设备层收回本代录音，听音和播放沿用各自的许可。
+                s->enabled[CUBEE_AUDIO_RECORD] = 0;
+                (void)cubee_audio_status(s, 0, generation, direction, 0, CUBEE_AUDIO_EVENT_ERROR, fault);
+            } else if (fault) {
                 s->enabled[CUBEE_AUDIO_MIC]=0;
                 if (s->enabled[CUBEE_AUDIO_RECORD]) {
                     s->enabled[CUBEE_AUDIO_RECORD]=0;

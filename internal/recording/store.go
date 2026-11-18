@@ -57,6 +57,8 @@ import (
 // directory 的实现必须把所有相对文件名限制到一个已固定的目录。
 // 生产实现检查挂载身份；主机替身只使用 testing 临时目录。
 type directory interface {
+	// Identity 绑定同一个挂载与目录，防止换卡沿用配额或寻址结果。
+	Identity() string
 	// Open 的创建模式必须排他且不跟随链接；返回句柄由调用者关闭。
 	Open(string, bool) (*os.File, error)
 	// Writable 仅为已验证 partial 的截尾恢复提供写句柄，不得自动创建。
@@ -80,6 +82,8 @@ type directory interface {
 // closedClip 仅在内存保留清理所需的摘要，不保留全部分片表。
 // 目录规模受 MaxSegments 限制，防止长期运行无界增长。
 type closedClip struct {
+	// logical 用于循环删除时撤销已登记的业务身份。
+	logical string
 	// id 是经过严格验证的受管文件标识，不是来自用户的自由路径。
 	id string
 	// start 来自索引 UTC；FAT 时间戳精度和本地时区不参与排序。
@@ -91,6 +95,10 @@ type closedClip struct {
 // Store 独占目录锁、当前文件和有界历史目录。
 // 使用者必须串行调用写入与关闭，不得从实时采集回调调用。
 type Store struct {
+	// catalog 的生命周期独立于录像任务，正常移交 Store 时沿用同一配额。
+	catalog *Catalog
+	// detector 由本代录像采集引用管理，恢复旧文件时保持 nil。
+	detector *detectionTimeline
 	// onCommit 只在工作者内通知已同步事实，回调不得执行 I/O。
 	onCommit func()
 
@@ -149,7 +157,10 @@ func openStore(dir directory, options Options) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("lock recording directory: %w", err)
 	}
-	store := &Store{dir: dir, lock: lock, options: options}
+	if options.Catalog == nil {
+		options.Catalog = &Catalog{}
+	}
+	store := &Store{dir: dir, lock: lock, options: options, catalog: options.Catalog}
 	total, _, err := dir.Capacity()
 	if err == nil {
 		// 百分比先除后乘以避免大容量乘法溢出，舍入结果偏保守。
@@ -169,7 +180,19 @@ func openStore(dir directory, options Options) (*Store, error) {
 		// 只有重启或故障恢复进入目录扫描。
 		// 正常策略切换转交实际 Store，既不释放 flock 也不伪造恢复证明。
 		// 最终 mp4 检查已提交边界，partial 另外核对摘要再截尾。
-		err = store.recover()
+		// 新写者重新取得目录锁，外部离线清理或上一进程的未完成事务均以磁盘为准。
+		err = store.catalog.reports.restore(options.recoveryContext, dir)
+		if err == nil {
+			err = store.recover()
+		}
+		if err == nil {
+			// 历史索引已在恢复中逐份核过，直接发布轻量映射，不再第二次打开整卡。
+			paths := make(playbackPaths, len(store.history))
+			for _, clip := range store.history {
+				paths.add(clip.logical, clip.id)
+			}
+			store.catalog.replacePlayback(dir.Identity(), paths)
+		}
 	}
 	// 恢复可能已经打开一个待截尾文件，失败也必须关闭它以释放句柄。
 	// 保留磁盘证据供下次恢复或人工修复；关闭句柄不代表事务成功。
@@ -187,15 +210,23 @@ func openStore(dir directory, options Options) (*Store, error) {
 // checkpoint 先持久同步媒体，再原子替换有界索引快照。
 // 读取者只能看到完整旧索引或完整新索引，不会读取半条 JSON。
 func (s *Store) checkpoint() error {
+	return s.timedCheckpoint(time.Time{})
+}
+
+// timedCheckpoint 接收当前 GOP 写入的起点，以整次提交是否超时决定是否保留子阶段耗时。
+// 单独的初始化或结束提交传零值，只有其本身较慢时才记录。
+func (s *Store) timedCheckpoint(writeStarted time.Time) error {
 	if s.file == nil {
 		return nil
 	}
 	// 提交顺序是媒体字节、临时索引、索引替换、目录项同步。
 	// 任何一步失败都停止写入尝试，不能把尚未持久的偏移告诉查询者。
 	// 卡控制器真实断电行为仍须实测，此处仅遵守文件系统同步接口。
+	started := time.Now()
 	if err := s.file.Sync(); err != nil {
 		return fmt.Errorf("sync recording media: %w", err)
 	}
+	mediaSynced := time.Now()
 	// 快照包含截至当前内存索引的完整状态；读取者看到旧版或新版之一。
 	// 序列化结果另设字节预算，即使分片数合法也不能生成无界 JSON。
 	data, err := json.Marshal(s.index)
@@ -204,7 +235,9 @@ func (s *Store) checkpoint() error {
 	}
 	temporary := s.index.ID + ".idx.tmp"
 	// 上次崩溃留下的快照不作为媒体证据；仅删除自己的临时项。
-	if err = s.dir.Remove(temporary); err != nil && !os.IsNotExist(err) {
+	// 缺少上次临时索引属于幂等清理，包装后的 ENOENT 也应接受。
+	// 其他 I/O 错误继续失败，不能留下旧临时文件后假装发布成功。
+	if err = s.dir.Remove(temporary); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	// 临时项排他创建，索引发布者在锁内独占此名称空间。
@@ -215,12 +248,15 @@ func (s *Store) checkpoint() error {
 	}
 	// os.File.Write 对短写返回错误，只有整份 JSON 写完才允许同步和发布。
 	// 关闭错误同样影响提交结果，即使先前 fsync 成功也不能忽略。
+	indexOpened := time.Now()
 	_, writeErr := file.Write(data)
+	indexWritten := time.Now()
 	if writeErr == nil {
 		writeErr = file.Sync()
 	}
 	// 必须同时处理写入、同步与关闭三个结果，不能仅依据 rename 判断成功。
 	// 旧快照在新快照完整发布前仍是唯一查询边界。
+	indexSynced := time.Now()
 	closeErr := file.Close()
 	if writeErr != nil {
 		return fmt.Errorf("write recording index snapshot: %w", writeErr)
@@ -234,10 +270,19 @@ func (s *Store) checkpoint() error {
 	if err = s.dir.Rename(temporary, s.index.ID+".idx", true); err != nil {
 		return err
 	}
+	renamed := time.Now()
 	if err = s.dir.Sync(); err != nil {
 		return err
 	}
 	s.lastCheckpoint = time.Now()
+	// 单调耗时区分媒体、索引文件和目录同步。墙钟边界只用来关联生产者记录的满队列时刻。
+	// 只记录较慢的提交，不在逐帧分发中执行任何日志或磁盘操作。
+	if s.lastCheckpoint.Sub(started) >= 200*time.Millisecond || (!writeStarted.IsZero() && s.lastCheckpoint.Sub(writeStarted) >= 200*time.Millisecond) {
+		slog.Warn("recording checkpoint slow", "start_us", started.UnixMicro(), "end_us", s.lastCheckpoint.UnixMicro(),
+			"media_sync_us", mediaSynced.Sub(started).Microseconds(), "index_prepare_us", indexOpened.Sub(mediaSynced).Microseconds(),
+			"index_write_us", indexWritten.Sub(indexOpened).Microseconds(), "index_sync_us", indexSynced.Sub(indexWritten).Microseconds(),
+			"close_rename_us", renamed.Sub(indexSynced).Microseconds(), "dir_sync_us", s.lastCheckpoint.Sub(renamed).Microseconds())
+	}
 	if s.onCommit != nil {
 		s.onCommit()
 	}
@@ -271,7 +316,11 @@ func (s *Store) begin(init []byte, utc int64, capture uint64) error {
 	if _, err = rand.Read(businessID[:]); err != nil {
 		return err
 	}
-	s.index = Index{RecordingID: "rec-" + hex.EncodeToString(businessID[:]), Audio: s.options.Audio, SchemaVersion: 2, ID: id, Mode: "continuous", StartUTCUS: utc, EndUTCUS: utc, CaptureStartUS: capture, ClockMapping: "producer_pts_to_receive_utc", TimeScale: 1000000, InitBytes: uint32(len(init)), InitSHA256: hex.EncodeToString(sum[:]), Bytes: uint64(len(init))}
+	schema := 2
+	if s.detector != nil && s.detector.enabled.Load() {
+		schema = 3
+	}
+	s.index = Index{RecordingID: "rec-" + hex.EncodeToString(businessID[:]), Audio: s.options.Audio, SchemaVersion: schema, ID: id, Mode: "continuous", StartUTCUS: utc, EndUTCUS: utc, CaptureStartUS: capture, ClockMapping: "producer_pts_to_receive_utc", TimeScale: 1000000, InitBytes: uint32(len(init)), InitSHA256: hex.EncodeToString(sum[:]), Bytes: uint64(len(init))}
 	// 初始化先写后同步，空快照只能引用实际已经提交的初始化字节。
 	// 初次快照前失败的文件在重启时由孤立初始化判定处理。
 	// 初始化追加和首次空快照也可能失败，错误后保留 partial 由恢复识别。
@@ -280,7 +329,13 @@ func (s *Store) begin(init []byte, utc int64, capture uint64) error {
 	if _, err = file.Write(init); err != nil {
 		return err
 	}
-	return s.checkpoint()
+	if err := s.checkpoint(); err != nil {
+		return err // 不能发布没有完成索引提交的身份。
+	}
+	// 目录同步结束后，后续 GOP 复用这条路径。
+	// 活动索引同样占据业务身份，重复身份不能因尚未切段而漏判。
+	s.catalog.recordPath(s.dir.Identity(), s.index.RecordingID, s.index.ID)
+	return nil
 }
 
 // WriteGOP 将完整、可独立恢复的 GOP 写成一个 fMP4 分片。
@@ -299,9 +354,10 @@ func (s *Store) writeAV(init []byte, start uint64, utc int64, samples []*fmp4.Sa
 	// 诊断使用 Go 单调时钟，NTP 改时不会被误记为磁盘操作变慢。
 	// 阈值只说明一次调用耗时，不将它冒充 TF 某个系统调用的测量结果。
 	writeStarted := time.Now()
+	var mediaWrite, spaceTime, muxTime, validateTime, checkpointTime time.Duration
 	defer func() {
 		if elapsed := time.Since(writeStarted); elapsed > 200*time.Millisecond {
-			slog.Warn("recording storage operation slow", "elapsed_ms", elapsed.Milliseconds(), "recording_id", s.index.ID)
+			slog.Warn("recording storage operation slow", "elapsed_ms", elapsed.Milliseconds(), "start_us", writeStarted.UnixMicro(), "end_us", writeStarted.Add(elapsed).UnixMicro(), "space_us", spaceTime.Microseconds(), "mux_us", muxTime.Microseconds(), "media_write_us", mediaWrite.Microseconds(), "hash_validate_us", validateTime.Microseconds(), "checkpoint_us", checkpointTime.Microseconds(), "recording_id", s.index.ID)
 		}
 	}()
 	// 命名返回值让所有失败路径统一进入禁止再发布状态。
@@ -344,7 +400,7 @@ func (s *Store) writeAV(init []byte, start uint64, utc int64, samples []*fmp4.Sa
 	// 轮转始终发生在完整 GOP 前，旧文件结束后新文件从本组 IDR 开始。
 	// 回退时间不能无符号下溢，先比较再做相对时间减法。
 	// 文件字节、目标时长和分片数量限制任何一项达到都立即轮转。
-	if s.file != nil && (start < s.index.CaptureStartUS || start-s.index.CaptureStartUS >= uint64(s.options.SegmentSeconds)*1000000 || s.index.Bytes+payload+65536 > fileLimit || len(s.index.Fragments) >= MaxParts) {
+	if s.rotationDue(start) || (s.file != nil && s.index.Bytes+payload+65536 > fileLimit) {
 		if err := s.Finish("split"); err != nil {
 			return err
 		}
@@ -352,9 +408,11 @@ func (s *Store) writeAV(init []byte, start uint64, utc int64, samples []*fmp4.Sa
 	// 预留不止媒体载荷，还包括最坏索引快照及容器头部。
 	// 先回收可删除历史再创建新文件，避免创建后无法同步空索引。
 	// 当前 partial 在另一条预算中计入，绝不纳入历史删除候选。
+	spaceAt := time.Now()
 	if err := s.ensureSpace(payload + MaxIndexBytes + 65536); err != nil {
 		return err
 	}
+	spaceTime = time.Since(spaceAt)
 	if s.file == nil {
 		if err := s.begin(init, utc, start); err != nil {
 			return err
@@ -393,29 +451,39 @@ func (s *Store) writeAV(init []byte, start uint64, utc int64, samples []*fmp4.Sa
 		part.Tracks = append(part.Tracks, &fmp4.PartTrack{ID: 2, BaseTime: (firstAudio - s.index.CaptureStartUS) * 16000 / 1000000, Samples: audio})
 	}
 	buffer := &boundedBuffer{limit: MaxGOPBytes + 65536}
+	muxAt := time.Now()
 	if err := part.Marshal(buffer); err != nil {
 		return fmt.Errorf("mux recording fragment: %w", err)
 	}
+	muxTime = time.Since(muxAt)
 	data := buffer.data
 	// 媒体追加失败不改变索引；下次恢复会丢弃未提交尾部。
+	writeAt := time.Now()
 	if _, err := s.file.Write(data); err != nil {
 		return fmt.Errorf("append recording fragment: %w", err)
 	}
+	mediaWrite = time.Since(writeAt)
 	// 只有整块成功追加才推进内存索引；半写不产生新的可见范围。
 	// 摘要覆盖实际 moof/mdat 字节，恢复可以发现陈旧簇、截断或错误尾部。
 	// 内存进度还需下一次 checkpoint，尚不等于查询可见事实。
+	validateAt := time.Now()
 	sum := sha256.Sum256(data)
 	s.index.Fragments = append(s.index.Fragments, Fragment{Offset: s.index.Bytes, Length: uint32(len(data)), StartUS: relative, EndUS: relative + duration, SHA256: hex.EncodeToString(sum[:]), Samples: uint32(len(samples))})
 	s.index.Bytes += uint64(len(data))
 	s.index.EndUTCUS = s.index.StartUTCUS + int64(relative+duration)
+	s.detector.collect(&s.index, false)
 	if err := s.index.Validate(s.index.ID); err != nil {
 		return err
 	}
 	// 同步节拍与 GOP 边界独立，不要求每个片段都立即刷新卡缓存。
 	// Finish 会无条件提交最后进度，正常退出不等待下一次节拍。
 	// 同步失败进入统一失败状态，后续 Close 只释放句柄。
+	validateTime = time.Since(validateAt)
 	if time.Since(s.lastCheckpoint) >= s.options.SyncInterval {
-		return s.checkpoint()
+		checkpointAt := time.Now()
+		err := s.timedCheckpoint(writeStarted)
+		checkpointTime = time.Since(checkpointAt)
+		return err
 	}
 	return nil
 }
@@ -445,16 +513,20 @@ func (s *Store) Finish(reason string) (result error) {
 		if err := file.Close(); err != nil {
 			return err
 		}
+		// 这里仅处理尚无媒体样本的本代空对象，不扩展到已完成历史。
+		// 个别叶子不存在可幂等继续，权限或挂载失败不能忽略。
 		for _, suffix := range []string{".partial", ".idx"} {
-			if err := s.dir.Remove(s.index.ID + suffix); err != nil && !os.IsNotExist(err) {
+			if err := s.dir.Remove(s.index.ID + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		}
+		s.catalog.forgetPath(s.dir.Identity(), s.index.RecordingID)
 		return s.dir.Sync()
 	}
 	// 先发布 complete 快照，再将 partial 原子改名为 mp4。
 	// 此窗口崩溃时恢复仍可从完整索引和 partial 确认提交边界。
 	// 查询也兼容该短暂名称窗口，不必等文件最终轮转才能看已提交前缀。
+	s.detector.seal(&s.index)
 	s.index.Complete = true
 	s.index.Reason = reason
 	if s.index.RecordingID != "" {
@@ -468,7 +540,7 @@ func (s *Store) Finish(reason string) (result error) {
 		return err
 	}
 	// 发件箱在视频循环淘汰之后仍独立保留，缓存满时明确阻止新关键提交。
-	if err := saveReport(s.dir, s.index); err != nil {
+	if err := s.catalog.reports.save(s.dir, s.index); err != nil {
 		return err
 	}
 	// 先完成文件 Sync，再关闭媒体句柄；Close 的成功不能代替 Sync。
@@ -491,8 +563,8 @@ func (s *Store) Finish(reason string) (result error) {
 	// 历史排序对全部模式统一，未来事件片也不默认永久锁定。
 	data, _ := json.Marshal(s.index)
 	size := s.index.Bytes + uint64(len(data))
-	slog.Info("recording clip committed", "recording_id", s.index.ID, "start_utc_us", s.index.StartUTCUS, "end_utc_us", s.index.EndUTCUS, "bytes", s.index.Bytes, "reason", reason)
-	s.history = append(s.history, closedClip{s.index.ID, s.index.StartUTCUS, size})
+	slog.Info("recording clip committed", "recording_id", s.index.ID, "start_utc_us", s.index.StartUTCUS, "end_utc_us", s.index.EndUTCUS, "bytes", s.index.Bytes, "reason", reason, "detections", len(s.index.Marks))
+	s.history = append(s.history, closedClip{s.index.RecordingID, s.index.ID, s.index.StartUTCUS, size})
 	s.used += size
 	s.sortHistory()
 	return nil
@@ -554,6 +626,7 @@ func (s *Store) ensureSpace(additional uint64) error {
 		slog.Info("oldest recording recycled", "recording_id", oldest.id)
 		// 实际删除事务完成才更新内存计费，失败时保留旧摘要并终止本次尝试。
 		// 下次启动从磁盘事务重建历史，不能依赖故障前的内存继续运行。
+		s.catalog.forgetPath(s.dir.Identity(), oldest.logical)
 		s.history = s.history[1:]
 		s.used -= oldest.bytes
 	}
@@ -568,11 +641,15 @@ func (s *Store) removeTombstone(id string) error {
 	// 墓碑只授权删除最终媒体及自身，活动 partial 永不在此操作集合。
 	// ENOENT 可表示崩溃前已完成该步；其他错误必须中断继续录制。
 	// 名称验证在任何删除前进行，调用者无法传入路径组件。
+	// 墓碑删除属于已确认的旧片回收；缺失对象不必再次制造失败。
+	// 每项仍只调用 Remove 单个受管叶子，错误链不改变删除范围。
 	for _, suffix := range []string{".mp4", ".deleting", ".jpg", ".sent.tmp"} {
-		if err := s.dir.Remove(id + suffix); err != nil && !os.IsNotExist(err) {
+		if err := s.dir.Remove(id + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
+	// 已完成封面平时不参与轮询；离开保留集合时重新检查孤儿状态。
+	s.catalog.covers.touch(s.dir.Identity(), id)
 	pending, e := s.dir.Open(id+".event", false)
 	if e == nil {
 		_ = pending.Close()
@@ -606,6 +683,7 @@ func (s *Store) Close() error {
 	// 目录最后关闭，所有前面的清理操作都继续使用同一固定挂载。
 	// 锁在媒体句柄之后释放，使另一个进程不能在前一个仍修改文件时恢复。
 	// 最后关闭根描述符，保持所有已借出的子对象先归还的顺序。
+	s.catalog.releaseWriter(s.dir.Identity())
 	if e := s.lock.Close(); err == nil {
 		err = e
 	}
@@ -640,6 +718,8 @@ func (s *Store) recover() error {
 			return err
 		}
 		if strings.HasSuffix(name, ".idx") || strings.HasSuffix(name, ".deleting") {
+			// 名称集合只是当前受管目录的一次有界快照，不是可删除文件的授权。
+			// 正式索引内容稍后还要经过 ID、版本、范围和摘要验证。
 			names = append(names, name)
 			if len(names) > s.options.MaxSegments+16 {
 				return errors.New("recording catalog exceeds configured bound")
@@ -651,6 +731,8 @@ func (s *Store) recover() error {
 	}
 	// 先建立索引身份集合，未索引 partial 的处理不能误伤已有持久快照。
 	// 墓碑也占有原 ID，防止未完成删除事务被当成全新空文件处理。
+	// 集合同时涵盖正常索引和删除墓碑，避免把事务中对象当成孤立新片。
+	// 所有权仍是这个 Store 的目录锁，没有跨服务共享可变恢复状态。
 	indexed := make(map[string]bool, len(names))
 	// 正式索引和墓碑分别处理，普通无关扩展名不参与恢复或循环覆盖。
 	// 每个对象都需要严格身份验证；未知名称不产生可删除的授权。
@@ -661,9 +743,13 @@ func (s *Store) recover() error {
 		id := strings.TrimSuffix(strings.TrimSuffix(name, ".idx"), ".deleting")
 		indexed[id] = true
 	}
+	// 恢复扫描期间没有新外部输入参与文件名拼接，仍只处理严格受管 ID。
+	// 固定目录描述符约束真实挂载，卡消失不会自动改写同名 NAND 路径。
 	// 无法证明内容为空的孤立文件最多保留十六代，超限明确要求修复。
 	// 用集合计数以适应遍历中 rename 后同一个文件被再次看到的情况。
 	// 预算限制隔离区增长，不用自动删除未知媒体换取继续运行。
+	// 孤立对象按身份而非目录遍历次数计数，避免 rename 后重复计入。
+	// 到达保留预算时失败保留证据，不通过删除媒体维持表面健康。
 	orphanIDs := make(map[string]bool)
 	markOrphan := func(id string) error {
 		orphanIDs[id] = true
@@ -695,12 +781,16 @@ func (s *Store) recover() error {
 		if !recordID.MatchString(id) || indexed[id] {
 			return nil
 		}
+		// 未索引对象先只读检查，不因为文件后缀为 partial 就立即截断。
+		// 打开失败的原始错误身份保留，由调用者决定故障而不是猜测数据为空。
 		file, err := s.dir.Open(name, false)
 		if err != nil {
 			return err
 		}
 		// 索引 Bytes 是已承诺前缀，媒体更短说明持久内容不一致。
 		// 遇到这种情况保留证据并停止，不通过降低索引长度来掩盖损坏。
+		// 以打开后的文件属性核对长度，不能只信任此前的目录项或索引数字。
+		// 已提交范围比媒体长时立即保留原件报错，不缩减承诺边界。
 		stat, err := file.Stat()
 		if err != nil {
 			file.Close()
@@ -721,6 +811,8 @@ func (s *Store) recover() error {
 		if err != nil {
 			return err
 		}
+		// 只有结构能证明未包含媒体样本时才清理，单看文件较小不足以判断。
+		// 文件已经关闭，因此清理不会留下持有旧簇的本进程句柄。
 		if initializationOnly(data) {
 			return s.dir.Remove(name)
 		}
@@ -743,6 +835,8 @@ func (s *Store) recover() error {
 		// 墓碑内容必须是合法 complete 索引才可继续删除最终媒体。
 		// 伪造空文件或损坏 JSON 不能凭后缀触发删除。
 		// 恢复删除后不把该片加入历史，查询范围也不会再包含它。
+		// 先处理上次已持久进入删除事务的对象，再登记普通历史。
+		// 读取墓碑失败不能退回对同名媒体做任意删除。
 		if strings.HasSuffix(name, ".deleting") {
 			file, err := s.dir.Open(name, false)
 			if err != nil {
@@ -758,6 +852,8 @@ func (s *Store) recover() error {
 			}
 			continue
 		}
+		// 当前 .idx 是唯一可见提交事实，临时索引与媒体未提交尾部不参与恢复范围。
+		// readIndex 包含边界和版本检查，不使用文件 mtime 推断完整性。
 		index, err := readIndex(s.dir, id)
 		if err != nil {
 			return err
@@ -765,15 +861,21 @@ func (s *Store) recover() error {
 		// 先找最终名称，再兼容已提交而尚未改名的 partial。
 		// 两者都不存在时索引已无媒体，移除悬空目录条目而不伪造覆盖。
 		// 权限、挂载或其他错误不能被当成文件已删除。
+		// Directory.Open 会包装系统错误，必须沿错误链识别 ENOENT。
+		// os.IsNotExist 不展开任意 fmt 包装，会让正常 partial 恢复被误判为硬故障。
 		file, err := s.dir.Open(id+".mp4", false)
+		// 最终名与 partial 各只尝试一次，不扫描其他文件冒充同一业务身份。
+		// 仅 ENOENT 触发备用名；访问被拒或介质错误仍须保留并失败。
 		partial := false
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			file, err = s.dir.Open(id+".partial", false)
 			partial = true
 		}
 		// 媒体缺失只允许移除该 ID 的悬空索引，不产生新的录像或时间范围。
 		// 下一次查询应看见覆盖缺口，而不是仍返回无法打开的文件。
-		if os.IsNotExist(err) {
+		// 走到这里表示两种媒体名都确实不存在，不能用这个分支跳过损坏校验。
+		// 只移除悬空索引，平台查询会呈现真实缺口，不新建空录像。
+		if errors.Is(err, os.ErrNotExist) {
 			if err = s.dir.Remove(id + ".idx"); err != nil {
 				return err
 			}
@@ -794,8 +896,12 @@ func (s *Store) recover() error {
 		// 截尾前先验证初始化摘要和每个已索引分片的结构与摘要。
 		// 未提交尾部不参与验证，恢复目标就是最后一次可证明的持久提交。
 		// 已提交范围损坏则保留原文件并失败，不能为继续录制静默丢弃历史。
+		// partial 可能有已同步但尚未索引的尾部，恢复只承认正式快照的前缀。
+		// 无论索引 complete 标志如何，备用名成功都先校验原数据再发布最终名。
 		if partial {
 			// 恢复必须验证每个已索引分片的摘要，不能将 FAT 陈旧簇当作录像。
+			// 校验读取受根恢复上下文约束，取消不扩大已声明的片段范围。
+			// 摘要或容器不一致仍是硬故障，错误分类修复不能绕过内容验证。
 			if err = verifyCommittedContext(s.options.recoveryContext, file, index); err != nil {
 				file.Close()
 				return err
@@ -804,8 +910,10 @@ func (s *Store) recover() error {
 			// 空索引没有任何可播放样本，初始化校验通过才允许清理这个文件对。
 			// 文件名合法并不意味着内容为空，判断依据是已验证快照与媒体初始化。
 			if len(index.Fragments) == 0 {
+				// 已验证但没有任何片段的初始化文件对不属于可播放历史。
+				// 清理的缺项按错误链识别；其他错误不转成成功或创建替代文件。
 				for _, suffix := range []string{".partial", ".idx"} {
-					if err = s.dir.Remove(id + suffix); err != nil && !os.IsNotExist(err) {
+					if err = s.dir.Remove(id + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
 						return err
 					}
 				}
@@ -814,14 +922,20 @@ func (s *Store) recover() error {
 			// 校验使用只读句柄，确认后再以受限 Writable 取得截尾权限。
 			// 只允许缩到已验证 Bytes，不扫描尾部猜测“看起来完整”的额外片段。
 			// 恢复文件经正常 Finish 提交和改名，后续循环清理顺序保持一致。
+			// 只读验证完成后重新取得已存在 partial 的可写句柄，不使用创建或清空选项。
+			// Store 持锁保证同一目录内没有另一个写入器在两次打开间改变文件。
 			writable, err := s.dir.Writable(id + ".partial")
 			if err != nil {
 				return err
 			}
+			// Bytes 已由索引校验限在单文件预算内，转 int64 不会发生上溢。
+			// 只裁去未提交尾部；已提交字节和原 UTC 时间都必须保持。
 			if err = writable.Truncate(int64(index.Bytes)); err != nil {
 				writable.Close()
 				return err
 			}
+			// 写句柄交给当前 Store 后沿正常 Finish 路径提交 complete 并改名。
+			// 沿用原 recordingId，不把一次异常恢复上报成全新的录像身份。
 			s.file = writable
 			s.index = index
 			if err = s.Finish("recovered"); err != nil {
@@ -836,16 +950,20 @@ func (s *Store) recover() error {
 		if !index.Complete || uint64(stat.Size()) != index.Bytes {
 			return errors.New("published recording/index boundary mismatch")
 		}
+		// 已发布历史通过目录登记后不修改内容，丢弃当前只读句柄即可。
+		// 后续回放按片段再次验证，恢复登记成功不代替完整解码验收。
 		// 最终文件已精确符合快照范围，重算逻辑占用只用于配额而非媒体校验。
 		// 恢复顺序不一定按时间排列，全部登记后统一 sortHistory。
 		// 完整历史以索引记录的起点与实际文件大小计费，恢复后重建相同顺序。
 		// 不使用当前墙上时间更新旧文件，校时不会把历史变成新录像。
-		if err := saveReport(s.dir, index); err != nil {
+		if err := s.catalog.reports.save(s.dir, index); err != nil {
 			return err
 		}
+		// 历史占用只保留有界摘要，后续查询和回放仍需重新读取正式索引。
+		// 恢复不常驻保存整卡 GOP，媒体总量不会直接决定 Go 堆大小。
 		data, _ := json.Marshal(index)
 		size := uint64(stat.Size()) + uint64(len(data))
-		s.history = append(s.history, closedClip{id, index.StartUTCUS, size})
+		s.history = append(s.history, closedClip{index.RecordingID, id, index.StartUTCUS, size})
 		s.used += size
 	}
 	s.sortHistory()
@@ -1045,6 +1163,13 @@ func initializationOnly(data []byte) bool {
 	return init.Unmarshal(bytes.NewReader(data)) == nil
 }
 
+// rotationDue 只查询当前单写者持有的状态，所有调用者使用相同的轮转条件。
+// 字节配额依赖实际 GOP 大小，在 writeAV 封装前另行核对。
+func (s *Store) rotationDue(pts uint64) bool {
+	return s.file != nil && (pts < s.index.CaptureStartUS || pts-s.index.CaptureStartUS >= uint64(s.options.SegmentSeconds)*1000000 ||
+		len(s.index.Fragments) >= MaxParts || len(s.index.Marks) >= 96)
+}
+
 // BeginGOP 在首个真实 IDR 已解析后创建初始化快照，并按时间轮转旧段。
 // 提前生成身份使抓图发生在录像段内部，不能结束后拿下一段画面冒充。
 func (s *Store) BeginGOP(init []byte, start uint64, utc int64) (result error) {
@@ -1056,9 +1181,7 @@ func (s *Store) BeginGOP(init []byte, start uint64, utc int64) (result error) {
 	if s.failed {
 		return errors.New("recording writer requires recovery")
 	}
-	if s.file != nil && (start < s.index.CaptureStartUS ||
-		start-s.index.CaptureStartUS >= uint64(s.options.SegmentSeconds)*1000000 ||
-		len(s.index.Fragments) >= MaxParts) {
+	if s.rotationDue(start) {
 		if err := s.Finish("split"); err != nil {
 			return err
 		}

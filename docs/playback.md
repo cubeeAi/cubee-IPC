@@ -4,7 +4,7 @@
 
 ## 当前范围
 
-设备代码支持本地 sd0、通道 0、完成的 continuous 录像、无声 1 倍速。播放、暂停、暂停后拖动、恢复、停止、状态查询和心跳均已接入。事件录像、历史音频、倍速、云录像不宣称支持；不支持的请求明确失败。
+设备代码支持本地 sd0、通道 0、完成的 continuous 录像、1 倍速视频及经会话授权的历史音频。播放、暂停、暂停后拖动、恢复、停止、状态查询和心跳均已接入。事件录像、倍速、云录像不宣称支持；不支持的请求明确失败。
 
 回放与直播共用一路观看容量，录像写入保持独立。回放不获取摄像头、麦克风或扬声器引用；但按产品现有合同，cameraEnabled=false 仍会拒绝或结束所有观看。recordingSettings.enabled=false 不阻止读取已有片段。
 
@@ -18,15 +18,27 @@
 6. 实际文件、IDR 与首帧交付 SDK 成功后返回 COMPLETED，状态绑定当前 generation 和真实 track SID。
 7. 平台 stopPlayback、观看者离房、MQTT/RTC 断线、到期或全局关闭均取消读取并退房；资源释放后才最终确认。
 
-data topic 为 cubee.ipc.playback.v1，完整 UTF-8 JSON 上限 4096 字节。媒体使用标准 H.264 WebRTC 轨道；控制不传文件字节，语音 topic 的 1024 字节限制不变。
+data topic 为 cubee.ipc.playback.v1，完整 UTF-8 JSON 上限 4096 字节。视频使用 H.264，历史音频使用独立的标准 Opus WebRTC 轨道；控制不传文件字节，语音 topic 的 1024 字节限制不变。
+
+## C 端播放录像声音
+
+1. 调用 `POST /api/devices/{deviceId}/playback/sessions`，请求体传 `{"source":"local","storageId":"sd0","channel":0,"audioAllowed":true}`。以返回的授权为准。等 `startPlayback` 的业务状态到达 `DONE`，再用 `sessionId` 调用 `POST /api/devices/{deviceId}/playback/token`，以观看者身份加入独立的回放房间。
+2. 在 `cubee.ipc.playback.v1` 上向本设备的 LiveKit identity 定向、可靠发送 `playback.state.get`。收到 `capabilities.audio=true` 和 `capabilities.audioAllowed=true` 后，在原有 `playback.open` 信封的 payload 增加 `"audioEnabled":true`。传实际 `recordingId`、UTC 毫秒 `positionAt` 和最新 `expectedGeneration`。省略音频选项时按静音打开。
+3. 收到设备发来的 `type="ack"`、`payload.code="COMPLETED"`（`ackOf` 对应本次请求），或同步到最新 `playing` 状态后，用该代 `state.audioTrackSid` 匹配该设备发布的远端 `playback.audio`。订阅并开启本地输出，视频对应 `videoTrackSid`。轨道发布回调可能早于 ACK，保留当前 publication 并在状态改变时重新匹配。Web 在用户点击“播放声音”时调用 LiveKit 的 `room.startAudio()`，把已订阅音轨 attach 到未静音的音频元素。移动端使用 SDK 的远端音轨播放和系统媒体输出，无须申请麦克风权限。
+4. 暂停、停止或切换代次时解除旧轨绑定；恢复或拖动后按新 SID 重新订阅。若只是暂时静音，可直接静音本地输出。原本以无声选项打开的录像要开启声音，需用当前代次和位置重新发送有声 `playback.open`。
+5. `AUDIO_NOT_ALLOWED` 表示本次会话缺少历史听音授权，`NO_AUDIO_TRACK` 表示文件没有音轨，`UNSUPPORTED_AUDIO` 表示设备缺少回放解码能力。若用户选择继续看画面，用新的请求和最新代次以 `audioEnabled=false` 打开。
+
+观看期间每 10 秒发一次新的 `playback.ping`（payload 为 `{}`）；30 秒没有新的有效请求，设备会结束会话。退出时调用 `POST /api/devices/{deviceId}/playback/sessions/{sessionId}/stop`。旧固件回报 `capabilities.audio=false` 时，继续以静音选项播放。
+
+设备从录像按实际 AAC 时间戳取样，软件解码 16 kHz 单声道，再以 20 ms Opus 包和 48 kHz RTP 时钟发送。两条轨道共享回放时间轴。暂停、拖动和关闭都会释放旧代的解码状态。历史声音无需启动现场麦克风。
 
 ## 读取、定位与覆盖
 
-使用 recordingIndexed 的 recordingId，不能用物理文件名代替。设备核对完成索引 schema 2 的独立业务身份，按实际分片范围定位。旧 schema 1 没有业务 ID，不伪造历史远程播放身份。
+使用 recordingIndexed 的 recordingId，不能用物理文件名代替。设备核对完成索引 schema 2 或 3 的独立业务身份，按实际分片范围定位。旧 schema 1 没有业务 ID，不伪造历史远程播放身份。
 
-定位回到同一可播区间内不晚于目标的 IDR，分别返回 requestedAt 与实际 positionAt。窗口尾部按 endAt 限制展示时长，不把缺口中的请求悄悄挪到邻近片段。gapPolicy=skip 在同一逻辑录像内跳过并上报真实缺口；stop 在缺口前结束。
+定位回到同一可播区间内不晚于目标的 IDR，分别返回 requestedAt 与实际 positionAt。窗口尾部按 endAt 限制展示时长，不把缺口中的请求悄悄挪到邻近片段。回放工作者与录像索引按相同规则判定连续性。相邻 GOP 不足一毫秒的取整尾差允许连续播放。达到一毫秒时，gapPolicy=skip 跳过并上报缺口，stop 在缺口前结束。
 
-首次选片有界扫描索引；同一观看对当前录像缓存已核对的逻辑/物理身份，后续拖动不再重复扫描整卡。该缓存不持有文件，重新定位仍检查真实挂载、正式索引、初始化与目标分片摘要。首次查找的满卡规模性能仍待实板验收。
+录像写者在恢复时建立业务 ID 到文件 ID 的有界目录，创建、回收时同步更新。停录时由存储观察者为已挂载的历史卡预热。新的观看会话与切换录像均复用同一目录；尚未建表时首次查询会扫描正式索引。每次打开仍核对挂载代际、正式索引、初始化和目标分片摘要，未确认的重复身份返回损坏。满卡规模的板端首帧时间仍待实测。
 
 读取器最多缓存一个 GOP，同时限制两秒与字节上限；单个 AU 使用现有 512 KiB 视频预算。分片读完即关闭媒体 FD。暂停、停止和失败释放目录与缓存，恢复重新打开；墓碑或文件删除返回 RECORDING_REMOVED，首次不存在返回 RECORDING_NOT_FOUND。写入和最早循环覆盖优先，不长期锁住旧录像。
 

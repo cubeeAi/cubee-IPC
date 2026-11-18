@@ -21,6 +21,8 @@ package recording
 
 import (
 	"errors"
+	"fmt"
+
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4"
 	"github.com/cubeeAi/cubee-IPC/internal/media"
 )
@@ -62,7 +64,7 @@ func (e *Engine) PushAudio(frame media.AudioFrame) error {
 	// 同一代必须连续，丢包、时间倒退或重贴旧帧都会在这里失败。
 	// 不拿视频帧率推算音频时间，也不把标准 Opus 包送入 AAC 轨。
 	if e.audioLast != 0 && frame.TimestampUS != e.audioLast+64000 {
-		return errors.New("recording audio timestamp gap or clock mismatch")
+		return fmt.Errorf("recording audio timestamp gap or clock mismatch: previous_us=%d current_us=%d", e.audioLast, frame.TimestampUS)
 	}
 	if len(e.audioSamples) >= 64 {
 		return errors.New("recording audio buffer exceeded")

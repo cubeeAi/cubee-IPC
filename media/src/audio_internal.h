@@ -2,6 +2,7 @@
 #ifndef CUBEE_AUDIO_INTERNAL_H
 #define CUBEE_AUDIO_INTERNAL_H
 #include "cubee_audio.h"
+#include "audio_capture.h"
 #include "cubee_audio_codec.h"
 #include "ss_mpi_audio.h"
 #include "ss_aacenc.h"
@@ -27,15 +28,10 @@ struct cubee_audio_device {
     // aac_encoder 与 AI 线程同寿命，运行中只切换原子录音意图。
     // 服务线程必须等采集 join 后才能 close 编码器，禁止并发释放。
     ot_aac_encoder *aac_encoder;
-    // aac_pcm 只归采集线程写；每轮 AI 的 320 点逐步填满一个 AAC 块。
-    // 不足一块的尾部不能独立编码，也不能以静音补成真实采集。
-    int16_t aac_pcm[1024];
-    // aac_count 是已复制样本数，不是字节数；任何时刻不超过 1024。
-    // record_generation 变化时清零，避免跨两次许可拼接一帧。
-    size_t aac_count;
-    // aac_timestamp 指向当前块首个真实采样的微秒 PTS。
-    // AAC 编码完成较晚，不改变其采集时刻或视频归属。
-    uint64_t aac_timestamp;
+    // 只由采集线程拼块；新代际丢弃旧半包并重新锚定采集 PTS。
+    struct cubee_aac_capture aac_capture;
+    // 单向通知服务线程结束出错的录音代际，不打断仍在使用 AI 的直播听音。
+    _Atomic uint32_t record_fault_generation;
     _Atomic uint32_t mic_generation, talk_generation;
     // running 控制线程结束，ready 证明已取得并编码过真实 AI 帧。
     atomic_int running, ready, fault;

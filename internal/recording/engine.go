@@ -29,8 +29,10 @@ type Engine struct {
 	audioSamples []audioSample
 	audioLast    uint64
 
-	// store 的打开、写入及关闭均归同一个录像工作者，未跨线程共享。
-	store *Store
+	// store 同一时刻只有一个所有者；自然轮转期间仅把它借给 rotation 对应的任务。
+	// 新 GOP 的压缩样本仍由 Engine 收集，不与磁盘任务共享或新增一份媒体队列。
+	rotation <-chan error
+	store    *Store
 	// requestKeyframe 交回媒体管理器合并投递，录像器不直接调用 SDK。
 	requestKeyframe func()
 	// init 和参数集是本工作者持有的副本，不能借用输入 AU 的易失切片。
@@ -79,6 +81,11 @@ func (e *Engine) waitForKey() {
 // flush 将完整参考链交给存储工作者，返回前不再保留样本载荷。
 // UTC 区间由生产者单调 PTS 映射，磁盘变慢不会改变录像拍摄顺序。
 func (e *Engine) flush() error {
+	// 本次要追加媒体、处理断流或结束代际时，先收回之前借出的 Store。
+	// 空 GOP 同样要等待，否则取消可能在归还目录锁前销毁仍被使用的句柄。
+	if err := e.waitRotation(); err != nil {
+		return err
+	}
 	if len(e.samples) == 0 {
 		return nil
 	}
@@ -177,7 +184,7 @@ func (e *Engine) Push(frame media.Frame) error {
 		if frame.TimestampUS >= e.last.TimestampUS {
 			ptsDelta = frame.TimestampUS - e.last.TimestampUS
 		}
-		slog.Warn("recording input discontinuity", "previous_sequence", e.last.Sequence, "sequence", frame.Sequence, "pts_delta_us", ptsDelta, "pts_regressed", frame.TimestampUS < e.last.TimestampUS, "input_age_ms", time.Since(observed).Milliseconds(), "clock_changed", clockChanged)
+		slog.Warn("recording input discontinuity", "previous_sequence", e.last.Sequence, "sequence", frame.Sequence, "pts_delta_us", ptsDelta, "pts_regressed", frame.TimestampUS < e.last.TimestampUS, "input_age_ms", time.Since(observed).Milliseconds(), "clock_changed", clockChanged, "queue_full_at_us", frame.RecorderOverflowAtUS, "queue_full_sequence", frame.RecorderOverflowSequence)
 		if err = e.flush(); err != nil {
 			return err
 		}
@@ -189,9 +196,18 @@ func (e *Engine) Push(frame media.Frame) error {
 			return err
 		}
 		e.waitForKey()
+		// 只有真实生产者 PTS 回退才重置检测代际，普通 UTC 校准不会改变 NPU 的时基。
+		if frame.TimestampUS < e.last.TimestampUS {
+			e.store.detector.resetClock()
+		}
 		if clockChanged || frame.TimestampUS < e.anchorPTS {
 			e.anchored = false
 		}
+	}
+	// 双轨分片以实际相邻视频 PTS 定界。固定帧率的标称时长只用于最后一帧；
+	// 累加取整后的时长会在相邻 GOP 间遗漏或重复归属恰好落在边界的 AAC 包。
+	if e.store.options.Audio && !gap && !clockChanged && e.last.TimestampUS != 0 && len(e.samples) > 0 {
+		e.samples[len(e.samples)-1].Duration = uint32(frame.TimestampUS - e.last.TimestampUS)
 	}
 	// 保存头部事实，不保存上一帧媒体载荷，避免额外滞留一个大 AU。
 	e.last = frame
@@ -200,6 +216,15 @@ func (e *Engine) Push(frame media.Frame) error {
 	// 正常首帧就是 IDR 时可以直接向下建立参数与时间映射。
 	if e.waiting && !key {
 		return nil
+	}
+	if e.waiting && e.store.options.Audio {
+		// 视频可先于 AAC 就绪。只从音频能覆盖的 IDR 开始，旧视频不补静音。
+		// 第一个 AAC 包可以晚于 IDR 不足一包，容器保留它相对画面的真实偏移。
+		if len(e.audioSamples) == 0 || (e.audioSamples[0].pts > frame.TimestampUS &&
+			e.audioSamples[0].pts-frame.TimestampUS >= 64000) {
+			e.waitForKey()
+			return nil
+		}
 	}
 	// Annex B 到 AVCC 转换必须在完整 AU 上执行，保持原帧的全部切片。
 	// 库解析结果暂时借用输入；正式样本封装会建立本工作者持有的字节。
@@ -252,9 +277,9 @@ func (e *Engine) Push(frame media.Frame) error {
 			e.anchorUTC = observed.UnixMicro()
 			e.anchored = true
 		}
-		e.firstPTS = frame.TimestampUS
+		e.firstPTS = frame.TimestampUS // 该值同时定位下个 GOP 首帧以及新索引的采集锚点。
 		utc := e.anchorUTC + int64(frame.TimestampUS-e.anchorPTS)
-		if err = e.store.BeginGOP(e.init, frame.TimestampUS, utc); err != nil {
+		if err = e.beginGOP(frame.TimestampUS, utc); err != nil {
 			return err
 		}
 	}
@@ -291,6 +316,38 @@ func (e *Engine) Push(frame media.Frame) error {
 	return nil
 }
 
+// beginGOP 在已提交旧 GOP 后处理新 IDR。普通 GOP 和首个文件沿用同步路径。
+// 自然轮转将旧段完成、发件箱和新段初始化作为一个顺序任务；写入器没有并发访问。
+// 期间上游继续交付新 GOP 的帧，磁盘慢操作不会叠加到上一 GOP 的同步等待中。
+func (e *Engine) beginGOP(pts uint64, utc int64) error {
+	store, init := e.store, e.init
+	if !store.rotationDue(pts) {
+		return store.BeginGOP(init, pts, utc)
+	}
+	// 调用前 flush 已收回上一任务。固定一槽结果可在调用方停录时先行发布。
+	// init 是当前编解码代际的不可变副本；下一次更换 SPS/PPS 前也会调用 flush。
+	done := make(chan error, 1) // 写者归还结果时不依赖下一帧是否到达。
+	e.rotation = done           // 先登记唯一在途写者，取消与停录也可通过同一入口回收。
+	go func() {
+		start := time.Now()
+		err := store.BeginGOP(init, pts, utc) // 旧段冻结及新段初始化均由此写者依序完成。
+		slog.Info("recording segment rotation", "elapsed_ms", time.Since(start).Milliseconds(), "success", err == nil)
+		done <- err // 把写盘错误交回录像主管，由其执行既有恢复策略。
+	}()
+	return nil
+}
+
+// waitRotation 仅由 Engine 所有者调用；读到结果后归还 Store 并透传磁盘错误。
+// 永不并发启动第二个落盘任务，磁盘停顿超过一个 GOP 时仍应用原有有界队列策略。
+func (e *Engine) waitRotation() error {
+	if e.rotation == nil { // 普通帧和未开始过轮转的停止路径无须等待。
+		return nil
+	}
+	err := <-e.rotation // 收到结果即证明后台已放弃目录与索引的所有权。
+	e.rotation = nil    // 只有收回上一次写者以后，才允许下一次自然切段。
+	return err
+}
+
 // Close 先尝试提交最后完整参考链，再释放全部存储句柄。
 // 写入失败时留下 partial 和已同步索引，供下次恢复。
 func (e *Engine) Close() error {
@@ -311,6 +368,10 @@ func (e *Engine) Finish(reason string) error {
 // finishSamples 只由唯一录像工作者调用，不能与 Push 并发。
 // 独立提取尾部收口使正常停止和配置交接采用同一音视频完整性规则。
 func (e *Engine) finishSamples() error {
+	// 缺音轨尾部可能直接丢弃暂存 GOP，仍须在释放或转交 Store 之前 join。
+	if err := e.waitRotation(); err != nil {
+		return err
+	}
 	if e.store.options.Audio && len(e.samples) > 0 {
 		end := e.firstPTS
 		for _, sample := range e.samples {

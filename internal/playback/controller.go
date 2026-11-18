@@ -54,6 +54,7 @@ type selection struct {
 	id      string
 	at, end time.Time
 	play    bool
+	audio   bool
 	gap     string
 }
 
@@ -218,12 +219,12 @@ func (c *Controller) message(kind, ackOf string, payload any) []byte {
 // 被取代动作的 generation 可能低于附带 state 的代次。
 // 客户端仍须按 ackOf 收口动作，不能用动作代次回滚界面。
 // 只在 state.get 返回能力，普通 ACK 不扩展成索引查询。
-// audio=false 描述当前执行器能力，与 audioAllowed 分开。
+// audio 描述当前设备的回放解码能力；audioAllowed 来自本次平台授权。
 // 最终缓存时间从实际结果产生时计，不从请求首次到达时计。
 func (c *Controller) reply(r request, ok bool, code string, generation uint64, capabilities bool) {
 	payload := map[string]any{"ok": ok, "code": code, "generation": generation, "state": c.state}
 	if capabilities {
-		payload["capabilities"] = map[string]any{"video": true, "audio": false, "audioAllowed": c.options.AudioAllowed, "rates": []int{1}, "seekPrecision": "keyframe"}
+		payload["capabilities"] = map[string]any{"video": true, "audio": c.options.OpenAudio != nil, "audioAllowed": c.options.AudioAllowed, "rates": []int{1}, "seekPrecision": "keyframe"}
 	}
 	// 入队和真正 SDK 发送分别记录，避免把本地编码当作客户端已经收到。
 	c.traceAck(r, ok, code, generation)
@@ -414,7 +415,9 @@ func (c *Controller) handle(body []byte) {
 	c.watermark = r.Seq
 	now := time.Now()
 	seconds := float64(now.UnixMicro()) / 1e6
-	if math.IsNaN(r.TS) || math.IsNaN(r.Expires) || r.TS >= r.Expires || r.Expires-r.TS > 10 || r.Expires <= seconds || r.Expires > seconds+10 || r.Expires > float64(c.options.ActiveUntil.UnixMicro())/1e6 {
+	if reason := requestTimeError(r, seconds, float64(c.options.ActiveUntil.UnixMicro())/1e6); reason != "" {
+		// 单个 EXPIRED 不能区分真实过期、客户端时钟超前和越过授权；只记录时差与分类。
+		c.log().Warn("playback request time rejected", "req_id", r.ID, "reason", reason, "ttl_s", r.Expires-r.TS, "ahead_s", r.TS-seconds, "remaining_s", r.Expires-seconds)
 		c.reply(r, false, "EXPIRED", c.state.Generation, false)
 		return
 	}
@@ -510,6 +513,7 @@ func (c *Controller) handle(body []byte) {
 		c.state.RequestedAt, c.state.PositionAt = atPointer(target.at), nil
 		c.state.WindowEndAt, c.state.Range, c.state.HasAudio = nil, nil, nil
 		c.state.GapPolicy = target.gap
+		c.state.AudioEnabled = target.audio
 	} else if r.Type == "playback.seek" {
 		c.state.RequestedAt = atPointer(target.at)
 	}
@@ -525,7 +529,7 @@ func (c *Controller) handle(body []byte) {
 // target 只解析意图，不猜测磁盘是否存在；磁盘失败在受理后的工作者返回。
 // 该函数只构造纯值，不能通过访问文件让控制回调阻塞。
 // open 的默认选项每次重新建立，不从旧录像继承音频意图。
-// 非一倍速及历史音频尚未实现，必须在接单前明确拒绝。
+// 非一倍速或未获授权的历史音频在接单前明确拒绝。
 // 目标时间只接受规范 UTC 毫秒，不接受数字型 Unix 时间。
 // 窗口结束晚于起点，是否超过录像结束由读取器再验证。
 // seek 只改变当前逻辑录像位置，不提供按文件名换片的入口。
@@ -569,7 +573,10 @@ func (c *Controller) target(kind string, p params) (selection, string) {
 			if !c.options.AudioAllowed {
 				return t, "AUDIO_NOT_ALLOWED"
 			}
-			return t, "UNSUPPORTED_AUDIO"
+			if c.options.OpenAudio == nil {
+				return t, "UNSUPPORTED_AUDIO"
+			}
+			t.audio = true
 		}
 		// 每次 open 都重建选项，缺省 skip 不是从旧片继承的隐式状态。
 		// gapPolicy 只决定后续缺口行为，不能让缺口中的起播请求变合法。
@@ -668,6 +675,10 @@ func (c *Controller) workerResult(e workerEvent) {
 			c.state.VideoTrackSID, c.state.AudioTrackSID = nil, nil
 			if e.err != nil && !errors.Is(e.err, context.Canceled) {
 				c.state.Phase, c.state.ErrorCode = "error", e.code
+				if e.code == "NO_AUDIO_TRACK" {
+					hasAudio := e.info.HasAudio
+					c.state.HasAudio = &hasAudio
+				}
 				c.finish(e.op, false, e.code)
 				c.changed()
 			} else if e.reason != "" {
@@ -703,6 +714,9 @@ func (c *Controller) workerResult(e workerEvent) {
 			if e.op.target.play {
 				c.state.Phase = "playing"
 				c.state.VideoTrackSID = &e.sid
+				if e.audioSID != "" {
+					c.state.AudioTrackSID = &e.audioSID
+				}
 			}
 			c.state.PositionAt, c.state.WindowEndAt = atPointer(e.info.Position), atPointer(e.info.EndAt)
 			c.state.Range = rangeValue(e.info.Range)
@@ -735,5 +749,24 @@ func (c *Controller) workerResult(e workerEvent) {
 	if time.Since(c.lastProgress) >= time.Second {
 		c.lastProgress = time.Now()
 		c.emit(c.message("playback.progress", "", map[string]any{"generation": e.op.gen, "positionAt": stamp(e.at)}), false)
+	}
+}
+
+// requestTimeError 区分线协议的接单边界。所有错误仍向观看者发送约定的 EXPIRED。
+// 时间单位为 Unix 秒；已接单的动作继续使用单调时钟和原有准备期限。
+func requestTimeError(r request, now, activeUntil float64) string {
+	switch {
+	case math.IsNaN(r.TS) || math.IsNaN(r.Expires) || r.TS >= r.Expires:
+		return "invalid_interval"
+	case r.Expires-r.TS > 10:
+		return "ttl_over_limit"
+	case r.Expires <= now:
+		return "already_expired"
+	case r.Expires > activeUntil:
+		return "beyond_session"
+	case r.Expires > now+10:
+		return "ahead_of_device"
+	default:
+		return ""
 	}
 }

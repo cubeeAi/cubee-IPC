@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720" version="1.1">
+  <title>CubeeIPC OSD — Editable overlay</title>
+  <desc>1280×720 fully transparent CCTV OSD artwork. Separate editable clock and Cubee brand groups; vector shapes and SVG text only.</desc>
+
+  <!-- Region 0: timestamp, safe area 24 pixels -->
+  <g id="OSD-Time-Top-Left" aria-label="Timestamp" transform="translate(24 24)">
+    <text id="Timestamp-Text" x="0" y="24"
+          font-family="Arial, DejaVu Sans, sans-serif"
+          font-size="23" font-weight="600" letter-spacing="0.25"
+          fill="#FFFFFF" stroke="#000000" stroke-width="3.25"
+          stroke-opacity="0.72" stroke-linejoin="round" paint-order="stroke fill">2026-11-18 16:15:32</text>
+  </g>
+
+  <!-- Region 1: static brand, bottom-right safe area 24 pixels -->
+  <g id="OSD-Cubee-Brand-Bottom-Right" aria-label="Cubee brand" transform="translate(1110 655)">
+    <text id="Cubee-Wordmark" x="0" y="35"
+          font-family="Arial, DejaVu Sans, sans-serif"
+          font-size="29" font-weight="600" letter-spacing="-0.4"
+          fill="#FFFFFF" stroke="#000000" stroke-width="2.6"
+          stroke-opacity="0.66" stroke-linejoin="round" paint-order="stroke fill">cubee</text>
+    <g id="Cubee-Mark" aria-label="Cubee two-square symbol">
+      <rect id="Mark-Cyan" x="101" y="18" width="16" height="16" rx="1.7" fill="#45DFE7"/>
+      <rect id="Mark-Blue" x="113" y="8" width="16" height="16" rx="1.7" fill="#3670F7"/>
+    </g>
+  </g>
+</svg>

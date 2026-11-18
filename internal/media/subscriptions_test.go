@@ -1,6 +1,6 @@
 // 共享采集的主机回归使用显式测试子进程和人工协议帧。
 // 测试只证明引用、并发和队列策略，不代表海思硬件或真实录像通过。
-// Recorder 的固定四槽仅吸收有限磁盘抖动，不增加采集线程等待时间。
+// Recorder 的有界帧数和字节预算吸收有限磁盘抖动，不增加采集线程等待时间。
 // 溢出清空的是本角色参考链，Viewer 的队列和观看授权保持独立。
 // 关闭订阅会丢弃已排队旧帧，许可撤销后不能借排队内容继续取新媒体。
 package media
@@ -55,35 +55,30 @@ func TestIndependentConsumers(t *testing.T) {
 	// 直播取走自己的帧不会从录像队列移除同一 AU。
 	publish(1, true)
 	<-viewer
-	// 第二帧只能进入已被取空的直播队列。
-	// 录像队列满时触发独立丢弃与恢复门禁。
-	for value := uint64(2); value <= 5; value++ {
-		publish(value, false)
-		if (<-viewer).TimestampUS != value {
-			t.Fatal("viewer delayed by recorder")
+	// 15 fps 下六帧覆盖本次 TF 停顿，再填到帧数上限。
+	// 每次同步取走直播帧，让消费者共享 AU 时的进度差能确定重现。
+	for n := uint64(2); n <= recorderQueueFrames; n++ {
+		publish(n, false)
+		if (<-viewer).TimestampUS != n || len(recorder) != int(n) {
+			t.Fatal("bounded recorder did not absorb the burst independently")
 		}
 	}
-	publish(6, false)
-	if (<-viewer).TimestampUS != 6 {
-		t.Fatal("viewer delayed by recorder")
-	}
-	// 录像积压已被清空，不能向其继续输出依赖旧帧的增量帧。
+	// 此处字节占用仅八字节，清空只能由帧数上限触发。
+	publish(recorderQueueFrames+1, false)
+	<-viewer
 	if len(recorder) != 0 {
-		t.Fatal("recorder retained broken reference")
+		t.Fatal("frame overflow retained broken references")
 	}
-	// 再次提供增量帧，验证恢复门禁不是只丢弃一次。
-	// 直播继续交付，证明恢复状态没有被两个角色共享。
-	publish(7, false)
+	// 普通 P 帧仍依赖已丢弃的参考帧，不能作为空队列的新起点。
+	publish(recorderQueueFrames+2, false)
 	<-viewer
 	if len(recorder) != 0 {
 		t.Fatal("recorder resumed before IDR")
 	}
-	// 新关键帧恢复录像，不需要重新启动唯一采集进程。
-	// 关键帧必须能解除等待状态，避免慢消费者永久停滞。
-	// 另一消费者也能照常获得此恢复帧。
-	publish(8, true)
-	if (<-recorder).TimestampUS != 8 {
-		t.Fatal("recorder did not recover")
+	// 同一个 IDR 恢复录像，持续消费的直播通道也收到它。
+	publish(recorderQueueFrames+3, true)
+	if f := <-recorder; f.TimestampUS != recorderQueueFrames+3 {
+		t.Fatal("missing recovery IDR")
 	}
 	<-viewer
 	// 先结束旧订阅，再用同一固定角色创建新对象。
@@ -96,8 +91,8 @@ func TestIndependentConsumers(t *testing.T) {
 	defer stopReplacement()
 	stopViewer()
 	// 旧 detach 再次调用后，替代订阅仍应可读。
-	publish(9, true)
-	if frame, ok := <-replacement; !ok || frame.TimestampUS != 9 {
+	publish(recorderQueueFrames+4, true)
+	if frame, ok := <-replacement; !ok || frame.TimestampUS != recorderQueueFrames+4 {
 		t.Fatal("old detach closed replacement")
 	}
 }
@@ -284,6 +279,98 @@ func TestCaptureChildHelper(t *testing.T) {
 			if err := WriteFrame(connection, Frame{Kind: H264, Flags: FlagKeyframe, TimestampUS: timestamp, DurationUS: 20000, Width: 1280, Height: 720, Payload: payload}); err != nil {
 				return
 			}
+		}
+	}
+}
+
+// TestRecorderByteBudget 核对半空队列的实际载荷预算、消费后释放的额度及溢出诊断。
+// 构造固定大小的合法上限载荷，共享同一切片，让主机回归不依赖硬件或真实视频。
+func TestRecorderByteBudget(t *testing.T) {
+	p := &Process{active: true, idr: make(chan struct{}, 1)}
+	frames, stop, err := p.subscribe(Recorder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	// 本测试只走分发接口，帧头解析与单帧大小检查由采集协议测试覆盖。
+	// 关键帧布尔值使用上游已判定的结果，载荷内容不会进入解码器。
+	// 构造不同长度的 AU，裁剪同一缓冲即可隔离队列记账逻辑。
+	payload := make([]byte, 512*1024)
+	// 生产侧先取得分发锁。此处用序号同时编码观察时间，便于断言诊断所指的输入。
+	push := func(seq uint64, size int, key bool) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.dispatchLocked(Frame{Sequence: seq, ObservedAt: time.UnixMicro(int64(seq)), Payload: payload[:size]}, key)
+	}
+	// 写满原有的 2 MiB 后取走两帧，重新填满。队列元素数仍低于八槽。
+	for i := uint64(1); i <= 4; i++ {
+		push(i, len(payload), i == 1)
+	}
+	<-frames
+	<-frames
+	push(5, len(payload), false)
+	push(6, len(payload), false)
+	if len(frames) != 4 {
+		t.Fatal("dequeued bytes stayed charged")
+	}
+	// 满 2 MiB 时多一个字节也须清队。后续普通帧不得覆盖首次无法入队的序号。
+	push(7, 1, false)
+	push(8, 1, false)
+	if len(frames) != 0 {
+		t.Fatal("byte overflow retained incomplete chain")
+	}
+	push(9, 1, true)
+	frame := <-frames
+	if frame.RecorderOverflowSequence != 7 || frame.RecorderOverflowAtUS != 7 {
+		t.Fatalf("missing overflow evidence: %+v", frame)
+	}
+	// 恢复后的下一个普通帧用于检查诊断已消费，避免把同一停顿重复算到下一段。
+	push(10, 1, false)
+	if f := <-frames; f.RecorderOverflowSequence != 0 {
+		t.Fatal("overflow evidence repeated")
+	}
+	// 大小交错时，排队的是最近入队、尚未被读取的那一段。
+	// 特意将短帧放在队首，保留的大帧和已出队的短帧有明显不同的字节数。
+	push(11, 1, true)
+	push(12, len(payload), false)
+	push(13, len(payload), false)
+	push(14, len(payload), false)
+	if head := <-frames; head.Sequence != 11 {
+		t.Fatal("unexpected mixed-size queue head")
+	}
+	// 读走一个字节后仅有三个大帧，第四个大帧应恰好达到上界。
+	// 验证既没有将已出队的短帧继续计费，也没有提前判定溢出。
+	push(15, len(payload), false)
+	if len(frames) != 4 {
+		t.Fatal("could not fill exactly to byte limit after short dequeue")
+	}
+	// 若误把历史长度按最老在先累加，将漏算一个大帧；这枚 IDR 会错误地排在旧参考链尾部。
+	// 正确路径应在同一次分发中清空旧链，再将这枚 IDR 交给录像消费者。
+	push(16, 1, true)
+	if len(frames) != 1 {
+		t.Fatal("over-budget IDR did not replace the old chain")
+	}
+	if recovered := <-frames; recovered.Sequence != 16 || recovered.RecorderOverflowSequence != 16 || recovered.RecorderOverflowAtUS != 16 {
+		t.Fatal("byte-overflow IDR lost its source identity")
+	}
+	// 清队后长度历史仍含有大帧；只有仍排队的帧可以占用下一轮预算。
+	// 接近上限的三枚大帧夹着三枚小帧，模拟一次持续六帧的消费者停顿。
+	// 这里使用不同序号，逐个验证参考链在停顿后仍按采集顺序交付。
+	for seq := uint64(17); seq <= 22; seq++ {
+		size := 1
+		if seq%2 == 0 {
+			size = len(payload)
+		}
+		push(seq, size, false)
+	}
+	// 先看队深以免失败时阻塞测试，同时区分拒绝入队与恢复后顺序错误。
+	if len(frames) != 6 {
+		t.Fatal("stale byte history rejected a six-frame burst")
+	}
+	// 已交付的恢复事件只属于序号 16；继续交付不应再次宣布丢帧。
+	for seq := uint64(17); seq <= 22; seq++ {
+		if frame := <-frames; frame.Sequence != seq || frame.RecorderOverflowAtUS != 0 {
+			t.Fatal("burst order or recovery evidence changed")
 		}
 	}
 }

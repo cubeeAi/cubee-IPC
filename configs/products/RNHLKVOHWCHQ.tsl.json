@@ -748,6 +748,127 @@
       "confirmText": null,
       "writable": true,
       "sortOrder": 150
+    },
+    {
+      "identifier": "osdMode",
+      "name": "OSD显示模式",
+      "dataType": "enum",
+      "specs": {
+        "enumItems": [
+          {
+            "label": "关闭",
+            "value": "off"
+          },
+          {
+            "label": "只显示时间",
+            "value": "time"
+          },
+          {
+            "label": "显示时间和logo",
+            "value": "timeLogo"
+          }
+        ]
+      },
+      "accessMode": "rw",
+      "required": false,
+      "description": "OSD显示模式：off隐藏时间和logo；time仅在左上角显示时间；timeLogo在左上角显示时间，并在右下角显示固定Cubee水印。新设备默认timeLogo，旧设备升级保留原显示行为。时间按已有timeZone转换，小时制由已有timeFormat决定；关闭OSD不清除时间配置。实际应用并持久化后返回DONE并上报实际值，未实现的能力明确拒绝，不伪报成功。模式仅影响此后的直播和录像，不修改历史录像。",
+      "riskLevel": 0,
+      "riskDescription": null,
+      "requireConfirm": false,
+      "confirmText": null,
+      "writable": true,
+      "sortOrder": 160
+    },
+    {
+      "identifier": "networkInfo",
+      "name": "有线网络信息",
+      "dataType": "object",
+      "specs": {
+        "children": [
+          {
+            "identifier": "connectionType",
+            "name": "连接方式",
+            "dataType": "enum",
+            "specs": {
+              "enumItems": [
+                {
+                  "label": "以太网",
+                  "value": "ethernet"
+                }
+              ]
+            },
+            "required": false
+          },
+          {
+            "identifier": "linkUp",
+            "name": "网线连接状态",
+            "dataType": "bool",
+            "specs": {},
+            "required": false
+          },
+          {
+            "identifier": "mac",
+            "name": "网口 MAC 地址",
+            "dataType": "string",
+            "specs": {
+              "maxLength": 17
+            },
+            "required": false
+          },
+          {
+            "identifier": "ipAddress",
+            "name": "IPv4 地址",
+            "dataType": "string",
+            "specs": {
+              "maxLength": 15
+            },
+            "required": false
+          },
+          {
+            "identifier": "subnetMask",
+            "name": "子网掩码",
+            "dataType": "string",
+            "specs": {
+              "maxLength": 15
+            },
+            "required": false
+          },
+          {
+            "identifier": "gateway",
+            "name": "IPv4 网关",
+            "dataType": "string",
+            "specs": {
+              "maxLength": 15
+            },
+            "required": false
+          },
+          {
+            "identifier": "dnsServers",
+            "name": "DNS 服务器",
+            "dataType": "array",
+            "specs": {
+              "minCount": 0,
+              "maxCount": 3,
+              "element": {
+                "dataType": "string",
+                "specs": {
+                  "maxLength": 45
+                }
+              }
+            },
+            "required": false
+          }
+        ]
+      },
+      "accessMode": "r",
+      "required": false,
+      "description": "当前用于平台通信的有线口，变化时完整替换对象。物理载波与平台在线分别表示，未知字段省略，明确无 DNS 时为空数组。",
+      "riskLevel": 0,
+      "riskDescription": null,
+      "requireConfirm": false,
+      "confirmText": null,
+      "writable": false,
+      "sortOrder": 170
     }
   ],
   "services": [

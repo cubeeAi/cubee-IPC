@@ -302,6 +302,19 @@ func (c *client) Connect(parent context.Context) error {
 	return nil
 }
 
+// LocalIP 返回本次已建立连接的本地源 IP。设备端用它定位实际出口和多地址网口。
+// 只复制公开地址，不对外暴露底层连接，也不为遥测另行拨号。
+func (c *client) LocalIP() net.IP {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn != nil {
+		if addr, ok := c.conn.LocalAddr().(*net.TCPAddr); ok {
+			return append(net.IP(nil), addr.IP...)
+		}
+	}
+	return nil
+}
+
 // Messages 暴露有界收件箱的只读端。
 // 调用者消费载荷后负责其生命周期，且需同时监听退出。
 func (c *client) Messages() <-chan Message { return c.inbox }

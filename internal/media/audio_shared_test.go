@@ -145,3 +145,41 @@ func TestSharedAudioRejectsFailedBase(t *testing.T) {
 		t.Fatal("failed physical source admitted a new audio reference")
 	}
 }
+
+// TestRecordingGenerationAtDistribution 覆盖录音重新锚定时仍滞留在物理队列的旧帧与故障。
+// 同一队列中先投旧再投新，以收到的新记录作为处理旧记录的同步屏障。
+func TestRecordingGenerationAtDistribution(t *testing.T) {
+	hub := NewSharedAudio(context.Background(), nil)
+	base := &Audio{aac: make(chan AudioFrame, 2), events: make(chan AudioEvent, 2)}
+	base.record.Store(8)
+	ctx, cancel := context.WithCancel(context.Background())
+	client := &Audio{ctx: ctx, cancel: cancel, aac: make(chan AudioFrame, 2), events: make(chan AudioEvent, 2)}
+	client.active[2] = true
+	client.record.Store(1)
+	hub.base = base
+	hub.clients[client] = struct{}{}
+	for _, gen := range []uint64{7, 8} {
+		base.aac <- AudioFrame{Frame: Frame{TimestampUS: gen}, Generation: gen}
+		base.events <- AudioEvent{Direction: "record", Generation: gen, Code: -int32(gen)}
+	}
+	// 物理连接关闭时分发工作者自行退出，本用例没有启动设备或控制协程。
+	done := make(chan struct{})
+	go func() { hub.distribute(base); close(done) }()
+	defer func() { close(base.aac); <-done; cancel() }()
+	select {
+	case frame := <-client.aac:
+		if frame.TimestampUS != 8 || frame.Generation != 1 {
+			t.Fatal("wrong AAC generation", frame)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("current AAC frame missing")
+	}
+	select {
+	case event := <-client.events:
+		if event.Code != -8 || event.Generation != 1 {
+			t.Fatal("wrong recording error generation", event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("current recording fault missing")
+	}
+}

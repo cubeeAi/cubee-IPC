@@ -17,11 +17,13 @@
 package recording
 
 import (
-	"github.com/cubeeAi/cubee-IPC/internal/media"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4"
+	"github.com/cubeeAi/cubee-IPC/internal/media"
 )
 
 // testAAC 构造单帧 AAC-LC/16kHz/mono ADTS 头。
@@ -99,4 +101,72 @@ func readIndexFile(path string) (Index, error) {
 	}
 	defer file.Close()
 	return decodeIndex(file, filepath.Base(path[:len(path)-4]))
+}
+
+// TestAACAtVideoBoundaries 让一个包从关键帧前十微秒开始，覆盖相邻两个 GOP。
+// 视频先于麦克风就绪；首个有效 IDR 之前不创建假覆盖，后续分片的 AAC 时钟必须首尾相接。
+func TestAACAtVideoBoundaries(t *testing.T) {
+	options := testOptions()
+	options.Audio = true
+	path := t.TempDir()
+	store := openTestStore(t, path, options)
+	engine := NewEngine(store, nil)
+	now := time.Now()
+	// 这批合成 AAC 连续。第一个包远晚于首个视频帧，下一 IDR 能覆盖。
+	const start = uint64(1200000)
+	const firstAudio = start + 8000
+	for pts := firstAudio; pts < start+700000; pts += 64000 {
+		if err := engine.PushAudio(testAAC(pts)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, pts := range []uint64{1000000, 1100000, start, start + 100000, start + 200010, start + 300010, start + 400000} {
+		// start+200000 恰是一个 AAC 首样本；它应写入第二个有效 IDR 之前的分片。
+		if err := engine.Push(engineFrame(now, pts, uint64(i+1), i%2 == 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := engine.Close(); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := filepath.Glob(filepath.Join(path, "*.idx"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected one recording, got %v: %v", entries, err)
+	}
+	index, err := readIndexFile(entries[0])
+	if err != nil || index.CaptureStartUS != start || len(index.Fragments) != 3 {
+		t.Fatalf("unexpected recording boundaries: %+v, %v", index, err)
+	}
+	file, err := os.Open(filepath.Join(path, index.ID+".mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	// 同时走断电恢复使用的容器校验，确保时间轴能被既有读者重新打开。
+	if err := verifyCommitted(file, index); err != nil {
+		t.Fatal(err)
+	}
+	// 读回已经封装的 trun 和 tfdt；只有逐轨检查才能发现边界处漏了一个包。
+	nextTick := (firstAudio - start) * 16000 / 1000000
+	for i, fragment := range index.Fragments {
+		if i > 0 && fragment.StartUS != index.Fragments[i-1].EndUS {
+			t.Fatal("gap between continuous video fragments", fragment)
+		}
+		data := make([]byte, fragment.Length)
+		if _, err := file.ReadAt(data, int64(fragment.Offset)); err != nil {
+			t.Fatal(err)
+		}
+		var parts fmp4.Parts
+		if err := parts.Unmarshal(data); err != nil {
+			t.Fatal(err)
+		}
+		if len(parts) != 1 || len(parts[0].Tracks) != 2 {
+			t.Fatal("missing recorded audio or video")
+		}
+		audio := parts[0].Tracks[1]
+		if audio.ID != 2 || audio.BaseTime != nextTick || len(audio.Samples) == 0 {
+			t.Fatalf("fragment %d: audio starts at %d, expected %d", i, audio.BaseTime, nextTick)
+		}
+		nextTick += uint64(len(audio.Samples)) * 1024
+	}
 }

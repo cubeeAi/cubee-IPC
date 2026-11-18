@@ -40,6 +40,11 @@ type Frame struct {
 	// Sequence 发现消费者丢帧；ObservedAt 保留完整 AU 接收时的 UTC/单调时钟。
 	Sequence   uint64
 	ObservedAt time.Time
+	// RecorderOverflowAtUS 仅随录像恢复帧传递上一次分发溢出的主机时间，用于和磁盘提交对齐。
+	// 该字段不进入媒体线协议，不写入视频或索引。
+	RecorderOverflowAtUS int64
+	// RecorderOverflowSequence 是首次无法入队的输入序号，零表示该帧未承载溢出诊断。
+	RecorderOverflowSequence uint64
 	// Kind 区分视频、音频方向和关键帧请求。
 	Kind byte
 	// Flags 的关键帧位须与实际 H.264 IDR 内容一致。

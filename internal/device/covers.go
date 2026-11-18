@@ -34,6 +34,7 @@ import (
 	"errors"
 	"github.com/cubeeAi/cubee-IPC/internal/mqtt"
 	"github.com/cubeeAi/cubee-IPC/internal/recording"
+	"log/slog"
 	"net"
 	"net/http"
 	"time"
@@ -89,7 +90,7 @@ func (l *liveCoordinator) captureCovers(ctx context.Context) {
 			pts, data, err := l.camera.Snapshot(work)
 			cancel()
 			if err == nil {
-				_ = recording.SaveCover(options.Storage, index, pts, data)
+				_ = l.catalog.SaveCover(options.Storage, index, pts, data)
 			}
 		}
 	}
@@ -158,17 +159,21 @@ func finishCover(state *recording.CoverState, reason string) error {
 // 视频在发送过程中被淘汰，不等于可以丢掉已产生结果。
 // 返回游标只服务于本地公平扫描。
 // 不会自行添加视频上传、下载或回放接口。
-func (l *liveCoordinator) sendCovers(ctx context.Context, client mqtt.Client, cursor string) string {
+func (l *liveCoordinator) sendCovers(ctx context.Context, client mqtt.Client) {
 	if len(l.allowedUploadHosts) == 0 {
-		return cursor
+		return
 	}
 	options, err := l.recordingConfig.Options(l.recordingRoot)
 	if err != nil {
-		return cursor
+		return
 	}
-	batch, next, err := recording.Covers(ctx, options.Storage, cursor)
-	if err != nil {
-		return cursor
+	batch, err := l.catalog.PendingCovers(ctx, options.Storage)
+	if err != nil && ctx.Err() == nil {
+		// 只输出阶段；具体错误可以带本地路径，且坏项仍将在后续轮次复核。
+		slog.Debug("recording cover candidates unavailable")
+	}
+	if len(batch) == 0 {
+		return
 	}
 	transport := &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext, TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: 10 * time.Second, MaxConnsPerHost: 1, MaxIdleConns: 1, IdleConnTimeout: 15 * time.Second}
 	defer transport.CloseIdleConnections()
@@ -183,11 +188,11 @@ func (l *liveCoordinator) sendCovers(ctx context.Context, client mqtt.Client, cu
 			err = client.Publish(send, mqtt.Message{Topic: l.topics.Event, Payload: state.Result, QoS: 1})
 			cancel()
 			if err != nil {
-				return cursor
+				return
 			}
 			state.ResultSent = true
 			if recording.UpdateCover(options.Storage, cover.FileID, state) != nil {
-				return cursor
+				return
 			}
 			continue
 		}
@@ -215,7 +220,7 @@ func (l *liveCoordinator) sendCovers(ctx context.Context, client mqtt.Client, cu
 			state.MediaRef = ""
 			state.ExpiresAt = ""
 			if err != nil || recording.UpdateCover(options.Storage, cover.FileID, state) != nil {
-				return cursor
+				return
 			}
 		}
 		work, cancel := context.WithTimeout(ctx, 35*time.Second)
@@ -238,8 +243,8 @@ func (l *liveCoordinator) sendCovers(ctx context.Context, client mqtt.Client, cu
 		}
 		cancel()
 		if finishCover(&state, reason) != nil || recording.UpdateCover(options.Storage, cover.FileID, state) != nil {
-			return cursor
+			return
 		}
 	}
-	return next
+	return
 }

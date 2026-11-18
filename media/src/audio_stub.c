@@ -39,8 +39,9 @@ int cubee_audio_device_play(struct cubee_audio_device *s, uint32_t generation,
 // cubee_audio_device_fault 没有采集线程可查询。
 // 返回零仅表示无运行期故障事件。
 // 它不能作为采集链路通过依据。
-int cubee_audio_device_fault(struct cubee_audio_device *s, uint32_t *generation)
+int cubee_audio_device_fault(struct cubee_audio_device *s, unsigned *direction, uint32_t *generation)
 {
+    (void)direction;
     (void)s;
     (void)generation;
     return 0;

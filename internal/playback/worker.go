@@ -24,7 +24,7 @@ import (
 type workerEvent struct {
 	op               *operation
 	ready, done, gap bool
-	sid              string
+	sid, audioSID    string
 	info             recording.PlaybackInfo
 	at, from         time.Time
 	coverage         recording.PlaybackRange
@@ -47,7 +47,7 @@ func (c *Controller) notify(ctx context.Context, e workerEvent) {
 }
 
 // work 从已确认 IDR 开始，以实际样本时长定速发送。
-// 首版无声且固定一倍速，不调用摄像头、麦克风或扬声器。
+// 音视频共享固定一倍速的发送时钟，不调用摄像头、麦克风或扬声器。
 // 一个调用对应一个 operation，旧调用完全退出前不会有新调用。
 // 读取器只在当前 goroutine 内访问，关闭不与 Next 并发。
 // prepare 的期限来自接单时刻，包含等待旧读取器的时间。
@@ -62,12 +62,14 @@ func (c *Controller) notify(ctx context.Context, e workerEvent) {
 // 已经打开的录像恢复失败按资源失效报告，不伪造新副本。
 func (c *Controller) work(ctx context.Context, o *operation) {
 	var reader Reader
+	audio := audioOutput{open: c.options.OpenAudio}
 	result := workerEvent{op: o, done: true}
 	defer func() {
 		// 先释放媒体引用，随后确认任务已经不再占用资源。
 		// 不在 ctx 取消时跳过实际清理。
 		// 不因取消跳过 Close，已完成的原始读操作也必须归还目录所有权。
 		// 清理错误不能被成功取消覆盖，否则下一次读取可能建立在未知资源上。
+		audio.reset()
 		if reader != nil {
 			if err := reader.Close(); err != nil {
 				result.err, result.code = err, "CLEANUP_TIMEOUT"
@@ -100,19 +102,36 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 	prepare, cancelPrepare := context.WithDeadline(ctx, o.deadline)
 	defer cancelPrepare()
 	var err error
-	reader, err = c.options.Open(prepare, o.target.id, o.target.at, o.target.end)
+	// Open 失败时部分资源仍由工厂释放，错误结果不能取得 Reader 所有权。
+	// 尤其 (*PlaybackReader)(nil) 装入接口后不等于 nil，不能交给 defer Close。
+	opened, err := c.options.Open(prepare, o.target.id, o.target.at, o.target.end)
 	if err != nil {
 		result.err, result.code = err, recording.PlaybackCode(err)
+		// 磁盘打开或首帧先返回截止错误时，也按准备超时收口。
+		if errors.Is(err, context.DeadlineExceeded) {
+			result.code = "PREPARE_TIMEOUT"
+		}
 		// 已选片后的恢复或定位发现同一业务身份消失，按覆盖失效报告。
 		if o.kind != "playback.open" && result.code == "RECORDING_NOT_FOUND" {
 			result.code = "RECORDING_REMOVED"
 		}
 		return
 	}
+	// 只有成功打开的读取器交给统一清理；后续首帧失败仍须 Close 一次。
+	reader = opened
 	info := reader.Info()
+	if o.target.audio && !info.HasAudio {
+		result.info = info
+		result.code, result.err = "NO_AUDIO_TRACK", errors.New("recording has no audio track")
+		return
+	}
 	first, err := reader.Next(prepare)
 	if err != nil {
 		result.err, result.code = err, recording.PlaybackCode(err)
+		// 磁盘打开或首帧先返回截止错误时，也按准备超时收口。
+		if errors.Is(err, context.DeadlineExceeded) {
+			result.code = "PREPARE_TIMEOUT"
+		}
 		// 已选片后的恢复或定位发现同一业务身份消失，按覆盖失效报告。
 		if o.kind != "playback.open" && result.code == "RECORDING_NOT_FOUND" {
 			result.code = "RECORDING_REMOVED"
@@ -135,6 +154,22 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 	// 从非零媒体时钟起点发送，避免第一帧与未初始化状态混淆。
 	// 历史 UTC 仍保存在 At，绝不替换成这个传输相对值。
 	first.Frame.TimestampUS = 1
+	var audioSID string
+	if o.target.audio {
+		// 编码器的生命周期覆盖整个代次，准备期限仍约束发布；失去许可或拖动会取消两者。
+		if err = audio.add(ctx, first.Audio); err != nil {
+			result.err, result.code = err, "MEDIA_CORRUPT"
+			return
+		}
+		audioSID, err = c.options.Transport.StartAudio(prepare, o.gen)
+		if err != nil {
+			result.err, result.code = err, "INTERNAL_ERROR"
+			if prepare.Err() == context.DeadlineExceeded {
+				result.code = "PREPARE_TIMEOUT"
+			}
+			return
+		}
+	}
 	sid, err := c.options.Transport.Start(prepare, o.gen, first.Frame)
 	if err != nil {
 		result.err, result.code = err, "PREPARE_TIMEOUT"
@@ -149,7 +184,7 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 		result.err = err
 		return
 	}
-	c.notify(ctx, workerEvent{op: o, ready: true, info: info, sid: sid})
+	c.notify(ctx, workerEvent{op: o, ready: true, info: info, sid: sid, audioSID: audioSID})
 	// 仅停止准备定时器，持续发送仍受当前操作和观看生命周期约束。
 	// 新暂停或拖动通过操作 cancel 收口，不复用已经结束的准备上下文。
 	cancelPrepare()
@@ -157,6 +192,12 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 	// 设备实际发送进度与客户端最终呈现时间仍是两个事实。
 	elapsed := time.Duration(first.Frame.DurationUS) * time.Microsecond
 	origin := time.Now()
+	if o.target.audio {
+		if err = audio.send(ctx, c.options.Transport, o.gen, first, origin, 0, info.EndAt); err != nil {
+			result.err, result.code = err, "INTERNAL_ERROR"
+			return
+		}
+	}
 	previousEnd := first.At.Add(elapsed)
 	current := first.Range
 	c.notify(ctx, workerEvent{op: o, at: first.At, coverage: current})
@@ -191,7 +232,8 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 		}
 		// 比较微秒历史边界识别短缺口，不能只依赖整秒显示时间。
 		// 跳过仅限当前 reader 已验证的同一录像范围。
-		if frame.At.After(previousEnd) {
+		// 以索引相同的微秒差值判定缺口，15 fps 的整数帧时长在 IDR 边界会留下 20 微秒尾差。
+		if !recording.ContinuousCoverage(previousEnd.UnixMicro(), frame.At.UnixMicro()) {
 			// 在缺口前结束并提供下一可用时间，客户端自己决定是否再次定位。
 			// 不能为了继续播放自动改成 skip 或跳到下一条逻辑录像。
 			if o.target.gap == "stop" {
@@ -202,6 +244,7 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 			}
 			// skip 只在同一逻辑录像内推进，不选择其他文件身份或卡。
 			// 缺口事件先于下一帧进度，界面保留真实 UTC 跳变。
+			audio.reset()
 			c.notify(ctx, workerEvent{op: o, gap: true, from: previousEnd, at: frame.At, coverage: frame.Range})
 		}
 		wait := time.Until(origin.Add(elapsed))
@@ -227,6 +270,16 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 		}
 		// 丢包恢复等待期间仍推进媒体时钟，但不虚报被丢弃帧已发送。
 		duration := time.Duration(frame.Frame.DurationUS) * time.Microsecond
+		if o.target.audio {
+			if e := audio.add(ctx, frame.Audio); e != nil {
+				result.err, result.code = e, "MEDIA_CORRUPT"
+				return
+			}
+			if e := audio.send(ctx, c.options.Transport, o.gen, frame, origin, elapsed, info.EndAt); e != nil {
+				result.err, result.code = e, "INTERNAL_ERROR"
+				return
+			}
+		}
 		elapsed += duration
 		previousEnd = frame.At.Add(duration)
 		current = frame.Range

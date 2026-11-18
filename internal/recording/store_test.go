@@ -100,6 +100,9 @@ func (d *testDirectory) Remove(name string) error { return os.Remove(filepath.Jo
 // Names 对临时小目录返回快照以保证故障断言稳定。
 // 生产的固定批次遍历与挂载保护另在 storage 测试覆盖。
 // 回调错误立即返回，避免将预算耗尽误当作扫描成功。
+func (d *testDirectory) Identity() string { return d.path }
+
+// Names 枚举临时测试目录的当前名字。
 func (d *testDirectory) Names(callback func(string) error) error {
 	entries, err := os.ReadDir(d.path)
 	if err != nil {

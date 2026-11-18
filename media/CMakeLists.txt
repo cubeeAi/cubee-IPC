@@ -20,12 +20,34 @@ elseif(CUBEE_MEDIA_BACKEND STREQUAL "hi3516")
     endif()
     # 复用经核对 SDK 的 VI、ISP、系统辅助函数。
     # 不把下载的 SDK 副本加入交付源码。
-    set(BACKEND_SOURCE src/backend_hi3516.c src/device_hi3516.c src/audio_device.c src/audio_playback.c src/audio_codec.c
+    set(BACKEND_SOURCE src/backend_hi3516.c src/detection_hi3516.c src/detection_cpu.c src/device_hi3516.c src/device_osd.c src/audio_capture.c src/audio_device.c src/audio_playback.c src/audio_codec.c
         ${CUBEE_MPP_ROOT}/mpp/sample/common/sample_comm_vi.c
         ${CUBEE_MPP_ROOT}/mpp/sample/common/sample_comm_isp.c
         ${CUBEE_MPP_ROOT}/mpp/sample/common/sample_comm_sys.c)
 else()
     message(FATAL_ERROR "Unknown CUBEE_MEDIA_BACKEND")
+endif()
+# SVG 在开发机构建时离线转换，ARM 不需要 Python、SVG 或字体库。
+# 生成文件只放构建目录；输入、脚本、版本与字体摘要都受源码约束。
+# 主机测试同样消费真实派生位图，不能以空白 logo 代替实际转换。
+include(CTest)
+if(CUBEE_MEDIA_BACKEND STREQUAL "hi3516" OR (BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING))
+    find_package(Python3 3 REQUIRED COMPONENTS Interpreter)
+    set(CUBEE_OSD_HEADER "${CMAKE_CURRENT_BINARY_DIR}/osd/cubee_osd_assets.h")
+    add_custom_command(OUTPUT "${CUBEE_OSD_HEADER}"
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/generate-osd-assets.py"
+            --svg "${CMAKE_CURRENT_SOURCE_DIR}/../assets/osd/CubeeIPC_OSD_Editable_v2.svg"
+            --output "${CUBEE_OSD_HEADER}"
+        DEPENDS ../scripts/generate-osd-assets.py ../assets/osd/CubeeIPC_OSD_Editable_v2.svg
+        VERBATIM)
+    # 生成目标是显式依赖，避免并行编译在头文件写完前读取它。
+    # 不把生成数组复制回源码目录，也不要求目标设备具备渲染环境。
+    add_custom_target(cubee-osd-assets DEPENDS "${CUBEE_OSD_HEADER}")
+endif()
+# 日常 ARM 构建通常未指定配置。只给逐帧 CPU 算法启用优化，保留显式配置和用户的 -O 选择。
+# 固定点颜色和浮点分数的边界均参与协议结果，不能启用 fast-math。
+if(CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$" AND NOT CMAKE_C_FLAGS MATCHES "(^|[ \t])-O")
+    set_source_files_properties(src/detection_cpu.c PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:>:-O3>")
 endif()
 # 后端静态库由同一个媒体服务独占。
 # 函数与数据分节供最终链接移除未用代码。
@@ -33,6 +55,10 @@ add_library(cubee_media_backend STATIC ${BACKEND_SOURCE})
 target_include_directories(cubee_media_backend PUBLIC include)
 target_compile_options(cubee_media_backend PRIVATE -Wall -Wextra -Wpedantic -ffunction-sections -fdata-sections)
 if(CUBEE_MEDIA_BACKEND STREQUAL "hi3516")
+    # 真实后端和主机测试读取同一派生素材，SDK 头文件仍使用真实目录。
+    # 仅给消费 OSD 的目标增加生成目录，不污染第三方或全局 include 路径。
+    add_dependencies(cubee_media_backend cubee-osd-assets)
+    target_include_directories(cubee_media_backend PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/osd")
     target_include_directories(cubee_media_backend PRIVATE ${CUBEE_MPP_ROOT}/out/include ${CUBEE_MPP_ROOT}/mpp/sample/common)
     # 传感器宏只影响本板后端。
     target_compile_definitions(cubee_media_backend PRIVATE _GNU_SOURCE SENSOR0_TYPE=SC4336P_MIPI_2M_30FPS_10BIT SENSOR1_TYPE=SC4336P_MIPI_2M_30FPS_10BIT SC4336P_MIPI_2M_30FPS_10BIT_SELECT=1)
@@ -46,7 +72,7 @@ if(CUBEE_MEDIA_BACKEND STREQUAL "hi3516")
     target_link_libraries(cubee_media_backend PUBLIC ${CUBEE_OPUS_PREFIX}/lib/libopus.a)
     # MPP 与 sensor 库均来自同一 SDK。
     # 链接组解决静态库之间的循环依赖。
-    set(CUBEE_MPP_LIBS aac_enc aac_comm ss_mpi_audio voice_engine upvqe dnvqe ss_mpi ss_mpi_sysbind ss_mpi_sysmem ss_mpi_ae ss_mpi_isp ot_mpi_isp ss_mpi_awb dehaze extend_stats drc ldci bnr calcflicker ir_auto acs sns_sc4336p securec)
+    set(CUBEE_MPP_LIBS svp_acl protobuf-c aac_enc aac_comm ss_mpi_audio voice_engine upvqe dnvqe ss_mpi ss_mpi_sysbind ss_mpi_sysmem ss_mpi_ae ss_mpi_isp ot_mpi_isp ss_mpi_awb dehaze extend_stats drc ldci bnr calcflicker ir_auto acs sns_sc4336p securec)
     set(CUBEE_MPP_ARCHIVES)
     foreach(name IN LISTS CUBEE_MPP_LIBS)
         list(APPEND CUBEE_MPP_ARCHIVES ${CUBEE_MPP_ROOT}/out/lib/lib${name}.a)
@@ -56,6 +82,16 @@ endif()
 # 服务与后端共处一个进程，统一管理生命周期。
 # install 只声明目录，不操作板卡。
 add_executable(cubee-media src/main.c src/audio_socket.c src/device_socket.c)
+if(CUBEE_MEDIA_BACKEND STREQUAL "hi3516")
+    target_sources(cubee-media PRIVATE src/playback_audio.c)
+    set(CUBEE_PLAYBACK_AAC_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/../build/playback-aac/armv7/install" CACHE PATH "Pinned FFmpeg AAC decoder prefix")
+    if(NOT EXISTS "${CUBEE_PLAYBACK_AAC_PREFIX}/lib/libavcodec.a")
+        message(FATAL_ERROR "Run bash scripts/build-playback-aac.sh armv7 before building cubee-media")
+    endif()
+    target_include_directories(cubee-media PRIVATE ${CUBEE_PLAYBACK_AAC_PREFIX}/include)
+    target_link_libraries(cubee-media PRIVATE ${CUBEE_PLAYBACK_AAC_PREFIX}/lib/libavcodec.a ${CUBEE_PLAYBACK_AAC_PREFIX}/lib/libavutil.a m)
+    target_compile_definitions(cubee-media PRIVATE CUBEE_PLAYBACK_AUDIO=1)
+endif()
 # 线程库依赖显式链接。
 target_link_libraries(cubee-media PRIVATE cubee_media_backend pthread)
 # 移除未引用代码段以控制板端体积。
@@ -64,7 +100,10 @@ target_compile_options(cubee-media PRIVATE -Wall -Wextra -Wpedantic)
 install(TARGETS cubee-media RUNTIME DESTINATION bin)
 # 真实音频静态链接 Opus，安装材料保留原版版权与专利声明链接。
 if(CUBEE_MEDIA_BACKEND STREQUAL "hi3516")
+    install(FILES ../licenses/ffmpeg-6.1.2-LGPL-2.1.txt DESTINATION share/licenses/ffmpeg-6.1.2)
     install(FILES ../licenses/opus-1.5.2-COPYING.txt DESTINATION share/licenses/opus-1.5.2)
+    # 固件包含字体派生字模，随安装保留原版字体声明；不安装字体二进制。
+    install(FILES ../licenses/dejavu-fonts-copyright.txt DESTINATION share/licenses/dejavu-fonts)
 endif()
 
 # 真实硬件后端不在开发机执行；测试只运行主机 stub 和标准 Opus 适配。
@@ -75,8 +114,31 @@ endif()
 # 输出目录仍由调用者明确选择。
 # 此入口不连接 MQTT 或 LiveKit。
 # install 与测试都不会重启设备。
-include(CTest)
 if(BUILD_TESTING AND CUBEE_MEDIA_BACKEND STREQUAL "stub" AND NOT CMAKE_CROSSCOMPILING)
+    # 与海思后端共用实际 PCM 拼块器，覆盖硬件抖动、序号中断和累计漂移。
+    add_executable(cubee-audio-capture-test tests/audio_capture_test.c src/audio_capture.c)
+    target_include_directories(cubee-audio-capture-test PRIVATE include src)
+    target_compile_options(cubee-audio-capture-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    add_test(NAME audio-capture COMMAND cubee-audio-capture-test)
+    set_tests_properties(audio-capture PROPERTIES TIMEOUT 5)
+    # 使用生产 CPU 核核对像素、类别竞争和候选上限，合成输入无需摄像头或 NPU。
+    add_executable(cubee-detection-cpu-test tests/detection_cpu_test.c src/detection_cpu.c)
+    target_include_directories(cubee-detection-cpu-test PRIVATE src)
+    target_compile_options(cubee-detection-cpu-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    target_link_libraries(cubee-detection-cpu-test PRIVATE m)
+    add_test(NAME detection-cpu COMMAND cubee-detection-cpu-test)
+    set_tests_properties(detection-cpu PROPERTIES TIMEOUT 5)
+    # 用窄 SDK 替身验证真实 Region 执行器的模式、布局和失败清理。
+    # 替身仅捕获 MPI 调用，ARM 构建仍使用完整配套 SDK 头文件。
+    add_executable(cubee-osd-test tests/osd_test.c src/device_osd.c)
+    add_dependencies(cubee-osd-test cubee-osd-assets)
+    target_include_directories(cubee-osd-test PRIVATE include src tests/osd-sdk "${CMAKE_CURRENT_BINARY_DIR}/osd")
+    # 测试断言包含实际调用，Release 也不能因 NDEBUG 而跳过回归。
+    target_compile_options(cubee-osd-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    # 故障注入没有线程或硬件，五秒总期限仍可发现意外无限循环。
+    # 其他 CTest 保留原执行入口，OSD 验证不会替代音频/协议回归。
+    add_test(NAME osd COMMAND cubee-osd-test)
+    set_tests_properties(osd PROPERTIES TIMEOUT 5)
     # 设备控制测试使用真实 Unix 字节流，空后端必须显式失败。
     # 此测试不会执行 MPP、抓图、GPIO 或外部网络操作。
     add_executable(cubee-device-wire-test tests/device_socket_test.c src/device_socket.c)
@@ -100,4 +162,12 @@ if(BUILD_TESTING AND CUBEE_MEDIA_BACKEND STREQUAL "stub" AND NOT CMAKE_CROSSCOMP
         add_test(NAME audio-codec COMMAND cubee-audio-codec-test)
         set_tests_properties(audio-codec PROPERTIES TIMEOUT 5)
     endif()
+endif()
+
+# 仅在显式选择的板端测试构建中编译合成输入工具，安装目标仍只有 cubee-media。
+option(CUBEE_BUILD_DETECTION_FIXTURE "Build standalone B051 synthetic inference validation" OFF)
+if(CUBEE_BUILD_DETECTION_FIXTURE AND CUBEE_MEDIA_BACKEND STREQUAL "hi3516")
+    add_executable(cubee-detection-fixture tests/detection_om_fixture.c)
+    target_include_directories(cubee-detection-fixture PRIVATE ${CUBEE_MPP_ROOT}/out/include)
+    target_link_libraries(cubee-detection-fixture PRIVATE cubee_media_backend)
 endif()

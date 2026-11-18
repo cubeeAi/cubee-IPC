@@ -21,6 +21,9 @@ import (
 type ProcessOptions struct {
 	Executable, BoardConfig, SocketPath string
 	Diagnostics                         io.Writer
+	// Prepare 在首个可恢复帧已核验、任何消费者订阅之前恢复设备设置。
+	// 调用时持启动锁；只能执行有界控制 RPC，不能递归启停或获取引用。
+	Prepare func(context.Context) error
 }
 
 // Process 管理唯一采集子进程以及完整帧的接收和控制写入。
@@ -281,6 +284,15 @@ drainFailures:
 		cancel()
 		return err
 	case <-ready:
+		// SDK 已就绪，此时恢复 OSD 后再允许 Viewer/Recorder 取得订阅。
+		// 失败取消本轮，不把没有所需覆盖层的采集交给消费者。
+		if p.options.Prepare != nil {
+			if err := p.options.Prepare(startup); err != nil {
+				cancel()
+				return err
+			}
+		}
+		p.RequestKeyframe()
 		return nil
 	}
 }

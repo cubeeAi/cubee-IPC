@@ -33,6 +33,14 @@ type memoryTransport struct {
 	packets        chan []byte
 }
 
+// StartAudio 生成与当前代次绑定的独立音轨 SID，便于核对两种媒体的生命周期。
+func (m *memoryTransport) StartAudio(ctx context.Context, g uint64) (string, error) {
+	if ctx.Err() != nil || m.gen.Load() != g {
+		return "", context.Canceled
+	}
+	return fmt.Sprintf("TR_audio_%d", g), nil
+}
+
 // Invalidate 模拟 RTC 发送门禁，控制取消不会等待网络。
 func (m *memoryTransport) Invalidate(g uint64) { m.gen.Store(g) }
 
@@ -132,6 +140,10 @@ func (r *memoryReader) Next(ctx context.Context) (recording.PlaybackFrame, error
 		flags = media.FlagKeyframe
 	}
 	f := recording.PlaybackFrame{Frame: media.Frame{Kind: media.H264, Flags: flags, DurationUS: 10000, Payload: []byte{1}}, At: r.at.Add(time.Duration(r.n) * 10 * time.Millisecond), Range: r.info.Range}
+	// 第一帧携带样本，使有声会话测试实际经过解码与音频发送入口。
+	if r.info.HasAudio && r.n == 0 {
+		f.Audio = []recording.PlaybackAAC{{At: f.At, Payload: []byte{1}}}
+	}
 	r.n++
 	return f, nil
 }
@@ -146,11 +158,13 @@ func (r *memoryReader) Close() error { r.closeOnce.Do(r.onClose); return nil }
 // removed 在暂停后置位，模拟循环覆盖使业务身份失效。
 // block 模拟暂不能响应取消的 I/O，不用于产品配置。
 type sourceFactory struct {
-	base                   time.Time
-	active, maximum, opens atomic.Int32
-	removed                atomic.Bool
-	block                  chan struct{}
-	blockStarted           chan struct{}
+	base time.Time
+	// 音轨事实只由测试文件提供，历史音频许可独立传入控制器。
+	audioAllowed, withoutAudio bool
+	active, maximum, opens     atomic.Int32
+	removed                    atomic.Bool
+	block                      chan struct{}
+	blockStarted               chan struct{}
 }
 
 // open 使用实际请求的 IDR 向下对齐，不能原样返回请求时间冒充精确定位。
@@ -179,7 +193,7 @@ func (f *sourceFactory) open(ctx context.Context, id string, at, end time.Time) 
 	active := f.active.Add(1)
 	for old := f.maximum.Load(); active > old && !f.maximum.CompareAndSwap(old, active); old = f.maximum.Load() {
 	}
-	return &memoryReader{info: recording.PlaybackInfo{RecordingID: id, Position: position, EndAt: end, Range: recording.PlaybackRange{StartAt: f.base, EndAt: end}, HasAudio: true}, at: position, onClose: func() { f.active.Add(-1) }}, nil
+	return &memoryReader{info: recording.PlaybackInfo{RecordingID: id, Position: position, EndAt: end, Range: recording.PlaybackRange{StartAt: f.base, EndAt: end}, HasAudio: !f.withoutAudio}, at: position, onClose: func() { f.active.Add(-1) }}, nil
 }
 
 // response 只解析断言需要的字段，保留 raw 检查完整重放字节。
@@ -222,13 +236,22 @@ type harness struct {
 // 控制器在单个后台运行，测试线程只通过 Request 与输出通信。
 // 清理有三秒上限，缺失 done 不能被静默视为测试成功。
 // 退出同时检查读取器计数及房间关闭，防止只回 ACK 不释放资源。
-func newHarness(t *testing.T, f *sourceFactory) *harness {
+func newHarness(t *testing.T, f *sourceFactory, overrides ...func(context.Context, string, time.Time, time.Time) (Reader, error)) *harness {
 	t.Helper()
 	if f == nil {
 		f = &sourceFactory{base: time.Now().UTC().Truncate(time.Second)}
 	}
+	// 故障回归可替换打开边界，Run、协议与资源清理仍使用完整生产状态机。
+	open := f.open
+	if len(overrides) > 0 {
+		open = overrides[0]
+	}
 	m := &memoryTransport{packets: make(chan []byte, 256)}
-	c, err := New(Options{DeviceID: "fixture", SessionID: "ps-test", ViewerIdentity: "viewer:123:ps-test", StorageID: "sd0", Channel: 0, ActiveUntil: time.Now().Add(time.Minute), Open: f.open, Transport: m})
+	opts := Options{DeviceID: "fixture", SessionID: "ps-test", ViewerIdentity: "viewer:123:ps-test", StorageID: "sd0", Channel: 0, ActiveUntil: time.Now().Add(time.Minute), Open: open, Transport: m, AudioAllowed: f.audioAllowed}
+	if f.audioAllowed {
+		opts.OpenAudio = func(context.Context) (AudioEncoder, error) { return &testEncoder{}, nil }
+	}
+	c, err := New(opts)
 	if err != nil {
 		t.Fatal(err)
 	}

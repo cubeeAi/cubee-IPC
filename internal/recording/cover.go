@@ -244,6 +244,11 @@ func writeCover(dir directory, id string, state CoverState) error {
 // 抓图失败不创建伪造空封面。
 // 本函数只缓存图片，不宣布后端已关联封面。
 func SaveCover(options storage.Options, notice Index, pts uint64, data []byte) error {
+	return new(Catalog).SaveCover(options, notice, pts, data)
+}
+
+// SaveCover 在持久状态可见后通知轮询器，断电后的发现由首次目录扫描负责。
+func (c *Catalog) SaveCover(options storage.Options, notice Index, pts uint64, data []byte) error {
 	if !recordID.MatchString(notice.ID) || !businessID.MatchString(notice.RecordingID) || pts < notice.CaptureStartUS || len(data) < 1 || len(data) > 5242880 {
 		return errors.New("invalid recording cover")
 	}
@@ -269,40 +274,9 @@ func SaveCover(options storage.Options, notice Index, pts uint64, data []byte) e
 		return err
 	}
 	// 缓存有固定条数上限；淘汰且无待发结果的旧状态可安全回收。
-	count := 0
-	err = dir.Names(func(name string) error {
-		if !strings.HasSuffix(name, ".cover") {
-			return nil
-		}
-		id := strings.TrimSuffix(name, ".cover")
-		if !recordID.MatchString(id) {
-			return nil
-		}
-		count++
-		if count > 16384 {
-			return errors.New("cover cache capacity exhausted")
-		}
-		if _, e := readIndex(dir, id); errors.Is(e, os.ErrNotExist) {
-			old, e := readCover(dir, id)
-			if e != nil {
-				return e
-			}
-			if len(old.Result) == 0 || old.ResultSent {
-				if e = dir.Remove(id + ".jpg"); e != nil && !errors.Is(e, os.ErrNotExist) {
-					return e
-				}
-				if e = dir.Remove(name); e != nil && !errors.Is(e, os.ErrNotExist) {
-					return e
-				}
-				count--
-			}
-		}
-		return nil
-	})
-	if err != nil {
+	if err = coverSpace(dir); err != nil {
 		return err
 	}
-	// 排他创建防止重复通知覆盖已缓存的图片。
 	// JPEG 完整同步后才发布 .cover，读取者不会从半张图片开始上传。
 	// 图片写入失败不创建成功状态，抓图也不会阻塞录像提交回调。
 	// 留下的局部文件没有可信 cover 时不能作为上传候选。
@@ -320,7 +294,11 @@ func SaveCover(options storage.Options, notice Index, pts uint64, data []byte) e
 	}
 	sum := sha256.Sum256(data)
 	state := CoverState{Schema: 1, RecordingID: notice.RecordingID, PTS: pts, Size: len(data), SHA256: hex.EncodeToString(sum[:])}
-	return writeCover(dir, notice.ID, state)
+	if err := writeCover(dir, notice.ID, state); err != nil {
+		return err
+	}
+	c.covers.touch(dir.Identity(), notice.ID)
+	return nil
 }
 
 // Covers 每轮枚举后只返回最多八条候选，结果包含稳定分页游标。
@@ -365,42 +343,20 @@ func Covers(ctx context.Context, options storage.Options, after string) ([]Cover
 	sort.Strings(ids)
 	var batch []Cover
 	cursor := after
-	for _, id := range ids {
-		cursor = id
-		state, err := readCover(dir, id)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
+	for i, id := range ids {
+		if i >= 8 {
+			return batch, cursor, nil
 		}
+		cursor = id
+		if err := ctx.Err(); err != nil {
+			return nil, cursor, err
+		}
+		cover, _, err := inspectCover(dir, id)
 		if err != nil {
 			return nil, cursor, err
 		}
-		index, err := readIndex(dir, id)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, cursor, err
-		}
-		var actual *Index
-		if err == nil {
-			actual = &index
-		}
-		// 图片已没有可播放视频归属时，不为它重新申请云对象。
-		// 尚有待发结果则例外保留元数据，因为它描述已经实际发生的尝试。
-		// 无待发事实的孤立图片可一并清理，不能只删 cover 后留下长期 jpg。
-		// 这不会抹除平台已确认封面，设备不发送任何“清空封面”消息。
-		if actual == nil && (len(state.Result) == 0 || state.ResultSent) {
-			if err = dir.Remove(id + ".jpg"); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return nil, cursor, err
-			}
-			if err = dir.Remove(id + ".cover"); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return nil, cursor, err
-			}
-			continue
-		}
-		pending := len(state.Result) > 0 && !state.ResultSent
-		if pending || (!state.Done && state.NextAt <= time.Now().Unix() && actual != nil && actual.Complete) {
-			batch = append(batch, Cover{id, state, actual})
-		}
-		if len(batch) == 8 {
-			return batch, cursor, nil
+		if cover != nil {
+			batch = append(batch, *cover)
 		}
 	}
 	return batch, "", nil
@@ -474,4 +430,44 @@ func UpdateCover(options storage.Options, id string, state CoverState) error {
 	}
 	defer dir.Close()
 	return writeCover(dir, id, state)
+}
+
+// coverSpace 大多只枚举文件名。足额才复核孤儿，离线录像也能回收已无媒体的封面。
+// 单个未确认结果依然占一条配额，不能为了继续抓图删除它。
+func coverSpace(dir directory) error {
+	var names []string
+	err := dir.Names(func(name string) error { // 普通切段只列名字，已有索引的分片列表不会被解码。
+		id, ok := strings.CutSuffix(name, ".cover")
+		if ok && recordID.MatchString(id) {
+			if len(names) >= 16384 {
+				return errors.New("cover cache capacity exceeded")
+			}
+			names = append(names, id)
+		}
+		return nil
+	})
+	if err != nil || len(names) < 16384 { // 未达容量上限时无需触碰任何历史媒体索引。
+		return err
+	}
+	for _, id := range names {
+		file, err := dir.Open(id+".idx", false)
+		if err == nil {
+			if err = file.Close(); err != nil {
+				return err
+			}
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) { // 挂载或介质错误不能授权清理此项。
+			return err
+		}
+		// 复用相同的结果保护和幂等删除路径；至少释放一项即可排他创建新状态。
+		_, removed, err := inspectCover(dir, id)
+		if err != nil {
+			return err
+		}
+		if removed {
+			return nil
+		}
+	}
+	return errors.New("cover cache capacity exhausted")
 }

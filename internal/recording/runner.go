@@ -66,6 +66,9 @@ type Runner struct {
 	// carriedStore 已经完成上一文件的提交，尚未被新 job 接管。
 	// 只在 mu 内摘取，不能同时交给两个工作者。
 	carriedStore *Store
+	// policy 和 analysis 在 mu 内登记，命令等待硬件时不占用录像锁。
+	policy   detectionPolicy
+	analysis *detectionSession
 }
 
 // NewRunner 只验证配置，实际卡检查和硬件获取在工作者中执行。
@@ -83,7 +86,7 @@ func NewRunner(root context.Context, source *media.Process, options Options) (*R
 		identity := *options.AutoMount
 		options.AutoMount = &identity
 	}
-	return &Runner{root: root, source: source, options: options}, nil
+	return &Runner{root: root, source: source, options: options, policy: DefaultDetectionSettings(options.Detection.Enabled).policy()}, nil
 }
 
 // NewRunnerWithStore 接管正常暂停后的已验证存储，避免重新遍历历史。
@@ -351,6 +354,7 @@ func (r *Runner) once(job *recordJob) error {
 			noticeID = store.index.ID
 			if r.options.OnRecording != nil {
 				notice := store.index
+				notice.Marks = nil
 				notice.Fragments = nil
 				notice.Reports = nil
 				r.options.OnRecording(notice)
@@ -381,6 +385,8 @@ func (r *Runner) once(job *recordJob) error {
 	}
 	job.lease = lease
 	r.mu.Unlock()
+	// 无声录像保留 nil 事件通道；只有当前录音引用的故障能结束双轨尝试。
+	var recordEvents <-chan media.AudioEvent
 	var audio *media.Audio
 	if r.options.Audio {
 		if r.options.OpenAudio == nil {
@@ -401,9 +407,28 @@ func (r *Runner) once(job *recordJob) error {
 			return errors.Join(err, lease.Release(cleanup), store.Close())
 		}
 		r.mu.Lock()
+		recordEvents = audio.Events()
 		job.audio = audio
 		r.mu.Unlock()
 	}
+	// 分析线程与本次真实录像引用同寿命。关闭时只等待配置，不触碰 VPSS。
+	detector := newTimeline(options.Detection)
+	store.detector = detector
+	dc, stopDetection := context.WithCancel(job.ctx)
+	session := &detectionSession{changes: make(chan detectionChange), done: make(chan struct{})}
+	r.mu.Lock()
+	policy := r.policy
+	detector.enabled.Store(policy.mask != 0)
+	r.analysis = session
+	r.mu.Unlock()
+	go func() {
+		detector.run(dc, r.source, session, policy)
+		// 清除活动引用后再广播退出，重试者可以安全提交下次录像的意图。
+		r.mu.Lock()
+		r.analysis = nil
+		r.mu.Unlock()
+		close(session.done)
+	}()
 	engine := NewEngine(store, r.source.RequestKeyframe)
 	slog.Info("continuous recording source acquired")
 	var runErr error
@@ -416,11 +441,21 @@ loop:
 		case <-job.ctx.Done():
 			runErr = job.ctx.Err()
 			break loop
+		case event, ok := <-recordEvents:
+			if !ok {
+				runErr = errors.New("recording audio source closed")
+				break loop
+			}
+			if event.Direction == "record" && event.Generation == 1 && event.Code != 0 {
+				runErr = fmt.Errorf("recording audio capture failed: code %d", event.Code)
+				break loop
+			}
 		case frame, ok := <-lease.Frames:
 			if !ok {
 				runErr = errors.New("recording source ended")
 				break loop
 			}
+			received := time.Now()
 			if audio != nil {
 				// 关键帧到达时，至多等待 150ms 补齐上一 GOP 的真实音频。
 				// 使用有界等待，不用静音样本掩盖掉帧或时钟不一致。
@@ -463,9 +498,16 @@ loop:
 					break loop
 				}
 			}
+			pushStarted := time.Now()
 			if err = engine.Push(frame); err != nil {
 				runErr = err
 				break loop
+			}
+			// 唯一消费者仍未取下一帧，队深是阻塞结束时实际已入队的 AU 数量。
+			// 只在慢处理且积压半队以上时记录，避免逐帧日志干扰采集。
+			if queued := len(lease.Frames); queued >= cap(lease.Frames)/2 && time.Since(received) >= 200*time.Millisecond {
+				slog.Info("recording worker backlog", "sequence", frame.Sequence, "queued", queued,
+					"audio_us", pushStarted.Sub(received).Microseconds(), "push_us", time.Since(pushStarted).Microseconds())
 			}
 		}
 	}
@@ -479,6 +521,8 @@ loop:
 		audio.Close()
 	}
 	cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	stopDetection()
+	<-session.done
 	releaseErr := lease.Release(cleanup)
 	cancel()
 	// 此后只涉及 TF 文件，不能再次获取硬件或提交网络控制请求。
@@ -493,6 +537,7 @@ loop:
 		// 未转交的对象仍归本工作者，随后按正常关闭释放 flock。
 		r.mu.Lock()
 		if closeErr == nil && job.keepStore && r.root.Err() == nil {
+			store.detector = nil
 			job.retained = store
 			store = nil
 		}

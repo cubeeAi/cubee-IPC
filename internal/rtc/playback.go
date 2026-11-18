@@ -38,7 +38,7 @@ type PlaybackOptions struct {
 	OnDisconnected func()
 }
 
-// PlaybackTransport 只拥有一个回放房间和至多一个有效视频轨道。
+// PlaybackTransport 只拥有一个回放房间和当前代次的一组音视频轨道。
 // gen 原子门禁使迟到的旧工作者不能继续发送或提交新轨道。
 // mu 只保护 SDK 对象引用和 closed 状态，不包围信令网络调用。
 // room 在 Join 中登记所有权，关闭能中断仍在进行的认证。
@@ -63,6 +63,10 @@ type PlaybackTransport struct {
 	room           *lksdk.Room
 	track          *lksdk.LocalTrack
 	sid            string
+	audioTrack     *lksdk.LocalTrack
+	audioSID       string
+	audioBase      uint32
+	audioLast      uint64
 	closed         bool
 	done           chan struct{}
 	gen            atomic.Uint64
@@ -185,6 +189,8 @@ func (p *PlaybackTransport) Join(ctx context.Context, credentials cubee.SessionC
 		_ = p.Close()
 		return errors.New("playback room or identity mismatch")
 	}
+	// 在发布第一条轨道前限定订阅者；观看者身份来自后端本次授权。
+	room.LocalParticipant.SetSubscriptionPermission(&livekit.SubscriptionPermission{TrackPermissions: []*livekit.TrackPermission{{ParticipantIdentity: p.options.ViewerIdentity, AllTracks: true}}})
 	return nil
 }
 
@@ -224,16 +230,49 @@ func (p *PlaybackTransport) Start(ctx context.Context, generation uint64, first 
 	if err != nil {
 		return "", errors.New("cannot construct playback video track")
 	}
+	sid, err := p.publish(ctx, generation, track, &p.track, &p.sid, &lksdk.TrackPublicationOptions{Name: "playback.video", Stream: "playback", Source: livekit.TrackSource_CAMERA, VideoWidth: int(first.Width), VideoHeight: int(first.Height)})
+	if err != nil {
+		return "", err
+	}
+	// 发布对象返回还不足以完成打开，首个 IDR 必须实际交给发送 SDK。
+	// 失败会先取消发布，再向控制器返回准备失败。
+	if err = p.Write(ctx, generation, first); err != nil {
+		_ = p.Stop()
+		return "", err
+	}
+	// 首个 IDR 交给 SDK 后才记录媒体发送成功，不宣称客户端已呈现。
+	slog.Info("playback first IDR transmitted", "session_id", p.options.SessionID, "generation", generation, "video_track_sid", sid)
+	return sid, nil
+}
+
+// StartAudio 创建独立的 48 kHz RTP 时钟，与同代视频使用同一个 LiveKit stream。
+// 只在可信会话授权且录像含 AAC 时调用，不占用现场麦克风通道。
+func (p *PlaybackTransport) StartAudio(ctx context.Context, generation uint64) (string, error) {
+	var seed [4]byte
+	if _, err := rand.Read(seed[:]); err != nil {
+		return "", err
+	}
+	p.audioBase, p.audioLast = binary.LittleEndian.Uint32(seed[:]), 0
+	track, err := lksdk.NewLocalSampleTrack(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2, SDPFmtpLine: "minptime=10;useinbandfec=1;stereo=0;sprop-stereo=0"})
+	if err != nil {
+		return "", err
+	}
+	return p.publish(ctx, generation, track, &p.audioTrack, &p.audioSID, &lksdk.TrackPublicationOptions{Name: "playback.audio", Stream: "playback", Source: livekit.TrackSource_MICROPHONE, DisableDTX: true})
+}
+
+// publish 在同一锁内登记对应轨道与服务端 SID，取消即撤回可能迟到的发布。
+// 等待绑定有准备期限；视频和音频都必须经同一条已连接的发布连接。
+func (p *PlaybackTransport) publish(ctx context.Context, generation uint64, track *lksdk.LocalTrack, slot **lksdk.LocalTrack, sidSlot *string, options *lksdk.TrackPublicationOptions) (string, error) {
 	p.mu.Lock()
 	// 在登记轨道前再次复核所有权，覆盖构造期间发生的取消。
 	// 若旧 track 尚未清理，不能为满足拖动请求强行覆盖指针。
-	if p.closed || p.room == nil || p.track != nil || p.gen.Load() != generation {
+	if p.closed || p.room == nil || *slot != nil || p.gen.Load() != generation {
 		p.mu.Unlock()
 		_ = track.Close()
 		return "", ErrDisconnected
 	}
 	room := p.room
-	p.track = track
+	*slot = track
 	p.mu.Unlock()
 	// SDK 发布在一个辅助调用内完成；超时断房并等待其真正退出。
 	// 后续读取器必须等待此 Start 完成，不制造无限后台发布。
@@ -243,7 +282,7 @@ func (p *PlaybackTransport) Start(ctx context.Context, generation uint64, first 
 	}
 	done := make(chan published, 1)
 	go func() {
-		pub, e := room.LocalParticipant.PublishTrack(track, &lksdk.TrackPublicationOptions{Name: "playback.video", Source: livekit.TrackSource_CAMERA, VideoWidth: int(first.Width), VideoHeight: int(first.Height)})
+		pub, e := room.LocalParticipant.PublishTrack(track, options)
 		done <- published{pub, e}
 	}()
 	var result published
@@ -269,8 +308,8 @@ func (p *PlaybackTransport) Start(ctx context.Context, generation uint64, first 
 		_ = p.Stop()
 		return "", context.Canceled
 	}
-	p.sid = result.pub.SID()
-	sid := p.sid
+	sid := result.pub.SID()
+	*sidSlot = sid
 	p.mu.Unlock()
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
@@ -288,15 +327,28 @@ func (p *PlaybackTransport) Start(ctx context.Context, generation uint64, first 
 		case <-tick.C:
 		}
 	}
-	// 发布对象返回还不足以完成打开，首个 IDR 必须实际交给发送 SDK。
-	// 失败会先取消发布，再向控制器返回准备失败。
-	if err = p.Write(ctx, generation, first); err != nil {
-		_ = p.Stop()
-		return "", err
-	}
-	// 首个 IDR 交给 SDK 后才记录媒体发送成功，不宣称客户端已呈现。
-	slog.Info("playback first IDR transmitted", "session_id", p.options.SessionID, "generation", generation, "video_track_sid", sid)
 	return sid, nil
+}
+
+// writeAudio 使用 Opus 的标准 48 kHz RTP 时基，采样与 AAC 解码仍是 16 kHz。
+// 每个完整 20 ms 包对应 960 tick；起点按音视频共享时间线偏移。
+func (p *PlaybackTransport) writeAudio(generation uint64, f media.Frame) error {
+	if f.DurationUS != 20000 || f.TimestampUS <= p.audioLast || len(f.Payload) == 0 || len(f.Payload) > 1275 {
+		return errors.New("invalid playback Opus sample")
+	}
+	p.mu.Lock()
+	track := p.audioTrack
+	ok := !p.closed && track != nil && track.IsBound() && p.gen.Load() == generation
+	p.mu.Unlock()
+	if !ok {
+		return ErrDisconnected
+	}
+	rtp := p.audioBase + uint32((f.TimestampUS-1)*48/1000)
+	if err := track.WriteSample(sample.Sample{Data: f.Payload, Duration: 20 * time.Millisecond, PacketTimestamp: rtp}, nil); err != nil {
+		return errors.New("playback Opus transmission failed")
+	}
+	p.audioLast = f.TimestampUS
+	return nil
 }
 
 // Write 在发送前核对上下文、代次、AU 与轨道，不能把任意读取块当帧。
@@ -317,6 +369,9 @@ func (p *PlaybackTransport) Write(ctx context.Context, generation uint64, frame 
 	}
 	if p.gen.Load() != generation {
 		return context.Canceled
+	}
+	if frame.Kind == media.AudioUp {
+		return p.writeAudio(generation, frame)
 	}
 	key, profile, err := media.InspectH264(frame.Payload)
 	if err != nil || frame.Kind != media.H264 || frame.DurationUS == 0 || frame.TimestampUS == 0 {
@@ -374,20 +429,21 @@ func (p *PlaybackTransport) Write(ctx context.Context, generation uint64, frame 
 func (p *PlaybackTransport) Stop() error {
 	p.mu.Lock()
 	track, room, sid, closed := p.track, p.room, p.sid, p.closed
-	p.track, p.sid = nil, ""
+	audio, audioSID := p.audioTrack, p.audioSID
+	p.track, p.sid, p.audioTrack, p.audioSID = nil, "", nil, ""
 	p.mu.Unlock()
-	var err error
-	if track != nil {
-		// 清理已断房对象时无需再次请求远端操作，避免引入额外失败。
-		// 本地 Close 仍然执行，不能仅凭房间已断开推测 track 已释放。
-		if room != nil && sid != "" && !closed {
-			err = room.LocalParticipant.UnpublishTrack(sid)
+	// 即使第一条取消发布失败，也必须关闭另一条，保留两次清理的错误。
+	release := func(t *lksdk.LocalTrack, id string) error {
+		if t == nil {
+			return nil
 		}
-		if e := track.Close(); err == nil {
-			err = e
+		var err error
+		if room != nil && id != "" && !closed {
+			err = room.LocalParticipant.UnpublishTrack(id)
 		}
+		return errors.Join(err, t.Close())
 	}
-	return err
+	return errors.Join(release(track, sid), release(audio, audioSID))
 }
 
 // Send 只有一个调用者，超时或取消先断房，随后等待唯一 SDK 调用退出。
@@ -454,8 +510,8 @@ func (p *PlaybackTransport) Close() error {
 		return nil
 	}
 	p.closed = true
-	room, track := p.room, p.track
-	p.track, p.sid = nil, ""
+	room, track, audio := p.room, p.track, p.audioTrack
+	p.track, p.sid, p.audioTrack, p.audioSID = nil, "", nil, ""
 	p.mu.Unlock()
 	defer close(p.done)
 	if room != nil {
@@ -463,6 +519,9 @@ func (p *PlaybackTransport) Close() error {
 	}
 	if track != nil {
 		_ = track.Close()
+	}
+	if audio != nil {
+		_ = audio.Close()
 	}
 	// 汇总区分未收到 data、类型被拒绝和实际发送者不匹配，不在 SDK 回调写日志。
 	slog.Info("playback RTC released", "session_id", p.options.SessionID, "data_received", p.dataReceived.Load(), "data_rejected", p.dataRejected.Load(), "sender_rejected", p.senderRejected.Load())

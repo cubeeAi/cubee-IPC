@@ -54,10 +54,16 @@ type propertyState struct {
 	SchemaVersion int `json:"schemaVersion"`
 	// Recording 始终完整，运行故障不篡改用户许可。
 	Recording recording.Settings `json:"recordingSettings"`
+	// Detection 保存整份通道配置，旧快照从本地录像检测许可迁移一次。
+	Detection recording.DetectionSettings `json:"detectionSettings"`
 	// TimeZone 保存已选择的 IANA 地区；缺省上海在启动应用后才允许上报。
 	TimeZone string `json:"timeZone,omitempty"`
-	// 显示和夜视仅在真实执行后持久保存。
-	TimeFormat      string `json:"timeFormat,omitempty"`
+	// 显示保存配置意图；媒体运行时先执行，空闲时由下次启动恢复。
+	// OSDMode 只控制覆盖层内容，TimeFormat 和 TimeZone 保持独立。
+	OSDMode string `json:"osdMode,omitempty"`
+	// TimeFormat 保存独立小时制，旧空串表示此前未启用时间。
+	TimeFormat string `json:"timeFormat,omitempty"`
+	// NightVisionMode 仍只在已有真实执行能力时保存，本轮不增加夜视支持。
 	NightVisionMode string `json:"nightVisionMode,omitempty"`
 }
 
@@ -77,33 +83,39 @@ type propertyState struct {
 // 构造显示用 Location 不改全局 time.Local，避免其他工作者读写竞争。
 // 更新 /etc/localtime 也不调整系统 Unix 时间，历史录像 UTC 保持原值。
 func zoneData(name string) ([]byte, error) {
+	data, _, err := readZone(name)
+	return data, err
+}
+
+// readZone 只解析一次时区，持久化使用原字节，显示缓存使用得到的规则。
+func readZone(name string) ([]byte, *time.Location, error) {
 	if name == "" || len(name) > 64 || strings.Contains(name, "..") || strings.HasPrefix(name, "/") || strings.ContainsAny(name, "\\\x00\r\n") {
-		return nil, errors.New("invalid IANA time zone")
+		return nil, nil, errors.New("invalid IANA time zone")
 	}
 	archive, err := zip.NewReader(bytes.NewReader(zoneArchive), int64(len(zoneArchive)))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, entry := range archive.File {
 		if entry.Name != name {
 			continue
 		}
 		if entry.UncompressedSize64 > 65536 {
-			return nil, errors.New("timezone entry exceeds budget")
+			return nil, nil, errors.New("timezone entry exceeds budget")
 		}
 		file, err := entry.Open()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		data, readErr := io.ReadAll(io.LimitReader(file, 65537))
 		closeErr := file.Close()
 		if readErr != nil || closeErr != nil || len(data) > 65536 {
-			return nil, errors.New("cannot read timezone data")
+			return nil, nil, errors.New("cannot read timezone data")
 		}
-		_, err = time.LoadLocationFromTZData(name, data)
-		return data, err
+		loc, err := time.LoadLocationFromTZData(name, data)
+		return data, loc, err
 	}
-	return nil, errors.New("unknown IANA time zone")
+	return nil, nil, errors.New("unknown IANA time zone")
 }
 
 // atomicPropertyFile 同目录写入并同步后替换，最后同步目录项。
@@ -161,7 +173,9 @@ func atomicPropertyFile(path string, data []byte, mode os.FileMode) error {
 // 恢复本身不会启动摄像头或准备存储。
 // 旧本地许可的迁移不会打开录像音轨。
 func loadProperties(path string, cfg config.Config) (propertyState, error) {
-	state := propertyState{SchemaVersion: 1, Recording: recording.DefaultSettings(), TimeZone: defaultTimeZone}
+	state := propertyState{SchemaVersion: 1, Recording: recording.DefaultSettings(), TimeZone: defaultTimeZone, TimeFormat: "24h", OSDMode: "timeLogo"}
+	// 只有旧快照缺少该字段时继承原检测开关；显式空数组在解码时覆盖此值。
+	state.Detection = recording.DefaultDetectionSettings(cfg.Recording != nil && cfg.Recording.Detection.Enabled)
 	file, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		if cfg.Recording != nil && cfg.Recording.Enabled {
@@ -192,6 +206,13 @@ func loadProperties(path string, cfg config.Config) (propertyState, error) {
 	if parseErr != nil {
 		return state, parseErr
 	}
+	// 旧快照不带模式时按原来是否保存时间格式迁移，不能自动开启品牌。
+	// 新安装才采用 timeLogo；旧快照显式无时间格式保持关闭。
+	state.OSDMode = "off"
+	state.TimeFormat = ""
+	if format, ok := stored["timeFormat"]; ok && string(format) != `""` && string(format) != "null" {
+		state.OSDMode = "time"
+	}
 	state.Recording = parsed
 	if err = cubee.DecodeJSON(data, &state); err != nil {
 		return state, err
@@ -214,6 +235,13 @@ func loadProperties(path string, cfg config.Config) (propertyState, error) {
 		if _, err = zoneData(state.TimeZone); err != nil {
 			return state, err
 		}
+	}
+	// 显式新模式必须合法，null/空串不等于关闭；旧缺项已经完成迁移。
+	if state.OSDMode != "off" && state.OSDMode != "time" && state.OSDMode != "timeLogo" {
+		return state, errors.New("invalid persisted OSD mode")
+	}
+	if raw, ok := stored["osdMode"]; ok && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return state, errors.New("invalid persisted OSD mode")
 	}
 	if state.TimeFormat != "" && state.TimeFormat != "12h" && state.TimeFormat != "24h" {
 		return state, errors.New("invalid persisted time format")

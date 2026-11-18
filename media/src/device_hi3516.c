@@ -4,9 +4,9 @@
 // 主 H.264 取流线程不会等待 OSD 或图片网络上传。
 // OSD Region 只由当前后端创建和释放。
 // 创建成功后才登记所有权，部分初始化失败可在关闭时逆序清理。
-// 显示采用本 SDK 明确支持的 CLUT2 像素格式。
+// 显示由 device_osd 使用本 SDK 的 CLUT4 实现。
 // 位图大小固定，输入不能控制分配尺寸或任意覆盖位置。
-// 字体是自有小点阵，不附带来源不明的字体二进制。
+// 时间字模与品牌图形在构建时从用户 SVG 派生，许可随安装保留。
 // 允许字符只覆盖时间显示，不提供任意文本绘制入口。
 // 十二小时制的 AM/PM 在位图中有独立字符。
 // 位图更新成功表示 SDK 接纳该显示内容，实际成像仍待板端检查。
@@ -29,140 +29,13 @@
 #define _POSIX_C_SOURCE 200809L
 #include "cubee_device_control.h"
 #include "sample_comm.h"
-#include "ss_mpi_region.h"
+#include "device_osd.h"
 #include <errno.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-
-// 仅属性服务线程访问，销毁发生在该线程 join 之后。
-// 每个后端拥有自己的 Region，不能清除其他实例的覆盖层。
-struct cubee_device_state {
-    // region 表示句柄零由本对象成功创建，失败时不能销毁别人的句柄。
-    // attached 表示已经绑定 VENC0，销毁之前必须先解除这个绑定。
-    // 部分初始化可保留 region 而尚未 attached，后续调用允许继续尝试。
-    int region, attached;
-    // CLUT2 每字节四像素，这里只有固定 2560 字节自有图像缓冲。
-    // 输入文本不影响宽高、步幅或内存分配，最大绘制位置仍落在此数组内。
-    unsigned char bitmap[320 * 32 / 4];
-};
-
-// 小字模为本项目直接定义的 5x7 点阵，不依赖额外字体二进制。
-// 所有字符宽度固定，最大 25 字符对应 300 像素。
-static const unsigned char cubee_digits[10][7] = {
-    {14, 17, 19, 21, 25, 17, 14}, {4, 12, 4, 4, 4, 4, 14},  {14, 17, 1, 2, 4, 8, 31},
-    {30, 1, 1, 14, 1, 1, 30},     {2, 6, 10, 18, 31, 2, 2}, {31, 16, 16, 30, 1, 1, 30},
-    {14, 16, 16, 30, 17, 17, 14}, {31, 1, 2, 4, 8, 8, 8},   {14, 17, 17, 14, 17, 17, 14},
-    {14, 17, 17, 15, 1, 1, 14}};
-
-// 只允许固定时间文本字符，不接受任意位图、路径或布局参数。
-static int cubee_glyph(unsigned char c, unsigned char rows[7])
-{
-    memset(rows, 0, 7);
-    if (c >= '0' && c <= '9') {
-        memcpy(rows, cubee_digits[c - '0'], 7);
-        return 0;
-    }
-    if (c == ' ') {
-        return 0;
-    }
-    if (c == '-') {
-        rows[3] = 14;
-        return 0;
-    }
-    if (c == ':') {
-        rows[2] = 4;
-        rows[4] = 4;
-        return 0;
-    }
-    if (c == 'A') {
-        unsigned char r[7] = {14, 17, 17, 31, 17, 17, 17};
-        memcpy(rows, r, 7);
-        return 0;
-    }
-    if (c == 'P') {
-        unsigned char r[7] = {30, 17, 17, 30, 16, 16, 16};
-        memcpy(rows, r, 7);
-        return 0;
-    }
-    if (c == 'M') {
-        unsigned char r[7] = {17, 27, 21, 21, 17, 17, 17};
-        memcpy(rows, r, 7);
-        return 0;
-    }
-    return -EINVAL;
-}
-
-// SDK 非零错误一律失败，不以位图准备完毕冒充编码链路已更新。
-static int cubee_osd(struct cubee_device_state *s, const unsigned char *text, size_t length)
-{
-    if (length < 19 || length > 25) {
-        return -EINVAL;
-    }
-    memset(s->bitmap, 0, sizeof(s->bitmap));
-    for (size_t n = 0; n < length; n++) {
-        unsigned char rows[7];
-        if (cubee_glyph(text[n], rows)) {
-            return -EINVAL;
-        }
-        for (unsigned y = 0; y < 7; y++)
-            for (unsigned x = 0; x < 5; x++) {
-                if (!(rows[y] & (1U << (4 - x)))) {
-                    continue;
-                }
-                for (unsigned dy = 0; dy < 2; dy++)
-                    for (unsigned dx = 0; dx < 2; dx++) {
-                        size_t pixel = (4 + y * 2 + dy) * 320 + 4 + n * 12 + x * 2 + dx;
-                        // CLUT2 每像素两位，只有前景索引 1 与背景索引 0。
-                        s->bitmap[pixel / 4] |= (unsigned char)(1U << ((3 - (pixel % 4)) * 2));
-                    }
-            }
-    }
-    // Region 绑定的是主编码通道，SDK 在后续编码帧应用覆盖层。
-    // 不把显示写入 JPEG 载荷或修改已有录像，历史画面不会被重绘。
-    // 固定句柄只在当前后端内部使用，其他实例创建冲突将返回错误。
-    ot_mpp_chn channel = {OT_ID_VENC, 0, 0};
-    if (!s->region) {
-        ot_rgn_attr attr = {0};
-        attr.type = OT_RGN_OVERLAY;
-        attr.attr.overlay.pixel_format = OT_PIXEL_FORMAT_ARGB_CLUT2;
-        attr.attr.overlay.size.width = 320;
-        attr.attr.overlay.size.height = 32;
-        attr.attr.overlay.canvas_num = 2;
-        attr.attr.overlay.clut[0] = 0xff000000;
-        attr.attr.overlay.clut[1] = 0xffffffff;
-        if (ss_mpi_rgn_create(0, &attr) != TD_SUCCESS) {
-            return -EIO;
-        }
-        // 所有权只在 SDK 创建成功后登记。
-        // 后续 attach 或 set_bmp 失败仍需保留这一清理责任。
-        s->region = 1;
-    }
-    if (!s->attached) {
-        ot_rgn_chn_attr attr = {0};
-        attr.is_show = TD_TRUE;
-        attr.type = OT_RGN_OVERLAY;
-        attr.attr.overlay_chn.point.x = 16;
-        attr.attr.overlay_chn.point.y = 16;
-        attr.attr.overlay_chn.bg_alpha = 96;
-        attr.attr.overlay_chn.fg_alpha = 255;
-        if (ss_mpi_rgn_attach_to_chn(0, &channel, &attr) != TD_SUCCESS) {
-            return -EIO;
-        }
-        s->attached = 1;
-    }
-    // set_bmp 调用同步借用自有位图，不向 SDK 交出可释放的堆对象。
-    // 操作只有一个线程，下一次时间更新不会并发改写当前位图。
-    // SDK 接纳仍不等于肉眼验收通过，实际编码显示需要实板核查。
-    ot_bmp bitmap = {0};
-    bitmap.pixel_format = OT_PIXEL_FORMAT_ARGB_CLUT2;
-    bitmap.width = 320;
-    bitmap.height = 32;
-    bitmap.data = s->bitmap;
-    return ss_mpi_rgn_set_bmp(0, &bitmap) == TD_SUCCESS ? 0 : -EIO;
-}
 
 // 抓图使用本进程 VPSS 组的通道 1 和独立 JPEG 编码通道 1。
 // 主 H.264 通道、已有取流线程和所有观看引用保持自己的所有权。
@@ -329,48 +202,12 @@ int cubee_device_apply(void **state, unsigned operation, const unsigned char *in
     if (operation == CUBEE_DEVICE_NIGHT) {
         return -ENOTSUP;
     }
-    if (operation != CUBEE_DEVICE_CLOCK) {
-        return -EINVAL;
-    }
-    if (!length) {
-        struct cubee_device_state *s = *state;
-        if (!s) {
-            return 0;
-        }
-        ot_mpp_chn channel = {OT_ID_VENC, 0, 0};
-        if (s->attached && ss_mpi_rgn_detach_from_chn(0, &channel) != TD_SUCCESS) {
-            return -EIO;
-        }
-        s->attached = 0;
-        if (s->region && ss_mpi_rgn_destroy(0) != TD_SUCCESS) {
-            return -EIO;
-        }
-        s->region = 0;
-        return 0;
-    }
-    if (!*state) {
-        *state = calloc(1, sizeof(struct cubee_device_state));
-        if (!*state) {
-            return -ENOMEM;
-        }
-    }
-    return cubee_osd(*state, input, length);
+    return cubee_osd_apply(state, operation, input, length);
 }
 
 // 释放发生在控制线程退出之后，Region 先解绑再销毁。
 // 仅清理本实例实际取得的对象，不尝试占用或重置其他 Region。
 void cubee_device_release(void *opaque)
 {
-    struct cubee_device_state *s = opaque;
-    if (!s) {
-        return;
-    }
-    ot_mpp_chn channel = {OT_ID_VENC, 0, 0};
-    if (s->attached && ss_mpi_rgn_detach_from_chn(0, &channel) != TD_SUCCESS) {
-        fprintf(stderr, "OSD detach failed\n");
-    }
-    if (s->region && ss_mpi_rgn_destroy(0) != TD_SUCCESS) {
-        fprintf(stderr, "OSD destroy failed\n");
-    }
-    free(s);
+    cubee_osd_release(opaque);
 }

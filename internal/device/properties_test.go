@@ -9,7 +9,7 @@
 // 持久化测试重新打开文件，不只比较原内存对象。
 // 读写权限和原子替换错误需要作为失败保留。
 // 普通属性快照不能夹带私有元数据。
-// 未实现的检测字段不能由空值伪造出来。
+// 通道侦测数组与其他完整策略按顶层属性更新。
 // 版本报告有独立时序，不能误塞进普通属性集合。
 // 显式 false 要保留为实际关闭事实。
 // 这些检查不代替真实 UI 更新与板端执行验证。
@@ -114,22 +114,22 @@ func TestTimezoneAtomicFile(t *testing.T) {
 }
 
 // TestOrdinaryFieldShape 防止新属性意外进入版本结构或添加私有元数据。
-// 模型里的未实现检测能力不应凭空出现。
+// 通道策略按普通遥测回报，不能混入版本快照。
 // 时区属于普通遥测顶层字段，不随固件版本对象一起打包。
 // 录像策略作为完整对象返回，不能因为时区新增而拆散其成员。
 // 明确关闭值必须保留，不能因 map 编码或省略选项消失。
-// 未知检测属性继续省略，默认地区不代表这些硬件能力已经可用。
+// 无执行器的 PIR 属性仍按已有遥测边界处理。
 // 返回的属性集合是快照，不包含平台 Token 或私有路径。
 // JSON 编码检查确认普通状态可以实际发送，避免只验证键名集合。
 func TestOrdinaryFieldShape(t *testing.T) {
 	l := &liveCoordinator{properties: propertyState{SchemaVersion: 1, Recording: recording.DefaultSettings(), TimeZone: "Etc/UTC"}}
 	fields := l.ordinaryFields()
-	for _, name := range []string{"cameraEnabled", "microphoneEnabled", "recordingSettings", "timeZone"} {
+	for _, name := range []string{"cameraEnabled", "microphoneEnabled", "recordingSettings", "detectionSettings", "timeZone"} {
 		if _, ok := fields[name]; !ok {
 			t.Fatalf("missing %s", name)
 		}
 	}
-	for _, name := range []string{"versionInfo", "detectionSettings", "pirSettings", "_meta"} {
+	for _, name := range []string{"versionInfo", "pirSettings", "_meta"} {
 		if _, ok := fields[name]; ok {
 			t.Fatalf("unexpected %s", name)
 		}
@@ -295,5 +295,49 @@ func TestTimezoneDefaultAndTelemetry(t *testing.T) {
 				t.Fatal("persisted timezone changed", err)
 			}
 		})
+	}
+}
+
+// TestDetectionWriteWithoutRecording 从真实命令分派写入，停录时不需要摄像头句柄或存储卡。
+func TestDetectionWriteWithoutRecording(t *testing.T) {
+	l := testLive(t)
+	l.propertiesPath = filepath.Join(t.TempDir(), "properties")
+	client := &liveCaptureClient{}
+	raw := `[{"channel":0,"enabled":true,"types":["motion","person"],"sensitivity":0,"autoSensitivity":true}]`
+	command := liveCommand("detection-policy", "writeProperty", `{"identifier":"detectionSettings","value":`+raw+"}")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := l.command(ctx, client, command); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-l.events:
+		if err := l.handle(ctx, client, event); err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// 前两包须按原 reqId 返回接单和完成；遥测为 QoS 0 普通属性，保留显式零值。
+	if len(client.sent) != 3 {
+		t.Fatalf("unexpected publications: %d", len(client.sent))
+	}
+	for i, code := range []string{"ACCEPTED", "DONE"} {
+		var ack struct{ Code, ReqID string }
+		if json.Unmarshal(client.sent[i].Payload, &ack) != nil || ack.Code != code || ack.ReqID != command.RequestID {
+			t.Fatal("ack", ack)
+		}
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(client.sent[2].Payload, &fields) != nil || string(fields["detectionSettings"]) != raw {
+		t.Fatal("incorrect telemetry")
+	}
+	state, err := loadProperties(l.propertiesPath, config.Config{})
+	if err != nil || state.Detection != l.properties.Detection || state.Recording.Enabled {
+		t.Fatal("detection changed recording permission or failed restore", err)
+	}
+	// 重发已完成的 reqId 只重放结果；重复写不能创建后台硬件工作。
+	if _, err = l.command(ctx, client, command); err != nil || l.propertyChanging {
+		t.Fatal("command replay", err)
 	}
 }

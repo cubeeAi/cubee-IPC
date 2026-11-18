@@ -15,6 +15,7 @@ import (
 
 	"github.com/cubeeAi/cubee-IPC/internal/audio"
 	"github.com/cubeeAi/cubee-IPC/internal/cubee"
+	"github.com/cubeeAi/cubee-IPC/internal/media"
 	"github.com/cubeeAi/cubee-IPC/internal/mqtt"
 	"github.com/cubeeAi/cubee-IPC/internal/playback"
 	"github.com/cubeeAi/cubee-IPC/internal/recording"
@@ -328,7 +329,7 @@ func (l *liveCoordinator) runPlayback(client mqtt.Client, w *liveWatch) {
 		return
 	}
 	// 同一观看串行复用最近逻辑映射，拖动不重新读取整卡索引。
-	readSource := recording.NewPlaybackSource(options.Storage)
+	readSource := l.catalog.PlaybackSource(options.Storage)
 	var control *playback.Controller
 	transport = rtc.NewPlayback(rtc.PlaybackOptions{SessionID: w.session, ViewerIdentity: credentials.ViewerIdentity, OnPacket: func(sender, topic string, body []byte) {
 		if !control.Request(sender, topic, body) {
@@ -336,9 +337,20 @@ func (l *liveCoordinator) runPlayback(client mqtt.Client, w *liveWatch) {
 		}
 	}, OnDisconnected: w.cancel})
 	until, _ := time.Parse(time.RFC3339Nano, credentials.ActiveUntil)
-	control, err = playback.New(playback.Options{DeviceID: l.id, SessionID: w.session, ViewerIdentity: credentials.ViewerIdentity, StorageID: credentials.StorageID, Channel: *credentials.Channel, ActiveUntil: until, AudioAllowed: *credentials.AudioAllowed, Transport: transport,
+	var openAudio func(context.Context) (playback.AudioEncoder, error)
+	if l.playbackMedia != "" {
+		openAudio = func(ctx context.Context) (playback.AudioEncoder, error) {
+			return media.NewPlaybackEncoder(ctx, l.playbackMedia)
+		}
+	}
+	control, err = playback.New(playback.Options{OpenAudio: openAudio, DeviceID: l.id, SessionID: w.session, ViewerIdentity: credentials.ViewerIdentity, StorageID: credentials.StorageID, Channel: *credentials.Channel, ActiveUntil: until, AudioAllowed: *credentials.AudioAllowed, Transport: transport,
 		Open: func(ctx context.Context, id string, at, end time.Time) (playback.Reader, error) {
-			return readSource.Open(ctx, id, at, end)
+			reader, err := readSource.Open(ctx, id, at, end)
+			if err != nil {
+				// 失败只返回真正的 nil 接口，不把类型化空指针伪装成可清理资源。
+				return nil, err
+			}
+			return reader, nil
 		}})
 	if err != nil {
 		return

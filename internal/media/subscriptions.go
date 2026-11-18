@@ -23,8 +23,13 @@ const (
 	Recorder
 )
 
+// 录像以 15 fps 运行，八槽覆盖已有的 500 ms 消费时限。
+// 队列还独立限制载荷总量，遇到大 IDR 时不能按八个最大 AU 分配内存。
+const recorderQueueFrames = 8
+const recorderQueueBytes = 2 * 1024 * 1024
+
 // frameSubscriber 的所有字段都在 Process.mu 内访问。
-// 每帧 512 KiB 上限由 readFrames 校验；直播一槽、录像四槽。
+// 每帧 512 KiB 上限由 readFrames 校验；直播一槽，录像同时约束帧数和载荷字节。
 // 丢帧后丢弃增量帧，直到收到包含 SPS/PPS 的新 IDR。
 // 每个订阅独立恢复，慢录像不能清空直播队列。
 type frameSubscriber struct {
@@ -32,6 +37,12 @@ type frameSubscriber struct {
 	frames chan Frame
 	// waitingKey 为本角色的参考链状态，不与另一角色共享。
 	waitingKey bool
+	// 仅分发者在 mu 下保存溢出事实，交给录像消费者记录，避免在采集锁里写日志。
+	overflowAtUS     int64
+	overflowSequence uint64
+	// recentBytes 仅存长度，按最近成功入队的顺序排列；不会延长已消费帧的载荷寿命。
+	// frames 只有这一个生产者，消费端只从队头读取，所以最后 len(frames) 项正是驻留帧。
+	recentBytes [recorderQueueFrames]int
 }
 
 // Lease 拥有一次采集引用和独立订阅，不能复用于下一代采集。
@@ -164,10 +175,10 @@ func (p *Process) subscribe(consumer Consumer) (<-chan Frame, func(), error) {
 	}
 	// 固定容量限制延迟和保留内存，不能用无界切片缓存慢消费者。
 	// 初始等待 IDR，避免从依赖旧参考帧的增量帧开始。
-	// 直播一帧，录像四帧；后者最多保留 2 MiB，并由录像工作者执行 500ms 时限。
+	// 录像队列同时受八帧和 2 MiB 限制；录像工作者仍拒绝超过 500 ms 的陈旧输入。
 	capacity := 1
 	if consumer == Recorder {
-		capacity = 4
+		capacity = recorderQueueFrames
 	}
 	subscriber := &frameSubscriber{frames: make(chan Frame, capacity), waitingKey: true}
 	p.subscribers[consumer] = subscriber
@@ -193,27 +204,56 @@ func (p *Process) subscribe(consumer Consumer) (<-chan Frame, func(), error) {
 // 当前帧本身是 IDR 时可直接作为恢复入口。
 // 本函数不调用磁盘、网络、用户回调或 SDK。
 func (p *Process) dispatchLocked(frame Frame, key bool) {
-	for _, subscriber := range p.subscribers {
-		// 已丢参考链的消费者跳过增量帧，循环仍继续处理另一消费者。
+	for consumer, subscriber := range p.subscribers {
 		if subscriber.waitingKey && !key {
 			continue
 		}
-		if key {
-			subscriber.waitingKey = false
-		}
-		select {
-		case subscriber.frames <- frame:
-		default:
-			// 清空本角色全部排队帧，其他角色的队列不变。
-			// 不允许将后续增量帧连接到已丢失的参考链。
+		// 每位消费者只接收自己的诊断；实际 AU 载荷仍为共享的只读字节。
+		out := frame
+		out.RecorderOverflowAtUS = subscriber.overflowAtUS
+		out.RecorderOverflowSequence = subscriber.overflowSequence
+		if !subscriber.offer(consumer, out) {
+			if consumer == Recorder {
+				subscriber.overflowAtUS = frame.ObservedAt.UnixMicro()
+				subscriber.overflowSequence = frame.Sequence
+				out.RecorderOverflowAtUS = subscriber.overflowAtUS
+				out.RecorderOverflowSequence = subscriber.overflowSequence
+			}
 			drainFrames(subscriber.frames)
 			subscriber.waitingKey = true
 			p.RequestKeyframe()
-			if key {
-				subscriber.frames <- frame
-				subscriber.waitingKey = false
+			// 当前 IDR 可直接重建参考链。超限的帧即使是 IDR 也不能绕开字节预算。
+			if !key || !subscriber.offer(consumer, out) {
+				continue
 			}
 		}
+		subscriber.waitingKey = false
+		subscriber.overflowAtUS, subscriber.overflowSequence = 0, 0
+	}
+}
+
+// offer 只在分发锁内调用。先核算当前队列的字节预算，再非阻塞地发送完整 AU。
+// 即便消费者在核算期间取帧，占用也只会减少；不需要消费者回调或额外 goroutine。
+func (s *frameSubscriber) offer(consumer Consumer, frame Frame) bool {
+	if consumer == Recorder {
+		size := len(frame.Payload)
+		for _, queued := range s.recentBytes[:len(s.frames)] {
+			size += queued
+		}
+		if size > recorderQueueBytes {
+			return false
+		}
+	}
+	select {
+	case s.frames <- frame:
+		if consumer == Recorder {
+			// 只移动八个以内的整数。出队时无需拿分发锁，下面一帧按实时队深取长度前缀。
+			copy(s.recentBytes[1:], s.recentBytes[:recorderQueueFrames-1])
+			s.recentBytes[0] = len(frame.Payload)
+		}
+		return true
+	default:
+		return false
 	}
 }
 

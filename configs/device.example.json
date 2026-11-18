@@ -24,6 +24,10 @@
     "device": "/dev/mmcblk0p1",
     "mount_point": "/mnt/mmcblk0p1",
     "segment_seconds": 600,
+    "detection": {
+      "enabled": false,
+      "rules": []
+    },
     "max_bytes": 0,
     "reserve_bytes": 268435456,
     "usage_percent": 95,

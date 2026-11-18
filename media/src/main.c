@@ -2,6 +2,7 @@
 // 采集回调序列化帧头与完整载荷，控制循环接收无载荷 IDR 请求。
 // 单帧发送最多等待 80 毫秒，失败即断开客户端而不积累延迟。
 #define _POSIX_C_SOURCE 200809L
+#include "cubee_playback_audio.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -152,6 +153,14 @@ int main(int argc, char **argv)
     int listener=-1, result=1, socket_owned=0;
     const char *socket_path=NULL;
     unsigned long seconds=0;
+    // 只读管道中的录像，无须创建监听器或启动任何硬件通道。
+    if (argc == 2 && strcmp(argv[1], "--playback-audio") == 0) {
+#ifdef CUBEE_PLAYBACK_AUDIO
+        return cubee_playback_audio_run();
+#else
+        return 2;
+#endif
+    }
     if (argc==4 && !strcmp(argv[1],"--probe")) {
         char *end;
         errno=0; seconds=strtoul(argv[3],&end,10);

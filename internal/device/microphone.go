@@ -60,6 +60,7 @@ func (l *liveCoordinator) microphoneProperty(ctx context.Context, client mqtt.Cl
 	}
 	previousAllowed := l.microphone.Load()
 	settings := l.properties.Recording
+	detection := l.properties.Detection // 音轨重建的录像器必须沿用当前已提交的分析策略。
 	cameraAllowed := l.enabled
 	l.microphoneChanging = true
 	run, cancel := context.WithTimeout(l.root, 20*time.Second)
@@ -90,7 +91,7 @@ func (l *liveCoordinator) microphoneProperty(ctx context.Context, client mqtt.Cl
 		}
 		l.audioMu.Unlock()
 		if err == nil && settings.Enabled && settings.AudioEnabled {
-			err = l.applyRecording(run, settings, cameraAllowed)
+			err = l.applyRecording(run, settings, detection, cameraAllowed)
 		}
 		// 录音轨重建失败时，不能留下尚未持久保存的首次开启许可。
 		if err != nil && enabled && !previousAllowed {

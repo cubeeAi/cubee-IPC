@@ -20,7 +20,7 @@ const (
 	// MaxGOPFrames 防止极短帧时长导致样本对象数量失控。
 	MaxGOPFrames = 120
 	// MaxIndexBytes 限制单个 JSON 快照的序列化和读取内存。
-	MaxIndexBytes = 256 * 1024
+	MaxIndexBytes = 512 * 1024
 	// MaxParts 限制每文件的分片数量，与时间限制同时生效。
 	MaxParts = 512
 	// DefaultSegmentSeconds 将缺省文件目标设为十分钟，减少正常索引上报频率。
@@ -43,6 +43,10 @@ const (
 // Options 是本地显式录像配置，不代表新增平台属性已经上线。
 // 首版只执行 continuous；event 保留为互斥枚举并明确拒绝启用。
 type Options struct {
+	// Catalog 由设备协调器共享。独立写者在打开目录时建立自己的工作状态。
+	Catalog *Catalog
+	// Detection 独立于拍摄和录像许可，只对当前录像工作者生效。
+	Detection DetectionConfig
 	// recoveryContext 仅由 Runner 传递本代退出意图，普通查询不携带此字段。
 	// nil 保留独立 OpenStore 的同步语义；取消不会缩减持久数据校验范围。
 	recoveryContext context.Context
@@ -77,6 +81,9 @@ type Options struct {
 // Validate 在访问文件或硬件前核对全部预算和模式。
 // 事件模式未实现时明确失败，不能静默执行全时录像。
 func (o Options) Validate() error {
+	if err := o.Detection.validate(); err != nil {
+		return err
+	}
 	if err := o.Storage.Validate(); err != nil {
 		return err
 	}

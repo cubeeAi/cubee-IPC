@@ -183,19 +183,22 @@ func (h *SharedAudio) set(ctx context.Context, a *Audio, direction string, enabl
 		}
 		return nil
 	}
+	base := h.base
+	if base == nil {
+		h.mu.Unlock()
+		return errors.New("audio source unavailable")
+	}
 	previous := a.active[index]
 	a.active[index] = enabled
 	desired := false
 	for client := range h.clients {
 		desired = desired || client.active[index]
 	}
-	base := h.base
-	h.mu.Unlock()
-	if base == nil {
-		return errors.New("audio source unavailable")
-	}
+	// 与活动引用一同公布物理代际，避免开启与旧 AAC 出队之间出现可见窗口。
+	// 锁内只更新原子门禁；可能阻塞的 IPC 请求在释放分发锁后执行。
 	h.generation++
 	base.Invalidate(direction, h.generation)
+	h.mu.Unlock()
 	if err = base.Set(ctx, direction, desired, h.generation); err != nil {
 		h.mu.Lock()
 		a.active[index] = previous
@@ -273,6 +276,10 @@ func (h *SharedAudio) distribute(base *Audio) {
 				if err != nil || !client.active[index] {
 					continue
 				}
+				// 先核对物理录音代际，再映射给逻辑引用，旧采集错误不能中止新录像。
+				if index == 2 && event.Generation != uint64(base.record.Load()) {
+					continue
+				}
 				copied := event
 				if index == 0 {
 					copied.Generation = uint64(client.mic.Load())
@@ -288,7 +295,8 @@ func (h *SharedAudio) distribute(base *Audio) {
 				}
 				continue
 			}
-			if !client.active[kind] {
+			// 帧在物理队列中等待期间可能已换代，和故障事件一样须在分发时再核对。
+			if !client.active[kind] || (kind == 2 && frame.Generation != uint64(base.record.Load())) {
 				continue
 			}
 			queue := client.up

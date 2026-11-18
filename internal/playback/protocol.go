@@ -40,6 +40,8 @@ type Transport interface {
 	Invalidate(uint64)
 	// Start 创建新 SID 并成功交付首个 IDR，返回实际 SID。
 	Start(context.Context, uint64, media.Frame) (string, error)
+	// StartAudio 发布当前代次的标准 Opus 轨道，返回服务端 SID。
+	StartAudio(context.Context, uint64) (string, error)
 	// Write 只允许当前代次发送，输入载荷借用到返回。
 	Write(context.Context, uint64, media.Frame) error
 	// Stop 取消发布，返回前关闭轨道；不应断开控制房间。
@@ -48,6 +50,12 @@ type Transport interface {
 	Send(context.Context, []byte, bool) error
 	// Close 幂等断房，用于取消时解除 SDK 网络等待。
 	Close() error
+}
+
+// AudioEncoder 只接受索引已验证的 raw AAC，每个返回值包含完整 20 ms Opus 包。
+type AudioEncoder interface {
+	Decode([]byte) ([][]byte, error)
+	Close()
 }
 
 // Options 在可信建会后冻结，所有字段在创建 Controller 时校验。
@@ -63,7 +71,11 @@ type Options struct {
 	// ActiveUntil 是观看结束上限，不等同于 JWT 的入房有效期。
 	ActiveUntil  time.Time
 	AudioAllowed bool
+	// OpenAudio 只在请求历史声音且授权、文件均满足时调用；nil 表示无解码能力。
+	OpenAudio func(context.Context) (AudioEncoder, error)
 	// Open 不接收客户端路径，始终在设备核对过的存储范围查找逻辑身份。
+	// 失败由工厂自行释放部分资源；只有 err==nil 才向工作者移交有效 Reader。
+	// 错误结果中的类型化 nil 不能作为已打开句柄参与统一 Close。
 	Open      func(context.Context, string, time.Time, time.Time) (Reader, error)
 	Transport Transport
 	// Logger 仅接收控制元数据；nil 使用进程默认日志。

@@ -1,4 +1,7 @@
 #!/bin/sh
+# 按父服务目录选择独立日志路径。
+# 未知服务名拒绝启动。
+# 容量由启动管理器预先配置。
 set -eu
 . "${CUBEE_PREFIX:-/opt/cubee}/libexec/common.sh"
 cubee_kind=$(basename "$(dirname "$(pwd)")")

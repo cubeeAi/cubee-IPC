@@ -14,6 +14,8 @@ import (
 // 首版只执行 continuous；event 启用将明确失败。
 // 录像音频尚未实现，本配置不包含会静默生效的音频开关。
 type RecordingConfig struct {
+	// Detection 仅在本机显式启用时随全时录像取得分析通道；规则为空只标目标。
+	Detection recording.DetectionConfig `json:"detection,omitempty"`
 	// Enabled 必须显式开启；缺省配置不获取录像采集引用。
 	Enabled bool `json:"enabled"`
 	// Mode 为互斥单枚举，当前仅 continuous 有真实实现。
@@ -77,7 +79,7 @@ func (c RecordingConfig) Options(root string) (recording.Options, error) {
 	// 局部副本补默认值，不回写用户配置，避免只读查询产生隐式策略修改。
 	// storage.recording_root 继续来自原有配置，不能自动转移到 U 盘或根分区。
 	// 全部参数在任何文件写入前验证，错误加上录像配置上下文便于定位。
-	options := recording.Options{Storage: storage.Options{Device: c.Device, MountPoint: c.MountPoint, RecordingRoot: root}, Mode: c.Mode, SegmentSeconds: c.SegmentSeconds, MaxBytes: c.MaxBytes, ReserveBytes: c.ReserveBytes, UsagePercent: c.UsagePercent, MaxSegments: c.MaxSegments, SyncInterval: time.Duration(c.SyncSeconds) * time.Second}
+	options := recording.Options{Detection: c.Detection, Storage: storage.Options{Device: c.Device, MountPoint: c.MountPoint, RecordingRoot: root}, Mode: c.Mode, SegmentSeconds: c.SegmentSeconds, MaxBytes: c.MaxBytes, ReserveBytes: c.ReserveBytes, UsagePercent: c.UsagePercent, MaxSegments: c.MaxSegments, SyncInterval: time.Duration(c.SyncSeconds) * time.Second}
 	// 复制身份，避免 Options 借用可修改的外部配置对象。
 	if c.AutoMount != nil {
 		identity := *c.AutoMount

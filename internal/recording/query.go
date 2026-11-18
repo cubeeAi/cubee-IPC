@@ -168,7 +168,7 @@ func openIndexedMedia(dir directory, index Index) (*os.File, error) {
 	// 完成索引先于媒体重命名，因此短暂窗口内 complete 文件仍可能叫 partial。
 	// 先尝试最终名称，再兼容活动名称，两个打开都使用同一固定目录。
 	file, err := dir.Open(index.ID+".mp4", false)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return dir.Open(index.ID+".partial", false)
 	}
 	return file, err

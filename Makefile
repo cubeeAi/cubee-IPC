@@ -34,7 +34,8 @@ build-go-arm:
 # 必须指定工具链前缀和匹配 MPP_ROOT。
 # 驱动、SDK 与用户库不可跨版本混用。
 # 原始链接文件与 strip 后产物分别保存。
-build-media-arm: build-audio-opus-arm
+build-media-arm: build-audio-opus-arm build-playback-aac-arm
+
 	@test -n "$(CROSS_COMPILE)" || { echo 'Set CROSS_COMPILE to the SDK compiler prefix'; exit 1; }
 	@test -n "$(MPP_ROOT)" || { echo 'Set MPP_ROOT to matching SDK smp/a7_linux/source'; exit 1; }
 	cmake -S media -B build/media-armv7 -DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/hi3516cv610-toolchain.cmake -DCUBEE_CROSS_COMPILE=$(CROSS_COMPILE) -DCUBEE_MEDIA_BACKEND=hi3516 -DCUBEE_MPP_ROOT=$(MPP_ROOT) -DCUBEE_OPUS_PREFIX=$(CURDIR)/build/audio-opus/armv7/install
@@ -90,6 +91,11 @@ build-startup-net-tools:
 # 测试成功不代表板卡重启验收通过。
 build-startup-net-tools-host:
 	python3 scripts/build-startup-net-tools.py --target host
+
+.PHONY: build-playback-aac-arm
+# 历史回放使用固定版本 AAC 定点解码器，构建前校验原始包。
+build-playback-aac-arm:
+	bash scripts/build-playback-aac.sh armv7
 
 .PHONY: build-audio-opus-arm build-audio-opus-host test-audio-c
 # 标准 Opus 固定版本与摘要在脚本中核对，源码和输出均不进入仓库。

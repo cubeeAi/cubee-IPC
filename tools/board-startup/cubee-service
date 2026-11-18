@@ -1,37 +1,55 @@
 #!/bin/sh
+# check 只校验，status 只查看，start 才启动服务。
+# 已有 MAIN 优先保留，不改变本轮网络与时钟。
 set -eu
 . "${CUBEE_PREFIX:-/opt/cubee}/libexec/common.sh"
+# cubee_check 校验权限、凭据、工具和安装摘要。
+# 全部通过才允许启动监督器。
+# 错误不得回显设备密钥。
 cubee_check() {
     [ "$(id -u)" = 0 ] || { cubee_fail 'root is required'; return 1; }
     cubee_private "$CUBEE_ETC/runtime.conf" || { cubee_fail 'private runtime configuration required'; return 1; }
     cubee_private "$CUBEE_ETC/device-secret" || { cubee_fail 'private device credential required'; return 1; }
+    # 目录权限也要校验，不能只检查文件。
     [ "$(stat -c %u:%a "$CUBEE_ETC")" = 0:700 ] || return 1
+    # 密钥必须是一行非空、有限长度的可打印数据。
+    # read -r 保留原内容，不解释 shell 转义。
     [ "$(wc -c < "$CUBEE_ETC/device-secret")" -le 513 ] || return 1
     [ "$(wc -l < "$CUBEE_ETC/device-secret")" = 1 ] || return 1
     [ -s "$CUBEE_ETC/device-secret" ] || return 1
     IFS= read -r cubee_check_secret < "$CUBEE_ETC/device-secret" || return 1
     [ -n "$cubee_check_secret" ] || return 1
+    # 格式检查完成立即移除临时密钥变量。
     unset cubee_check_secret
     if LC_ALL=C grep -q '[^ -~]' "$CUBEE_ETC/device-secret"; then return 1; fi
+    # 清单不能替代可执行文件与配置的实际存在性检查。
     [ -x "$CUBEE_APP" ] && [ -r "$CUBEE_APP_CONFIG" ] || return 1
     [ -x "$CUBEE_PREFIX/bin/busybox-net" ] || return 1
+    # 本安装方案只支持已核对的 eth0。
     [ "$CUBEE_IFACE" = eth0 ] || return 1
+    # 时间下限先做数字格式检查。
     cubee_uint "$CUBEE_TIME_MIN" || return 1
+    # 监督重试预算限制在明确范围。
     [ "$CUBEE_FAILURE_LIMIT" -ge 1 ] && [ "$CUBEE_FAILURE_LIMIT" -le 10 ] || return 1
     [ "$CUBEE_RESTART_DELAY" -ge 1 ] || return 1
+    # 首轮校时不允许无限等候。
     [ "$CUBEE_NTP_WAIT" -ge 1 ] && [ "$CUBEE_NTP_WAIT" -le 120 ] || return 1
     [ -n "$CUBEE_NTP_PEERS" ] || return 1
+    # NTP 主机最多四个，限制字符和长度。
+    # 禁止以连字符开头，避免输入变成选项。
     set -- $CUBEE_NTP_PEERS
     [ "$#" -le 4 ] || return 1
     for cubee_peer do
         case "$cubee_peer" in -*|*[!a-zA-Z0-9.-]*) return 1;; esac
         [ "${#cubee_peer}" -le 253 ] || return 1
     done
+    # 任一安装文件摘要变化都停止启动。
     sha256sum -c "$CUBEE_ETC/installed-files.sha256" || return 1
     printf 'Cubee startup configuration and installed files verified\n'
 }
 case "${1:-status}" in
     check) cubee_check;;
+    # 查看状态不补启动服务，也不接管手动挂测。
     status)
         if cubee_app_running; then
             printf 'MAIN running pid=%s; startup installation does not restart it\n' "$cubee_observed_pid"
@@ -47,12 +65,20 @@ case "${1:-status}" in
             printf 'Existing MAIN pid=%s preserved; network/time services not started\n' "$cubee_observed_pid"
             exit 0
         fi
+        # 未纳管 MAIN 存在时拒绝创建第二个控制器。
         if pidof cubee-ipc >/dev/null; then cubee_fail 'unmanaged MAIN process exists'; exit 1; fi
+        # 运行态位于易失目录，持久配置另行管理。
         mkdir -p "$CUBEE_RUN"
+        # 非阻塞锁串行化同时到达的 start。
+        # 取得锁后再次核对已有监督器。
         exec 9>"$CUBEE_RUN/start.lock"
+        # 锁冲突代表已有启动者，不并行重复启动。
         flock -n 9 || exit 0
         if cubee_supervised; then exit 0; fi
         mkdir -p "$CUBEE_RUN/services" "$CUBEE_RUN/logs"
+        # 网络、时间与 MAIN 分别监督。
+        # 每项服务配置独立的有限轮转日志。
+        # 明确安装 run、finish 和 log/run 入口。
         for cubee_kind in network clock main; do
             cubee_service="$CUBEE_RUN/services/$cubee_kind"
             mkdir -p "$cubee_service/log" "$CUBEE_RUN/logs/$cubee_kind"
@@ -61,7 +87,10 @@ case "${1:-status}" in
             ln -sf "$CUBEE_PREFIX/libexec/service-finish" "$cubee_service/finish"
             ln -sf "$CUBEE_PREFIX/libexec/log-run" "$cubee_service/log/run"
         done
+        # 后台先关闭继承的启动锁。
+        # PID 与 proc 启动时刻共同标记管理器身份。
         ( exec 9>&-; exec "$CUBEE_PREFIX/bin/busybox-net" runsvdir -P "$CUBEE_RUN/services" ) </dev/null >/dev/null 2>&1 &
+        # 记录实际后台监督器 PID，供状态查询使用。
         cubee_master=$!
         printf '%s\n' "$cubee_master" > "$CUBEE_RUN/runsvdir.pid"
         cut -d ' ' -f22 "$CUBEE_PROC/$cubee_master/stat" > "$CUBEE_RUN/runsvdir.started"

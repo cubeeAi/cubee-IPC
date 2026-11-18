@@ -20,6 +20,17 @@
 // socket 和输出缓存都只释放一次。
 // 有界本地请求/响应服务；不在采集回调执行属性或抓图。
 // 每次连接只允许一条请求，处理后关闭，防止半包污染下一次边界。
+// 模式请求与时间文本均为本地控制数据，视频内容仍只走原完整 AU 端点。
+// 成功响应代表该次 SDK 操作完成，与 MQTT ACCEPTED/PUBACK 不是同一阶段。
+// 应用必须保持 Go/C 编号配套，未知操作失败时不自动降级成仅时间。
+// 网络发布、磁盘保存和业务重试都在服务线程之外，不延长 SDK 借用时间。
+// 退出会等待本线程结束，之后后端才能解绑并销毁两个 OSD Region。
+// 本服务从不接受外部 logo URL、字体路径或任意 Region 句柄。
+// 每次连接最多执行一条请求，客户端不能用长连接串行堆积未确认模式切换。
+// 控制流与视频帧分发没有共享的发送缓冲，慢客户端不会占住完整 AU。
+// 输入字段只用于协议验证和模式执行，不派生文件路径或日志文件名。
+// 本地请求失败后调用者自行判断是否回滚，不在这里无限重试 SDK。
+// 控制线程不发布 MQTT，避免把硬件执行时长和网络确认时长互相叠加。
 #define _POSIX_C_SOURCE 200809L
 #include "cubee_device_control.h"
 #include <errno.h>
@@ -84,6 +95,8 @@ static int64_t cubee_device_ms(void)
 // 实际 SDK 调用有自己的超时；socket 等待不会刷新全请求期限。
 static int cubee_device_io(int fd, unsigned char *p, size_t n, int writing, int64_t until)
 {
+    // 剩余长度只在成功读写后递减，EINTR 或 EAGAIN 不改变请求边界。
+    // 输入与输出共享这套完整传输函数，零字节完成不代表对端成功执行。
     while (n) {
         // EINTR 与短传输都不能刷新截止时间，检查早于下一次系统调用。
         // 单调时钟不可读时明确失败，不能构造一个永远不会到期的等待。
@@ -96,6 +109,8 @@ static int cubee_device_io(int fd, unsigned char *p, size_t n, int writing, int6
         }
         ssize_t count =
             writing ? send(fd, p, n, MSG_DONTWAIT | MSG_NOSIGNAL) : recv(fd, p, n, MSG_DONTWAIT);
+        // 内核成功字节数受 n 限制，更新指针不会越过本次调用的借用范围。
+        // 后端还未取得输入指针，因此短读阶段不存在异步硬件借用。
         if (count > 0) {
             p += count;
             n -= (size_t)count;
@@ -109,6 +124,8 @@ static int cubee_device_io(int fd, unsigned char *p, size_t n, int writing, int6
             if (left <= 0) {
                 return -ETIMEDOUT;
             }
+            // poll 只等待当前连接的所需方向，不把视频 socket 或其他客户端加入。
+            // 对端关闭或异常交给下一次系统调用确认，失败最终仍关闭本次请求。
             struct pollfd wait = {fd, writing ? POLLOUT : POLLIN, 0};
             int ready = poll(&wait, 1, (int)left);
             if (ready > 0 || (ready < 0 && errno == EINTR)) {
@@ -127,6 +144,8 @@ static void cubee_device_request(struct cubee_device_service *s, int fd)
     // 收取头和体共用一秒预算，半包客户端不能分阶段延长占用。
     // SDK 执行和响应发送另设有界阶段，不把网络等待加入硬件借用期。
     int64_t input_start = cubee_device_ms();
+    // 单调时钟失败必须停止，不用墙钟或无限期限代替。
+    // OSD 秒级工作者会收到连接错误，不能误把请求排入队列当作已完成。
     if (input_start < 0) {
         return;
     }
@@ -139,11 +158,17 @@ static void cubee_device_request(struct cubee_device_service *s, int fd)
     // 三个保留字节必须为零，未知扩展不能被旧服务误读。
     // 字节八至十一是载荷长度，不是 C 结构体 sizeof。
     // 先检查长度再读取请求体，任何外部数字都不能决定栈数组大小。
+    // 新 OSD 操作使用六号，旧 CLOCK/抓图/夜视/检测编号均保持兼容。
+    // 操作是否合法与具体载荷是否正确分层检查，服务层不解析字体或日期。
+    // 无效版本、保留位或长度立即关闭本连接，不尝试重新同步任意字节流。
     uint32_t n = cubee_device_u32(header + 8);
-    if (memcmp(header, "CCP1", 4) || header[4] < 1 || header[4] > 3 || header[5] || header[6] ||
+    if (memcmp(header, "CCP1", 4) || header[4] < 1 || header[4] > CUBEE_DEVICE_OSD || header[5] || header[6] ||
         header[7] || n > sizeof(input)) {
         return;
     }
+    // 模式字节计入三十二字节总长，零长度旧命令仍可交给兼容后端处理。
+    // 只有完整请求体收齐后才允许操作硬件，半包不能产生局部 Region 更新。
+    // 这里继续使用头部阶段的绝对期限，不给每个字符重新增加一秒。
     if (n && cubee_device_io(fd, input, n, 0, input_until)) {
         return;
     }
@@ -151,6 +176,9 @@ static void cubee_device_request(struct cubee_device_service *s, int fd)
     // 固定 output 在服务对象中重用；发送完成前不会接纳下一次抓图。
     // 未配置 control 的占位后端明确返回 ENOSYS。
     // 抓图和 OSD 都在此独立线程执行，视频编码回调没有被借作工作线程。
+    // OSD 本身成功不返回图像；抓图和检测继续使用已有有界输出区域。
+    // 后端错误时本轮输出长度作废，避免泄露此前保留的 JPEG 或检测字节。
+    // 本服务不保存模式意图，持久化及失败回滚归 Go 属性事务所有。
     size_t written = 0;
     result = s->backend->control ? s->backend->control(s->backend->context, header[4], input, n,
                                                        s->output, sizeof(s->output), &written)
@@ -178,6 +206,8 @@ static void cubee_device_request(struct cubee_device_service *s, int fd)
 // 线程数量固定为一，退出按百毫秒轮询检查，不积累请求工作者。
 static void *cubee_device_loop(void *opaque)
 {
+    // 控制服务对象在调用者生命周期内独占，不按每个 OSD 更新创建线程。
+    // 所有请求以同一后端上下文执行，不能同时占用第二套 MPP Region。
     struct cubee_device_service *s = opaque;
     while (!atomic_load(&s->stopping)) {
         struct pollfd wait = {s->listener, POLLIN, 0};

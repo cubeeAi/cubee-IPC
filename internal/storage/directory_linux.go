@@ -41,6 +41,8 @@ type Directory struct {
 	mountID string
 	// device 保存目录自身 st_dev；它不能用设备节点所在的 st_dev 替代。
 	device uint64
+	// identity 绑定挂载、设备及目录 inode，供进程内派生目录状态辨认换卡与目录替换。
+	identity string
 }
 
 // OpenDirectory 先完成只读预检，再固定目录及其挂载身份。
@@ -81,8 +83,12 @@ func OpenDirectory(options Options) (*Directory, error) {
 		directory.Close()
 		return nil, err
 	}
+	directory.identity = fmt.Sprintf("%s:%d:%d", directory.mountID, stat.Dev, stat.Ino)
 	return directory, nil
 }
+
+// Identity 返回已固定目录的身份，业务读取仍逐次执行挂载复核。
+func (d *Directory) Identity() string { return d.identity }
 
 // descriptorMountID 从 fdinfo 读取描述符实际所属挂载。
 // 不根据 /dev 路径推断，设备号复用也不能复用旧目录对象。

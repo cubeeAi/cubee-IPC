@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
 . "${CUBEE_PREFIX:-/opt/cubee}/libexec/common.sh"
+# 只接受约定的同步事件。
+# 其他通知不改变就绪状态。
 case "${1:-}" in
     bootstrap|step|stratum|periodic) ;;
     *) exit 0;;
@@ -9,13 +11,19 @@ esac
 if [ "${1:-}" != bootstrap ]; then
     cubee_uint "${stratum:-}" && [ "$stratum" -ge 1 ] && [ "$stratum" -lt 16 ] || exit 0
 fi
+# 再次核对 UTC 范围再原子发布标记。
+# MAIN 不会读到半写状态。
 cubee_time_sane || exit 1
 printf '%s\n' "$cubee_epoch" > "$CUBEE_RUN/clock.ready.new"
 mv "$CUBEE_RUN/clock.ready.new" "$CUBEE_RUN/clock.ready"
 # Only after an NTP-confirmed clock. Persist at most once per day.
 cubee_floor=0
 if [ -r "$CUBEE_ETC/time-floor" ]; then cubee_floor=$(cat "$CUBEE_ETC/time-floor"); fi
+# 损坏的持久下限不能参与算术计算。
 cubee_uint "$cubee_floor" || exit 1
+# RTC 与持久下限最多每天更新一次。
+# RTC 不可写时明确记录。
+# 下次启动仍须等待 NTP。
 if [ "$cubee_epoch" -ge "$((cubee_floor+86400))" ]; then
     if hwclock -w -u; then printf 'UTC RTC updated after NTP synchronization\n'; else printf 'RTC write unavailable; NTP required at next boot\n' >&2; fi
     printf '%s\n' "$cubee_epoch" > "$CUBEE_ETC/time-floor.new"

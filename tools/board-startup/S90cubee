@@ -1,3 +1,5 @@
 #!/bin/sh
 # The active manual soak is adopted; installation never restarts it.
+# 开机入口转交统一管理器。
+# 由管理器识别已有进程并避免重复接管。
 exec /opt/cubee/sbin/cubee-service "${1:-start}"

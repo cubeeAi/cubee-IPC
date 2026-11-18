@@ -15,6 +15,7 @@
 #include <string.h>
 #include "cubee_media.h"
 #include "cubee_device_control.h"
+#include "detection_hi3516.h"
 #include "sample_comm.h"
 #include "ot_buffer.h"
 
@@ -29,6 +30,8 @@
 struct cubee_hi3516 {
     // 设备控制状态在控制线程退出后，视频通道销毁前释放。
     void *device_control;
+    // 只由设备控制线程取帧，退出清理先于销毁 VPSS 组。
+    struct cubee_detector *detector;
 
     // vi 保存传感器的实际采集配置，销毁时交回 sample 停止接口。
     sample_vi_cfg vi;
@@ -58,6 +61,14 @@ static int cubee_device_dispatch(void *opaque,unsigned operation,const unsigned 
     unsigned char *output,size_t capacity,size_t *written)
 {
     struct cubee_hi3516 *s=opaque;
+    if (operation == CUBEE_DEVICE_DETECT || operation == CUBEE_DEVICE_DETECT_STOP) {
+        if (operation == CUBEE_DEVICE_DETECT_STOP)
+            return length ? -EINVAL : cubee_detector_close(&s->detector);
+        // 空请求沿用旧版输出；新请求一次带入版本、类型掩码和实际灵敏度。
+        if (length && (length != 3 || input[0] != 1 || !input[1] || input[1] > 15 || input[2] > 100))
+            return -EINVAL;
+        return cubee_detector_read(&s->detector, length ? input : NULL, output, capacity, written);
+    }
     return cubee_device_apply(&s->device_control,operation,input,length,output,capacity,written);
 }
 
@@ -130,6 +141,7 @@ static void cubee_destroy(void *opaque)
     struct cubee_hi3516 *s = opaque;
     ot_mpp_chn vi = {OT_ID_VI, 0, 0}, vpss = {OT_ID_VPSS, 0, 0}, venc = {OT_ID_VENC, 0, 0};
     cubee_stop(s);
+    if (cubee_detector_close(&s->detector)) fprintf(stderr, "detector release failed\n");
     cubee_device_release(s->device_control);
     s->device_control=NULL;
 #define CUBEE_CLEAN(call) do { td_s32 rc = (call); if (rc != TD_SUCCESS) { cubee_sdk_error(#call, rc); } } while (0)

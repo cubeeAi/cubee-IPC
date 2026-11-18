@@ -11,6 +11,7 @@ Cubee IPC 摄像头设备端软件，面向海思平台，提供实时音视频�
 | 实时视频 | 已接入 | H.264 硬件编码，经 LiveKit 提供 Web / App 观看 |
 | 监听与对讲 | 已接入 | 标准 Opus 音频、双向对讲及发送者授权 |
 | TF 卡录像 | 已接入 | 全时 fMP4 录像、可选 AAC 音轨、时间索引和循环覆盖 |
+| 录像目标检测 | 已上板验证 | 640×640、3 fps，人、车辆、宠物及已配置行为随录像段结束上报。[实板记录](docs/recording-detection-20261118.md) · [0.3.10 性能对照](docs/detection-performance-0310-20261118.md) |
 | 录像回放 | 设备端已实现，客户端联调中 | 本地视频 1 倍速播放、暂停、定位、恢复与停止 |
 | 设备属性 | 已接入 | 时区、录像策略、存储状态及时间显示设置 |
 | 运行管理 | 已接入 | 网络与校时、进程监督、日志轮转和启动信息上报 |
@@ -98,6 +99,8 @@ cp configs/device.example.json configs/local.json
 默认运行只加载并校验配置。正式连接使用 `--connect`，需填写设备身份、MQTT 地址、媒体程序与板级配置，以及实际安装清单路径。设备密钥通过配置指定的环境变量读取，观看所需的短期 LiveKit 凭据由平台签发。
 
 `configs/local*.json` 已加入 Git 忽略规则，用于保存本机或设备配置。设备属性定义见[物模型](configs/products/RNHLKVOHWCHQ.tsl.json)，接口约定见[协议文档](docs/interfaces.md)。
+
+OSD 三种模式已随 MAIN 0.3.6 部署，复用现有时区及 12/24 小时制；直播和 TF 录像均已确认显示时间与 Cubee 水印，详见 [OSD 实现与验收](docs/osd-implementation-20261118.md)。
 
 | 运行默认值 | 说明 |
 | --- | --- |

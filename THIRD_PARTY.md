@@ -37,3 +37,17 @@ scripts/build-audio-opus.py 校验官方包，源码保留在忽略目录 third_
 - IANA 归档来自固定 Go 1.27.4 的 `lib/time/zoneinfo.zip`，设备副本为 `internal/device/tzdata/zoneinfo.zip`，SHA-256：`b2d18a7c8fa8142097a48c99609fb3c92db5ee98bc740294e57eab8ae9f94779`。原版 BSD 许可位于 `licenses/go-tzdata-LICENSE`；不包含完整工具链。
 - AAC 使用原有配套 Hi3516CV610 MPP V1.0.2.0 B051 SDK 的公开 `ss_aacenc_*`、`libaac_enc.a` 和 `libaac_comm.a`。厂家 V1.2 / 20261030 SDK 来源、原包摘要及版本见 `docs/sdk-recovery-index.md`。原头文件保留 Shenshu Tech. 声明；SDK 库不纳入源码交付，本轮没有替用户接受新 EULA。
 - OSD/JPEG 使用同一 SDK 的 MPI Region、VPSS、VENC，不引入额外厂商云或来源不明的媒体二进制。
+
+## Hi3516CV610 录像目标检测（0.3.5）
+
+开发板使用 iTOP 配套 B051 SDK 的 `svp_acl`、`protobuf-c` 及其原始声明。模型取自厂家资料包 `07_NPU开发配套资料/01_测试例程/02_目标检测/yolo.zip` 内的 `yolo/model/yolov8_cpu_original.om`，固定 7,547,906 字节，SHA-256 为 `70b787fbaaaea957e8412818d39c501cb7b429cfbae62f2e3a8518d145fb5e5d`。权重、原厂 SDK 与库不纳入源码仓库。厂家示例可在本地核验，商业分发这些权重与库仍需核对各自授权。[静态验证与模型来源](docs/detection-static-test-20261118.md)
+
+## OSD 离线素材生成（2026-11-18）
+
+- 用户交付的 `assets/osd/CubeeIPC_OSD_Editable_v2.svg` 原样保留，来源、摘要及版式见 [OSD 实现](docs/osd-implementation-20261118.md)。不提交参考场景照片。
+- 开发机生成使用已安装的 librsvg 2.61.3（Ubuntu `2.61.3+dfsg-3ubuntu0.1`，LGPL-2.0-or-later（依已安装 Ubuntu 包声明））、Cairo 1.18.4（Ubuntu `1.18.4-3`，LGPL-2.1 / MPL-1.1）和 DejaVu fonts 2.37（Ubuntu `2.37-8build1`）。生成器固定库版本、字体文件 SHA-256 与独立字体配置；这些动态库不链接进 ARM 固件，不自动下载或安装。
+- 原 SVG 列出的 DejaVu Sans 用于品牌和受限时间字模，派生素材随固件保留 [原版字体版权及许可](licenses/dejavu-fonts-copyright.txt)，CMake 安装至 `share/licenses/dejavu-fonts/`。字体二进制不提交或安装到设备，生成数组只存在构建目录。
+
+## 录像回放 AAC 解码
+
+AAC 使用 FFmpeg 6.1.2 的 `aac_fixed` 定点解码器，静态链接 libavcodec 和 libavutil，配置为 LGPL 2.1 或更高版本。源码包 SHA-256 为 `3b624649725ecdc565c903ca6643d41f33bd49239922e45c9b1442c63dca4e38`。开发机使用 `bash scripts/build-playback-aac.sh armv7` 构建，`make build-media-arm` 用本仓库媒体源码和生成的静态库重新链接。构建目录保留库和可重链接目标文件。[原始源码包](https://ffmpeg.org/releases/ffmpeg-6.1.2.tar.xz) · [许可证](licenses/ffmpeg-6.1.2-LGPL-2.1.txt)

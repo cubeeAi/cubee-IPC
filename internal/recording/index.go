@@ -47,6 +47,8 @@ type Fragment struct {
 // Complete=false 时仅 Bytes 之前的完整分片对查询可见。
 // ClockMapping 明确 UTC 是在接收完整 AU 时对生产者 PTS 建立的锚点。
 type Index struct {
+	// Marks 记录采集时间与录像的交集，断电恢复以最近持久快照为准。
+	Marks []detectionMark `json:"marks,omitempty"`
 	// RecordingID 是独立业务身份，与物理名称无关且覆盖后也不复用。
 	RecordingID string `json:"recordingId,omitempty"`
 	// Reports 在完成时冻结，旧视频索引没有该字段，不自动伪造历史报告。
@@ -88,11 +90,11 @@ type Index struct {
 // Validate 拒绝损坏、跨文件、整数越界和不连续字节范围。
 // 时间上允许采集产生微小缺口，但不能回退或超出单文件预算。
 func (index Index) Validate(id string) error {
-	if !recordID.MatchString(id) || index.ID != id || (index.SchemaVersion != 1 && index.SchemaVersion != 2) {
+	if !recordID.MatchString(id) || index.ID != id || (index.SchemaVersion < 1 || index.SchemaVersion > 3) {
 		return errors.New("invalid recording index identity or version")
 	}
 	// 版本二引入独立业务身份和可选 AAC，旧版本不能伪装这些新字段。
-	if index.SchemaVersion == 2 && !businessID.MatchString(index.RecordingID) {
+	if index.SchemaVersion >= 2 && !businessID.MatchString(index.RecordingID) {
 		return errors.New("invalid recording business identity")
 	}
 	if index.SchemaVersion == 1 && (index.Audio || index.RecordingID != "" || len(index.Reports) > 0) {
@@ -149,6 +151,18 @@ func (index Index) Validate(id string) error {
 	}
 	if index.EndUTCUS-index.StartUTCUS != int64(duration) {
 		return errors.New("recording UTC/media duration mismatch")
+	}
+	if len(index.Marks) > 512 || (index.SchemaVersion < 3 && len(index.Marks) != 0) {
+		return errors.New("invalid detection index budget or schema")
+	}
+	if len(index.Marks) > 0 {
+		seen := make(map[string]bool, len(index.Marks))
+		for _, m := range index.Marks {
+			if seen[m.ID] || !validDetection(m.ID, m.Target, m.Behavior, m.Rule) || m.Last < m.First || m.First >= duration || m.Last > duration {
+				return errors.New("invalid detection index interval or identity")
+			}
+			seen[m.ID] = true
+		}
 	}
 	return validateReports(index)
 }

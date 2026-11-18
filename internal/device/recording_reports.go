@@ -32,7 +32,6 @@ func (l *liveCoordinator) sendRecordingReports(ctx context.Context, client mqtt.
 		return
 	}
 	cursor := ""
-	coverCursor := ""
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 loop:
@@ -43,7 +42,7 @@ loop:
 		case <-ticker.C:
 		}
 		scan, cancel := context.WithTimeout(ctx, 3*time.Second)
-		batch, next, err := recording.ScanReports(scan, options.Storage, cursor)
+		batch, next, err := l.catalog.ScanReports(scan, options.Storage, cursor)
 		cancel()
 		if err != nil {
 			// 缺卡和介质错误不会导致不断创建并行扫描，也不停止录像控制。
@@ -71,6 +70,6 @@ loop:
 		// 封面允许与索引乱序到达，但本工作者仍先补发已冻结索引。
 		// 这是本地调度顺序，后端必须继续按原 recordingId 做幂等关联。
 		cursor = next
-		coverCursor = l.sendCovers(ctx, client, coverCursor)
+		l.sendCovers(ctx, client)
 	}
 }

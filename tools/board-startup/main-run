@@ -27,6 +27,8 @@ IFS= read -r CUBEE_DEVICE_SECRET < "$CUBEE_ETC/device-secret"
 # C 子进程的环境由 Go 媒体层另行收紧。
 # 仅向即将 exec 的主控导出密钥；堆软预算不等于 RSS 硬上限。
 export CUBEE_DEVICE_SECRET GOMAXPROCS=1 GOGC=50 GOMEMLIMIT=12MiB
+# 普通遥测读取 DHCP 正在管理的有线口及解析器文件，沿用已有单板配置。
+export CUBEE_IFACE CUBEE_RESOLV
 # 禁用 core 并限制句柄数。
 # 禁用 core 并限制描述符，避免异常转储暴露运行时凭据。
 ulimit -c 0

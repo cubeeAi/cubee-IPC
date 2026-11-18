@@ -329,15 +329,23 @@ func (c *controller) session(ctx context.Context, client mqtt.Client) error {
 		}
 	}()
 
+	ordinary := &ordinaryTelemetry{}
 	if c.live != nil {
-		c.live.lastOrdinary = make(map[string]json.RawMessage)
-		for name, value := range c.live.ordinaryFields() {
-			data, err := json.Marshal(value)
-			if err != nil {
-				return err
-			}
-			c.live.lastOrdinary[name] = data
+		ordinary = &c.live.ordinaryTelemetry
+	}
+	// 先订阅再采首个基线；若其间有变化，单槽通知会要求重读。
+	// 会话退出即关闭监听，离线期间没有旧采样排队，重连重新识别出口。
+	network := sessionNetwork(client)
+	changes, stopNetwork := network.watch()
+	defer stopNetwork()
+	ordinary.network = network.snapshot()
+	ordinary.lastOrdinary = make(map[string]json.RawMessage)
+	for name, value := range ordinary.fields(c.live) {
+		data, err := json.Marshal(value)
+		if err != nil {
+			return err
 		}
+		ordinary.lastOrdinary[name] = data
 	}
 	// 先恢复直播业务日志，再发送普通遥测。
 	// 恢复失败不能继续接纳新动作。
@@ -408,6 +416,7 @@ func (c *controller) session(ctx context.Context, client mqtt.Client) error {
 		// 定时生成本次版本报告。
 		// 不把旧报告时间伪装成本次采集时间。
 		case <-full.C:
+			firstFull := !versionSent
 			// 每次连接独立发送完整版本；普通周期不反复发送版本事实。
 			if !versionSent {
 				data, err := c.inventory.telemetry(c.bootInfo, time.Now())
@@ -419,10 +428,14 @@ func (c *controller) session(ctx context.Context, client mqtt.Client) error {
 				}
 				versionSent = true
 			}
-			if c.live != nil {
-				if err := c.live.publishOrdinary(ctx, client, true); err != nil {
-					return err
-				}
+			// 周期全量重读内核和解析器文件；监听丢失也能在既有周期校准。
+			ordinary.network = network.snapshot()
+			if err := ordinary.publish(ctx, client, c.topics.Telemetry, c.live, true); err != nil {
+				return err
+			}
+			// 每连接只记录一次包含网口快照的全量发送成功，不记录地址、载荷或平台凭据。
+			if firstFull && ordinary.network != nil {
+				slog.Info("ordinary telemetry published", "network_info", true)
 			}
 			delay, err := randomDelay(c.interval*8/10, c.interval*12/10)
 			if err != nil {
@@ -430,6 +443,12 @@ func (c *controller) session(ctx context.Context, client mqtt.Client) error {
 			}
 			// 下一周期从本轮处理完成后计时。
 			full.Reset(delay)
+		case <-changes:
+			// 通知只携带失效信号，读取当下的完整网络属性并与已发值比较。
+			ordinary.network = network.snapshot()
+			if err := ordinary.publish(ctx, client, c.topics.Telemetry, c.live, false); err != nil {
+				return err
+			}
 		// 后台不直接修改控制状态；事件统一在主循环落盘并回确认。
 		case event := <-c.liveEvents():
 			if err := c.live.handle(ctx, client, event); err != nil {

@@ -6,7 +6,8 @@
 #include "cubee_media.h"
 
 // 控制操作只用于本地 IPC，不扩展平台 MQTT 消息。
-enum { CUBEE_DEVICE_CLOCK = 1, CUBEE_DEVICE_SNAPSHOT = 2, CUBEE_DEVICE_NIGHT = 3 };
+enum { CUBEE_DEVICE_CLOCK = 1, CUBEE_DEVICE_SNAPSHOT = 2, CUBEE_DEVICE_NIGHT = 3,
+       CUBEE_DEVICE_DETECT = 4, CUBEE_DEVICE_DETECT_STOP = 5, CUBEE_DEVICE_OSD = 6 };
 // 请求体最多 32 字节，响应固定上限覆盖一个小尺寸 JPEG。
 enum { CUBEE_DEVICE_INPUT_MAX = 32, CUBEE_DEVICE_OUTPUT_MAX = 512 * 1024 };
 // cubee_device_service 是不透明所有者，调用者不能复制其线程和描述符。
@@ -30,8 +31,12 @@ void cubee_device_service_close(struct cubee_device_service *service);
 // output 为调用者提供的固定容量，written 返回实际有效字节数。
 // 非零返回表示失败，socket 层会丢弃可能已经产生的局部输出。
 // state 仅由单个属性服务线程访问，视频取流线程不修改它。
-// CLOCK 的输入是受限时间文本，空输入用于失败回滚时清除覆盖层。
+// CLOCK 保留旧编号与时间文本接口，空输入清除两层，非空只显示时间。
+// OSD 载荷首字节 0/1/2 对应 off/time/timeLogo；off 仅一字节。
+// 两种显示时间模式随后带完整 19/22 字节时间；不存在任意 logo/路径上传。
 // SNAPSHOT 不接收设备路径，输出八字节实际 PTS 加标准 JPEG。
+// DETECT 不接收路径或图像，成功时返回 12 字节观察头和最多 32 个原图矩形。
+// DETECT_STOP 同样要求空输入，成功响应没有数据，当前控制线程释放其分析通道。
 // NIGHT 仅保留明确失败的接口位，本期不连接 GPIO 或 ISP 日夜切换。
 int cubee_device_apply(void **state, unsigned operation, const unsigned char *input, size_t length,
                        unsigned char *output, size_t capacity, size_t *written);

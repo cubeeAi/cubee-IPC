@@ -54,7 +54,8 @@ int cubee_audio_device_set(struct cubee_audio_device *device, unsigned direction
                            uint32_t generation);
 int cubee_audio_device_play(struct cubee_audio_device *device, uint32_t generation,
                             const unsigned char *packet, size_t size, uint32_t duration_us);
-int cubee_audio_device_fault(struct cubee_audio_device *device, uint32_t *generation);
+// 仅在返回故障时回填方向与代际；调用者据此区分共享 AI 和独立录音时钟故障。
+int cubee_audio_device_fault(struct cubee_audio_device *device, unsigned *direction, uint32_t *generation);
 int cubee_audio_device_reference(struct cubee_audio_device *device,
                                  cubee_audio_reference_callback callback, void *user);
 int cubee_audio_device_destroy(struct cubee_audio_device *device);

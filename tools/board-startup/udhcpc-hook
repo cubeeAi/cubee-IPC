@@ -1,26 +1,37 @@
 #!/bin/sh
 set -eu
 . "${CUBEE_PREFIX:-/opt/cubee}/libexec/common.sh"
+# 只接纳配置接口的租约通知。
+# 所有外部地址在网络写操作前校验。
 [ "${interface:-}" = "$CUBEE_IFACE" ] || exit 1
 case "${1:-}" in
+    # 失效先清除就绪标记，再清理地址。
     deconfig|nak)
         rm -f "$CUBEE_RUN/network.ready"
         ip -4 addr flush dev "$CUBEE_IFACE"
         ;;
     bound|renew)
+        # 租约地址与掩码先校验，再进入计算。
         cubee_unicast "${ip:-}" && cubee_ipv4 "${subnet:-}" || exit 1
+        # 掩码转换前缀后反算，拒绝不连续掩码。
         cubee_prefix=$(ipcalc -p "$ip" "$subnet" | sed -n 's/^PREFIX=//p')
+        # ipcalc 的输出也需要整数范围检查。
         cubee_uint "$cubee_prefix" && [ "$cubee_prefix" -ge 1 ] && [ "$cubee_prefix" -le 32 ] || exit 1
         # Reject non-contiguous netmasks; ipcalc alone need not reject them.
         cubee_mask=$(ipcalc -m "$ip/$cubee_prefix" | sed -n 's/^NETMASK=//p')
         [ "$cubee_mask" = "$subnet" ] || exit 1
+        # 网关全部检查，只采用第一个。
         cubee_gateway=
         for cubee_router in ${router:-}; do
             cubee_unicast "$cubee_router" || exit 1
             [ -n "$cubee_gateway" ] || cubee_gateway=$cubee_router
         done
+        # 缺少网关时不发布部分就绪网络。
         [ -n "$cubee_gateway" ] || exit 1
+        # 最多三个单播 IPv4 DNS。
+        # 按数据构造文本，不执行租约内容。
         cubee_dns=
+        # 服务器数量单独受限，防止过长解析文件。
         cubee_dns_count=0
         for cubee_server in ${dns:-}; do
             cubee_unicast "$cubee_server" || exit 1
@@ -29,24 +40,33 @@ case "${1:-}" in
             cubee_dns="${cubee_dns}nameserver $cubee_server
 "
         done
+        # 空 DNS 不能当作完整租约完成。
         [ -n "$cubee_dns" ] || exit 1
         # Validate all external inputs before the first interface mutation.
+        # 同地址续租不 flush，避免中断当前连接。
         cubee_address=$(ip -o -4 addr show dev "$CUBEE_IFACE")
         case "$cubee_address" in
             *" $ip/$cubee_prefix "*) ;;
             *) ip -4 addr flush dev "$CUBEE_IFACE"
                ip addr add "$ip/$cubee_prefix" dev "$CUBEE_IFACE";;
         esac
+        # 路由完成后再提交 DNS 与就绪标记。
         ip route replace default via "$cubee_gateway" dev "$CUBEE_IFACE"
         printf '%s' "$cubee_dns" > "$CUBEE_RESOLV.new"
+        # DNS 文件可读但不能被普通用户改写。
         chmod 644 "$CUBEE_RESOLV.new"
+        # DNS 未变化则保留原文件，减少写入。
         if cmp -s "$CUBEE_RESOLV.new" "$CUBEE_RESOLV"; then
             rm "$CUBEE_RESOLV.new"
+        # 有变化才原子替换旧 DNS 内容。
         else mv "$CUBEE_RESOLV.new" "$CUBEE_RESOLV"; fi
+        # 网络配置完成后才原子发布就绪。
         printf '%s/%s\n' "$ip" "$cubee_prefix" > "$CUBEE_RUN/network.ready.new"
+        # 就绪标记在所有配置成功之后提交。
         mv "$CUBEE_RUN/network.ready.new" "$CUBEE_RUN/network.ready"
         printf 'DHCP %s address=%s/%s gateway=%s\n' "$1" "$ip" "$cubee_prefix" "$cubee_gateway"
         ;;
+    # 租约失败只记录，由 DHCP 客户端有界重试。
     leasefail) printf 'DHCP lease unavailable; retry is bounded by client interval\n';;
     *) exit 0;;
 esac
