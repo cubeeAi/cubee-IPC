@@ -1,0 +1,602 @@
+// AI 采集与 AO 播放属于同一媒体进程，未请求音频前不触碰驱动。
+// 不调用 SYS/VB init/exit，不能因音频启停破坏正在运行的视频。
+#include "audio_internal.h"
+#include "ot_acodec.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#include <unistd.h>
+
+// cubee_audio_sdk 输出阶段与原始错误码，不输出 PCM 或平台身份。
+// cubee_audio_sdk 统一将配套库失败转为显式错误。
+// 原始码仅用于本地诊断阶段。
+// 不会从非零样本推断硬件验收成功。
+// 调用者负责按当前所有权逆序收口。
+int cubee_audio_sdk(const char *stage, td_s32 result)
+{
+    if (result == TD_SUCCESS) {
+        return 0;
+    }
+    fprintf(stderr, "audio SDK %s failed: 0x%08x\n", stage, (unsigned)result);
+    return -EIO;
+}
+
+// cubee_audio_attributes 固定本板 PCM 格式，AI 与 AO 使用共享时钟。
+// 五个二十毫秒缓冲限制延迟，不能以扩大队列掩盖消费迟滞。
+// cubee_audio_attributes 返回零初始化的值副本。
+// 采样率与标准 Opus 适配器一致。
+// 位宽不依赖编译器结构体默认值。
+// 通道固定逻辑单声道。
+// AI 与 AO 使用内置 Codec。
+// 用户队列不能超过本处固定帧数。
+// 这些参数需要后续实板双向验收。
+static ot_aio_attr cubee_audio_attributes(void)
+{
+    ot_aio_attr attr = {0};
+    attr.sample_rate = OT_AUDIO_SAMPLE_RATE_16000;
+    attr.bit_width = OT_AUDIO_BIT_WIDTH_16;
+    attr.work_mode = OT_AIO_MODE_I2S_MASTER;
+    attr.snd_mode = OT_AUDIO_SOUND_MODE_MONO;
+    // 帧预算是固定内存与延迟边界。
+    // 一个 PCM 帧对应二十毫秒。
+    // 不会根据远端队列长度扩大驱动缓存。
+    // 逻辑采样率不改变 Opus RTP 时钟。
+    // AI 与 AO 参数保持一致。
+    attr.frame_num = 5;
+    attr.point_num_per_frame = CUBEE_AUDIO_POINTS;
+    attr.chn_cnt = 1;
+    attr.clk_share = 1;
+    attr.i2s_type = OT_AIO_I2STYPE_INNERCODEC;
+    return attr;
+}
+
+// cubee_audio_base_start 先启用 AO 时钟，再经公开 ioctl 配置音频 Codec。
+// 同时采播时复用此实例，不软复位一个正在工作的 Codec。
+// cubee_audio_base_start 不触碰视频 SYS/VB。
+// 音频初始化只归本进程实例。
+// 已有本实例共享时钟时直接复用。
+// 部分初始化不允许当作可用路径。
+// 发现既有 AO 占用时不复位 Codec。
+// 驱动错误不改写成虚假能力成功。
+// 每一步成功才取得相应清理责任。
+int cubee_audio_base_start(struct cubee_audio_device *s)
+{
+    if (s->audio) {
+        return s->ao && s->ao_chn ? 0 : -EIO;
+    }
+    if (cubee_audio_sdk("init", ss_mpi_audio_init())) {
+        return -EIO;
+    }
+    // 库初始化成功后才能执行公开查询。
+    // 本标志只表示用户库所有权。
+    // 它不表示 AI/AO 已经启用。
+    // 查询失败的合法未就绪码来自同一 SDK。
+    s->audio = 1;
+    // 查询成功说明其他输出已占用，不复位或覆盖合法本地播放。
+    ot_ao_chn_state occupied = {0};
+    td_s32 query = ss_mpi_ao_query_chn_status(0, 0, &occupied);
+    if (query == TD_SUCCESS) {
+        return -EBUSY;
+    }
+    if (query != OT_ERR_AO_NOT_ENABLED && query != OT_ERR_AO_NOT_CFG &&
+        query != OT_ERR_AO_NOT_READY) {
+        return -EIO;
+    }
+    ot_aio_attr attr = cubee_audio_attributes();
+    ot_audio_fade fade = {0};
+    if (cubee_audio_sdk("AO attributes", ss_mpi_ao_set_pub_attr(0, &attr)) ||
+        cubee_audio_sdk("AO enable", ss_mpi_ao_enable(0))) {
+        return -EIO;
+    }
+    // 设备与通道的所有权分别记录。
+    // 后续通道失败仍须关闭已开的设备。
+    // 准备收音时 AO 只负责共享时钟。
+    // 输出先静音，避免初始化噪声外放。
+    s->ao = 1;
+    if (cubee_audio_sdk("AO volume", ss_mpi_ao_set_volume(0, -12)) ||
+        cubee_audio_sdk("AO mute", ss_mpi_ao_set_mute(0, TD_TRUE, &fade)) ||
+        cubee_audio_sdk("AO channel", ss_mpi_ao_enable_chn(0, 0))) {
+        return -EIO;
+    }
+    s->ao_chn = 1;
+    // Codec 只通过配套公开 ioctl 配置。
+    // 禁止跟随符号链接打开意外设备。
+    // 不读取私有寄存器或魔法地址。
+    // 描述符不会传给子进程。
+    // 失败保留已取得资源等待统一收口。
+    s->codec_fd = open("/dev/acodec", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    if (s->codec_fd < 0) {
+        return -errno;
+    }
+    if (ioctl(s->codec_fd, OT_ACODEC_GET_INPUT_VOLUME, &s->input_volume) ||
+        ioctl(s->codec_fd, OT_ACODEC_GET_OUTPUT_VOLUME, &s->output_volume)) {
+        return -errno;
+    }
+    // 两个原音量都已读取才取得恢复责任。
+    // 后续任一配置失败仍能恢复原值。
+    // 输入选择遵守本板差分接线。
+    // 增益是本地实现参数，不是平台属性。
+    // 这里不会修改 bootargs 或 MMZ。
+    s->volumes_saved = 1;
+    ot_acodec_fs rate = OT_ACODEC_FS_16000;
+    ot_acodec_mixer mixer = OT_ACODEC_MIXER_IN_D;
+    int input = 30, output = 0;
+    if (ioctl(s->codec_fd, OT_ACODEC_SOFT_RESET_CTRL) ||
+        ioctl(s->codec_fd, OT_ACODEC_SET_I2S1_FS, &rate) ||
+        ioctl(s->codec_fd, OT_ACODEC_SET_MIXER_MIC, &mixer) ||
+        ioctl(s->codec_fd, OT_ACODEC_SET_INPUT_VOLUME, &input) ||
+        ioctl(s->codec_fd, OT_ACODEC_SET_OUTPUT_VOLUME, &output)) {
+        perror("audio codec configure");
+        return -EIO;
+    }
+    return 0;
+}
+
+// cubee_audio_base_stop 只在两个方向都已停止后释放共享音频资源。
+// 关闭失败不清所有权标志，后续清理仍可重试，不伪报资源已释放。
+// cubee_audio_base_stop 只释放本实例成功取得的资源。
+// 任一方向仍在运行时保留共享时钟。
+// 采集线程未 join 时不能销毁音频库。
+// 恢复旧音量先于关闭 Codec 描述符。
+// 失败保留所有权标志供后续重试。
+// 本函数不负责等待音频自然排空。
+// 不调用 SYS exit 影响视频。
+int cubee_audio_base_stop(struct cubee_audio_device *s)
+{
+    if (s->microphone || s->talk || s->threaded) {
+        return 0;
+    }
+    int result = 0;
+    ot_audio_fade fade = {0};
+    if (s->ao && cubee_audio_sdk("AO mute", ss_mpi_ao_set_mute(0, TD_TRUE, &fade))) {
+        result = -EIO;
+    }
+    // 只恢复实际保存过的配置。
+    // 失败时不能把恢复责任清零。
+    // 即使关闭部分通道失败仍继续其他清理。
+    // 错误会向上层返回而非静默忽略。
+    if (s->volumes_saved) {
+        if (ioctl(s->codec_fd, OT_ACODEC_SET_INPUT_VOLUME, &s->input_volume) ||
+            ioctl(s->codec_fd, OT_ACODEC_SET_OUTPUT_VOLUME, &s->output_volume)) {
+            perror("audio codec restore");
+            result = -EIO;
+        } else {
+            s->volumes_saved = 0;
+        }
+    }
+    // 只有本实例启用过的通道才关闭。
+    // 不能借清理路径抢占其他输出。
+    // 失败时标志继续保留。
+    // 上层不能在未知状态上接入新客户端。
+    // 共享音频库最后才允许退出。
+    if (s->ao_chn) {
+        if (cubee_audio_sdk("AO channel stop", ss_mpi_ao_disable_chn(0, 0))) {
+            result = -EIO;
+        } else {
+            s->ao_chn = 0;
+        }
+    }
+    if (s->ao && !s->ao_chn) {
+        if (cubee_audio_sdk("AO stop", ss_mpi_ao_disable(0))) {
+            result = -EIO;
+        } else {
+            s->ao = 0;
+        }
+    }
+    if (s->audio && !s->ao && !s->ai && !s->ai_chn) {
+        if (cubee_audio_sdk("exit", ss_mpi_audio_exit())) {
+            result = -EIO;
+        } else {
+            s->audio = 0;
+        }
+    }
+    // 描述符关闭晚于配置恢复。
+    // 保存值未恢复时保留恢复责任。
+    // 进程退出的最后清理仍可再次尝试。
+    // 不会用静默成功掩盖 ioctl 错误。
+    // 该过程不修改 Linux/MMZ 划分。
+    if (s->codec_fd >= 0 && !s->volumes_saved) {
+        if (close(s->codec_fd)) {
+            result = -EIO;
+        }
+        s->codec_fd = -1;
+    }
+    return result;
+}
+
+// cubee_audio_capture 取到一帧即复制并 release，之后才编码和传给 socket。
+// 所有借用都局限于本轮，停止后 join 完成才释放 encoder。
+// cubee_audio_capture 是唯一 AI 取帧者。
+// 每轮 get 的等待最多五百毫秒。
+// 线程退出由 running 原子标记控制。
+// 编码器在整个线程寿命内保持稳定。
+// SDK 帧指针不会跨越本轮回调。
+// 发送失败通过原子 fault 通知服务线程。
+// 线程本身不并发关闭 AI。
+// 没有磁盘录音或自动上传路径。
+static void *cubee_audio_capture(void *opaque)
+{
+    struct cubee_audio_device *s = opaque;
+    uint32_t previous_record_generation=0;
+    while (atomic_load(&s->running)) {
+        ot_audio_frame frame = {0};
+        ot_aec_frame reference = {0};
+        int16_t pcm[CUBEE_AUDIO_POINTS];
+        unsigned char packet[1280];
+        int failed = cubee_audio_sdk("AI get", ss_mpi_ai_get_frame(0, 0, &frame, &reference, 500));
+        if (failed) {
+            if (atomic_load(&s->running)) {
+                atomic_store(&s->fault, failed);
+            }
+            break;
+        }
+        // 对实际 SDK 帧逐项核对格式。
+        // 长度必须恰好是一个完整 PCM 帧。
+        // 没有时间戳不能伪造采集时间。
+        // 复制到自有栈缓冲后才释放 SDK 引用。
+        // 格式错误也不能跳过 release。
+        int valid = frame.len == sizeof(pcm) && frame.virt_addr[0] &&
+                    frame.bit_width == OT_AUDIO_BIT_WIDTH_16 &&
+                    frame.snd_mode == OT_AUDIO_SOUND_MODE_MONO && frame.time_stamp > 0;
+        if (valid) {
+            memcpy(pcm, frame.virt_addr[0], sizeof(pcm));
+        }
+        uint64_t timestamp = frame.time_stamp;
+        // 编码不借用驱动仍拥有的内存。
+        // 释放失败终止采集并交给统一清理。
+        // 不能继续沿用可能已失效的帧指针。
+        // 错误帧不会被计为 ready。
+        failed = cubee_audio_sdk("AI release", ss_mpi_ai_release_frame(0, 0, &frame, &reference));
+        if (!valid || failed) {
+            atomic_store(&s->fault, -EIO);
+            break;
+        }
+        // 标准 Opus 编码位于 C 媒体层。
+        // 输出不包含厂商私有音频头。
+        // 本地代际标签只用于 IPC。
+        // 送入 RTC 前必须剥除标签。
+        // 编码失败不发送空包。
+        int bytes = cubee_audio_encode(s->encoder, pcm, packet + 4, sizeof(packet) - 4);
+        if (bytes < 0) {
+            atomic_store(&s->fault, bytes);
+            break;
+        }
+        // 代际先于标准包，接收者必须拆除后才可送 RTP。
+        // 听音代际从原子状态读取；共享 AI 保留期间方向仍可独立切换。
+        for (unsigned i = 0; i < 4; i++) {
+            packet[i] = (unsigned char)(s->mic_generation >> (i * 8));
+        }
+        struct cubee_frame output = {.kind = CUBEE_AUDIO_UP,
+                                     .timestamp_us = timestamp,
+                                     .duration_us = 20000,
+                                     .payload = packet,
+                                     .payload_size = (size_t)bytes + 4};
+        if (!atomic_load(&s->running)) {
+            break;
+        }
+        if (s->mic_requested && s->callback(&output, s->user)) {
+            atomic_store(&s->fault, -EPIPE);
+            break;
+        }
+        // 同一份已复制 PCM 分送 AAC；不能再次 get_frame 抢占 AI。
+        // 每块固定 1024 点，时间沿真实首样本 PTS 推进，绝不以写盘时间代替。
+        if (s->record_requested) {
+            uint32_t record_generation=atomic_load(&s->record_generation);
+            if (previous_record_generation!=record_generation) {
+                s->aac_count=0;
+                previous_record_generation=record_generation;
+            }
+            // 每个 AI 包只有一份 PCM，AAC 拼块只复制已释放 SDK 引用后的栈数据。
+            // record 关闭后剩余半块不再输出，下次开启由新代际丢弃旧半块。
+            // 因此关闭监听仍可持续录音，关闭录音也不需要重启仍在监听的 AI。
+            // 这里不持有平台会话或磁盘对象，编码失败只设置原子故障。
+            size_t used=0;
+            while (used<CUBEE_AUDIO_POINTS) {
+                if (!s->aac_count) { s->aac_timestamp=timestamp+used*1000000ULL/CUBEE_AUDIO_RATE; }
+                size_t count=1024-s->aac_count;
+                if (count>CUBEE_AUDIO_POINTS-used) { count=CUBEE_AUDIO_POINTS-used; }
+                memcpy(s->aac_pcm+s->aac_count,pcm+used,count*sizeof(int16_t));
+                s->aac_count+=count;
+                used+=count;
+                if (s->aac_count==1024) {
+                    // SDK 接口输出上限由 AAC-LC 单声道配置限定，仍分配最坏块容量。
+                    unsigned char aac[8196];
+                    td_s32 length=0;
+                    // 这里使用配套库公开 AAC 接口，输出必须是完整标准 ADTS 包。
+                    // SDK 若没有产生合法帧，则不设置 record_ready，也不发送空音轨。
+                    // 临时输出数组覆盖单声道最坏块预算，回调借用到返回即结束。
+                    // 四字节代际只属于本地 IPC，Go 在 ADTS 解析之前移除。
+                    int rc=ss_aacenc_frame(s->aac_encoder,s->aac_pcm,aac+4,&length);
+                    if (rc!=0 || length<7 || length>8192) { atomic_store(&s->fault,-EIO); return NULL; }
+                    for (unsigned i=0;i<4;i++) { aac[i]=(unsigned char)(record_generation>>(i*8)); }
+                    struct cubee_frame encoded={.kind=CUBEE_AUDIO_AAC,.timestamp_us=s->aac_timestamp,
+                        .duration_us=64000,.payload=aac,.payload_size=(size_t)length+4};
+                    if (length>0 && s->callback(&encoded,s->user)) { atomic_store(&s->fault,-EPIPE); return NULL; }
+                    atomic_store(&s->record_ready,1);
+                    s->aac_count=0;
+                }
+            }
+        }
+        // 首次编码且完整发送成功才设置 ready。
+        // 此事实只证明采集路径已实际出包。
+        // 平台最终发布还需 Go 完成轨道写入。
+        // 不把非零音量当作人声可懂度验收。
+        atomic_store(&s->ready, 1);
+    }
+    return NULL;
+}
+
+// cubee_audio_mic_stop 先禁止新帧，再等待本轮线程并关闭 AI。
+// AO 若仍在播放则保留，停止收音不暂停手机下行。
+// cubee_audio_mic_stop 不等待网络恢复。
+// 先撤销生产，再 join 本轮线程。
+// 编码器必须在线程退出后销毁。
+// AI 通道先于 AI 设备关闭。
+// AO 正在播放时不能停其时钟。
+// 关闭失败保留通道所有权。
+// 后续清理可以再次尝试。
+int cubee_audio_mic_stop(struct cubee_audio_device *s)
+{
+    atomic_store(&s->running, 0);
+    int result = 0;
+    if (s->threaded) {
+        int rc = pthread_join(s->capture, NULL);
+        if (rc) {
+            return -rc;
+        }
+        s->threaded = 0;
+    }
+    s->microphone = 0;
+    if (s->aac_encoder) { ss_aacenc_close(s->aac_encoder); s->aac_encoder=NULL; }
+    s->aac_count=0;
+    if (s->encoder) {
+        cubee_audio_codec_close(s->encoder);
+        s->encoder = NULL;
+    }
+    if (s->ai_chn) {
+        if (cubee_audio_sdk("AI channel stop", ss_mpi_ai_disable_chn(0, 0))) {
+            result = -EIO;
+        } else {
+            s->ai_chn = 0;
+        }
+    }
+    if (s->ai && !s->ai_chn) {
+        if (cubee_audio_sdk("AI stop", ss_mpi_ai_disable(0))) {
+            result = -EIO;
+        } else {
+            s->ai = 0;
+        }
+    }
+    return result;
+}
+
+// cubee_audio_mic_start 启动独立 AI 线程并等待首个真实编码帧。
+// 初始化和首帧等待都有上界，不能只凭 pthread_create 回成功。
+// cubee_audio_mic_start 复用共享音频基座。
+// 只取得当前方向的 AI 资源。
+// 用户取帧深度限制为二。
+// 编码上下文只由采集线程使用。
+// 线程创建失败不遗留 running 标志。
+// 未收到真实首帧不能返回成功。
+// 首帧等待受固定上限限制。
+// 失败由 device_set 逆序回收。
+static int cubee_audio_mic_start(struct cubee_audio_device *s, uint32_t generation)
+{
+    int result = cubee_audio_base_start(s);
+    if (result) {
+        return result;
+    }
+    ot_aio_attr attr = cubee_audio_attributes();
+    ot_ai_chn_param depth = {.usr_frame_depth = 2};
+    if (cubee_audio_sdk("AI attributes", ss_mpi_ai_set_pub_attr(0, &attr)) ||
+        cubee_audio_sdk("AI enable", ss_mpi_ai_enable(0))) {
+        return -EIO;
+    }
+    s->ai = 1;
+    if (cubee_audio_sdk("AI channel", ss_mpi_ai_enable_chn(0, 0))) {
+        return -EIO;
+    }
+    s->ai_chn = 1;
+    if (cubee_audio_sdk("AI depth", ss_mpi_ai_set_chn_param(0, 0, &depth))) {
+        return -EIO;
+    }
+    s->encoder = cubee_audio_codec_open(0);
+    if (!s->encoder) {
+        return -EIO;
+    }
+    // 编码器参数和 ABI 来自与当前 MPP 配套的 SDK。
+    // 只用 AAC-LC/16kHz/mono/ADTS，不转发任何厂商私有封装。
+    {
+        ot_aacenc_config config={0};
+        if (ss_aacenc_init_default_config(&config)!=0) { return -EIO; }
+        // 不使用 HE-AAC 或厂商 RTP 头，MP4 的 AudioSpecificConfig 固定为 LC。
+        // 输入采样率与 AI 的十六 kHz 一致；RTC Opus 仍有自己的时钟。
+        // 三十二 kbps 只控制本地音轨编码，与实时房间音频码率分别处理。
+        // ADTS 帧长和采样参数还会在 Go 端逐包复核。
+        config.coder_format=OT_AACLC;
+        config.quality=OT_AACENC_QUALITY_MEDIUM;
+        config.bits_per_sample=16;
+        config.sample_rate=16000;
+        config.bit_rate=32000;
+        config.num_channels_in=1;
+        config.num_channels_out=1;
+        config.band_width=0;
+        config.trans_type=OT_AACENC_ADTS;
+        if (ss_aacenc_open(&s->aac_encoder,&config)!=0) { return -EIO; }
+    }
+    s->mic_generation = generation;
+    atomic_store(&s->ready, 0);
+    atomic_store(&s->fault, 0);
+    atomic_store(&s->running, 1);
+    int rc = pthread_create(&s->capture, NULL, cubee_audio_capture, s);
+    if (rc) {
+        atomic_store(&s->running, 0);
+        return -rc;
+    }
+    s->threaded = 1;
+    s->microphone = 1;
+    // 至多等待一百五十个五毫秒窗口，真实取帧自身另有五百毫秒上限。
+    for (unsigned i = 0; i < 150; i++) {
+        if (atomic_load(&s->ready)) {
+            return 0;
+        }
+        if (atomic_load(&s->fault)) {
+            return -EIO;
+        }
+        struct timespec delay = {.tv_nsec = 5000000};
+        if (nanosleep(&delay, NULL) && errno != EINTR) {
+            return -errno;
+        }
+    }
+    return -ETIMEDOUT;
+}
+
+// cubee_audio_device_create 只分配上下文，不打开 AI/AO 或开始录音。
+// cubee_audio_device_create 不初始化硬件。
+// 默认两方向都关闭。
+// 编码器与解码器按需取得。
+// 原子标志在启动任何线程前完成初始化。
+// NULL 回调不能创建假成功服务。
+struct cubee_audio_device *cubee_audio_device_create(cubee_frame_callback callback, void *user)
+{
+    if (!callback) {
+        return NULL;
+    }
+    struct cubee_audio_device *s = calloc(1, sizeof(*s));
+    if (!s) {
+        return NULL;
+    }
+    s->callback = callback;
+    s->user = user;
+    s->codec_fd = -1;
+    atomic_init(&s->mic_requested,0);
+    atomic_init(&s->record_requested,0);
+    atomic_init(&s->record_ready,0);
+    atomic_init(&s->mic_generation,0);
+    atomic_init(&s->talk_generation,0);
+    atomic_init(&s->record_generation,0);
+    atomic_init(&s->running, 0);
+    atomic_init(&s->ready, 0);
+    atomic_init(&s->fault, 0);
+    return s;
+}
+
+// cubee_audio_device_set 串行处理代际，旧命令不得关闭或开启新方向。
+// 启用失败逆序回收受影响资源，另一方向仍保留。
+// cubee_audio_device_set 是唯一资源目标变更入口。
+// 方向编号只能为 mic 或 talk。
+// 旧代际返回显式过期错误。
+// 开启代际不能为零。
+// 同代际已运行开启是幂等操作。
+// 新代际先停止旧路径再重新准备。
+// 一个方向失败不回收另一方向。
+// 最终返回真实 SDK 清理结果。
+int cubee_audio_device_set(struct cubee_audio_device *s, unsigned direction, int enabled,
+                           uint32_t generation)
+{
+    if (!s || direction<CUBEE_AUDIO_MIC || direction>CUBEE_AUDIO_RECORD || enabled<0 || enabled>1) { return -EINVAL; }
+    if (direction==CUBEE_AUDIO_MIC || direction==CUBEE_AUDIO_RECORD) {
+        _Atomic uint32_t *current=direction==CUBEE_AUDIO_MIC ? &s->mic_generation : &s->record_generation;
+        if (generation<atomic_load(current) || (enabled && !generation)) { return -ESTALE; }
+        atomic_int *intent=direction==CUBEE_AUDIO_MIC ? &s->mic_requested : &s->record_requested;
+        atomic_int *ready=direction==CUBEE_AUDIO_MIC ? &s->ready : &s->record_ready;
+        // 修改意图不重启仍被另一消费者持有的 AI，避免听音开关打断录像。
+        // 编码器在 AI 线程寿命内稳定，代际变化只清除本角色的未编码尾部。
+        atomic_store(ready,0);
+        atomic_store(current,generation);
+        atomic_store(intent,enabled);
+        int result=0;
+        if (!s->mic_requested && !s->record_requested) { result=cubee_audio_mic_stop(s); }
+        else if (!s->threaded) { result=cubee_audio_mic_start(s,s->mic_generation); }
+        if (!result && enabled) {
+            for (unsigned i=0;i<150 && !atomic_load(ready);i++) {
+                if (atomic_load(&s->fault)) { result=-EIO;break; }
+                struct timespec delay={.tv_nsec=5000000};
+                if (nanosleep(&delay,NULL) && errno!=EINTR) { result=-errno;break; }
+            }
+            if (!result && !atomic_load(ready)) { result=-ETIMEDOUT; }
+        }
+        if (result) { atomic_store(intent,0); if (!s->mic_requested && !s->record_requested) { (void)cubee_audio_mic_stop(s); } }
+        int stopped=cubee_audio_base_stop(s);
+        return result ? result : stopped;
+    }
+    _Atomic uint32_t *current = direction == CUBEE_AUDIO_MIC ? &s->mic_generation : &s->talk_generation;
+    if (generation < *current || (enabled && generation == 0)) {
+        return -ESTALE;
+    }
+    int active = direction == CUBEE_AUDIO_MIC ? s->microphone : s->talk;
+    if (enabled && active && *current == generation) {
+        return 0;
+    }
+    int result = direction == CUBEE_AUDIO_MIC ? cubee_audio_mic_stop(s) : cubee_audio_talk_stop(s);
+    if (result) {
+        return result;
+    }
+    *current = generation;
+    if (enabled) {
+        result = direction == CUBEE_AUDIO_MIC ? cubee_audio_mic_start(s, generation)
+                                              : cubee_audio_talk_start(s, generation);
+    }
+    if (result) {
+        if (direction == CUBEE_AUDIO_MIC) {
+            (void)cubee_audio_mic_stop(s);
+        } else {
+            (void)cubee_audio_talk_stop(s);
+        }
+    }
+    int stopped = cubee_audio_base_stop(s);
+    return result ? result : stopped;
+}
+
+// cubee_audio_device_fault 仅由服务线程读取并回收已失败的采集线程。
+// 失败代际回传给 Go，不能影响后续新开启。
+// cubee_audio_device_fault 由服务线程轮询原子故障。
+// 读取故障后只回收失败采集方向。
+// 原代际传给 Go 做关联判断。
+// 没有故障时不执行硬件操作。
+// 正常 RTP 暂停与该故障入口无关。
+int cubee_audio_device_fault(struct cubee_audio_device *s, uint32_t *generation)
+{
+    if (!s) {
+        return 0;
+    }
+    int error = atomic_exchange(&s->fault, 0);
+    if (!error) {
+        return 0;
+    }
+    *generation = s->mic_generation;
+    if (cubee_audio_mic_stop(s) || cubee_audio_base_stop(s)) {
+        fprintf(stderr, "audio failed capture cleanup incomplete\n");
+    }
+    return error;
+}
+
+// cubee_audio_device_destroy 在所有回调停止后释放对象，不关闭视频系统。
+// cubee_audio_device_destroy 兼容任一部分初始化阶段。
+// 先停止生产与播放，再释放共享基座。
+// 所有 SDK 缓冲由所属通道停止收口。
+// 仍持有资源时保留对象，不允许下一连接接管。
+// 仅完成真实清理后释放上下文内存。
+// 失败不会被描述成恢复完成。
+// 最终视频清理由外层统一负责。
+int cubee_audio_device_destroy(struct cubee_audio_device *s)
+{
+    if (!s) {
+        return 0;
+    }
+    int mic = cubee_audio_mic_stop(s), talk = cubee_audio_talk_stop(s),
+        base = cubee_audio_base_stop(s);
+    if (mic || talk || base) {
+        fprintf(stderr, "audio device cleanup incomplete\n");
+    }
+    // 清理失败保留所有权，禁止下个客户端在未知硬件状态上继续接管。
+    if (mic || talk || base || s->threaded || s->audio || s->ai || s->ao || s->volumes_saved) {
+        return -EIO;
+    }
+    free(s);
+    return 0;
+}

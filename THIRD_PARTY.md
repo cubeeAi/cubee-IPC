@@ -16,6 +16,24 @@
 
 厂商 SDK、MPP 库、驱动和交叉工具链不纳入源码交付；已观察到驱动的 Proprietary 声明，未替换或删除厂商声明，未接受额外 EULA。来源、实际使用范围和恢复资料见 [SDK 索引](docs/sdk-recovery-index.md)。
 
-新增直播程序实际链接的 76 个 Go 模块及 99 份原始许可/NOTICE 记录在 [清单](licenses/go-modules/manifest.json)。文件从固定版本模块缓存原样复制，未删除声明；校验由 go.sum 保留。早期根目录的旧版 Paho 间接依赖许可证继续保留作为历史资料，当前实际版本以上表及模块清单为准。
+新增直播程序实际链接的 78 个 Go 模块及 101 份原始许可/NOTICE 记录在 [清单](licenses/go-modules/manifest.json)。文件从固定版本模块缓存原样复制，未删除声明；校验由 go.sum 保留。早期根目录的旧版 Paho 间接依赖许可证继续保留作为历史资料，当前实际版本以上表及模块清单为准。
 
 MPP 构建使用匹配 SDK 的 sample_common_vi.c、sample_common_isp.c、sample_common_sys.c 与原 MPP 静态库，源码及库仍位于忽略的 SDK 目录，按原有声明使用。未删除/修改其厂商版权，未重新分发完整 SDK 或替用户接受许可；对外分发实际含厂商库的产物前仍需核对其适用条款。本轮为用户本地开发板验证。
+
+## 标准 Opus（0.2.0 候选）
+
+音频使用 [Xiph Opus 1.5.2](https://opus-codec.org/release/stable/2024/04/12/libopus-1_5_2.html)，官方归档 SHA-256 为 65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1。来源 https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz；BSD-3-Clause 版权/免责与免版税专利许可入口原样保留于 [COPYING](licenses/opus-1.5.2-COPYING.txt)。真实 C 媒体 install 同时安装这份材料。没有使用版本标成 unknown 的厂家私有 Opus 流封装，不修改或替用户接受额外许可。
+
+scripts/build-audio-opus.py 校验官方包，源码保留在忽略目录 third_party/opus-1.5.2，主机/ARM 输出隔离于 build/audio-opus，固定点、单声道、静态链接，编解码在 C 完成。生成清单记录实际库摘要。构建脚本及配置进入源码，下载包、完整 SDK/工具链和二进制不提交。
+
+## fMP4 录像封装（0.3.0）
+
+录像使用 MIT 许可的 [mediacommon v2.10.0](https://github.com/bluenviron/mediacommon/tree/059ab2e28705f0c8cac17465bf969ee39d9ba73d)（完整提交 059ab2e28705f0c8cac17465bf969ee39d9ba73d）和其固定间接依赖 [go-mp4 v1.7.4](https://github.com/abema/go-mp4/tree/v1.7.4)。go.mod/go.sum 固定版本和模块摘要，完整来源与原版 MIT LICENSE 已加入 [许可清单](licenses/go-modules/manifest.json)。测试中的 SPS/PPS 短样例来自该固定 mediacommon 的 fMP4 测试，同样保留其原始许可；人工切片不作为真实可播放视频素材提交。未引入 Majestic 专有录像二进制。
+
+主机解码验证单独使用 FFmpeg 7.1.1 官方提交 db69d06eeeab4f46da15030a80d539efb4503ca8，源码归档 SHA-256 173ba614d8636491106cba08d79db469b5dee4b479388bc4fbcead8ca1fb79b1，原始许可保留在忽略的验证源码目录。构建仅启用本地文件解析与 H.264 解码，无网络；不链接到产品、不安装到板卡、不分发验证工具。构建配置和实际工具摘要记录于 build/recording-write-20261117/verifier/manifest.json。
+
+## 本轮录像属性适配依赖
+
+- IANA 归档来自固定 Go 1.27.4 的 `lib/time/zoneinfo.zip`，设备副本为 `internal/device/tzdata/zoneinfo.zip`，SHA-256：`b2d18a7c8fa8142097a48c99609fb3c92db5ee98bc740294e57eab8ae9f94779`。原版 BSD 许可位于 `licenses/go-tzdata-LICENSE`；不包含完整工具链。
+- AAC 使用原有配套 Hi3516CV610 MPP V1.0.2.0 B051 SDK 的公开 `ss_aacenc_*`、`libaac_enc.a` 和 `libaac_comm.a`。厂家 V1.2 / 20261030 SDK 来源、原包摘要及版本见 `docs/sdk-recovery-index.md`。原头文件保留 Shenshu Tech. 声明；SDK 库不纳入源码交付，本轮没有替用户接受新 EULA。
+- OSD/JPEG 使用同一 SDK 的 MPI Region、VPSS、VENC，不引入额外厂商云或来源不明的媒体二进制。

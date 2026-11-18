@@ -1,0 +1,553 @@
+// Runner 在独立工作者中管理录像和有限重试。
+// 网络断开不结束全时录像；根上下文和摄像头全局许可收口采集。
+// 网络会话、观看许可和本地录像许可是不同寿命。
+// 控制面断开不会撤销已经显式启用的全时录像，设备根退出则统一取消。
+// 全局 cameraEnabled 关闭通过 SetAllowed 收回 Recorder，再交设备层停硬件。
+// 关闭返回超时并不代表内核磁盘调用已被杀死，因此不能另起工作者绕过它。
+// 快速开关许可只改变 desired，旧工作者结束之后才启动下一代。
+// 一个 job 可包含多次退避尝试，但每次尝试都必须先完成资源回收。
+// 工作者不会把“已登记启动”报告成首片已落盘；提交事实由 Store 日志和索引表达。
+// 日志无原始帧、密钥或平台 Token，连续失败只输出可诊断错误上下文。
+// 清理采集引用与同步存储分开执行，防止卡慢导致全局摄像头关闭失效。
+// 单个底层调用阻塞仍可能延迟存储收口，这一限制由明确超时结果保留。
+package recording
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/cubeeAi/cubee-IPC/internal/media"
+	"github.com/cubeeAi/cubee-IPC/internal/storage"
+)
+
+// recordJob 属于一次已许可的录像寿命。
+// lease 在 mu 内发布；磁盘 I/O 不持有此锁。
+type recordJob struct {
+	// ctx 同时受根上下文和全局摄像头许可取消，网络重连不改变它。
+	ctx context.Context
+	// cancel 可重复调用；只发出退出意图，不冒充存储已经同步。
+	cancel context.CancelFunc
+	// done 在所有句柄释放之后关闭，以通道同步清理结果的可见性。
+	done chan struct{}
+	// lease 在 Runner.mu 内登记，关闭许可可立即撤销采集引用。
+	lease *media.Lease
+	// audio 引用同样登记在 mu 内，隐私关闭不等待 TF 同步。
+	audio *media.Audio
+	// cleanupErr 在 done 关闭前保存最终回收错误，调用者不能漏报失败。
+	cleanupErr error
+	// ready 仅由首个真实持久分片或首次失败完成一次。
+	ready     chan error
+	readyOnce sync.Once
+	// keepStore 只在显式配置交接中使用；故障和根退出仍关闭目录。
+	keepStore bool
+	// retained 由已退出的唯一工作者发布，接收者负责关闭或转交。
+	retained *Store
+}
+
+// Runner 的 SetAllowed 仅在设备控制工作中调用，不从 SDK 回调调用。
+// 同一时刻最多一个 job；卡故障不能创建无限多个阻塞工作者。
+type Runner struct {
+	// root 限制整个主控寿命，退出后不得因重试再取得硬件。
+	root context.Context
+	// source 是设备唯一媒体管理器，录像不创建第二个 C/MPP 所有者。
+	source *media.Process
+	// options 创建后不可变；当前版本不宣称支持运行中切换模式。
+	options Options
+	// mu 仅保护许可、代际与引用登记；锁内不执行磁盘 I/O。
+	mu sync.Mutex
+	// job 表示当前一代工作者，即使正在退出也不能并行建立下一代。
+	job *recordJob
+	// desired 保存关闭后立即重开时的最新意图，旧工作收口后再兑现。
+	desired bool
+	// carriedStore 已经完成上一文件的提交，尚未被新 job 接管。
+	// 只在 mu 内摘取，不能同时交给两个工作者。
+	carriedStore *Store
+}
+
+// NewRunner 只验证配置，实际卡检查和硬件获取在工作者中执行。
+// 此对象只有一种固定模式，不会同时创建全时和事件写入器。
+func NewRunner(root context.Context, source *media.Process, options Options) (*Runner, error) {
+	// 构造函数不检查卡是否存在，因此缺卡不会阻塞控制服务启动。
+	// 配置错误在这里失败，介质临时故障由唯一工作者有限重试。
+	// 实际开启仍须由设备摄像头全局许可控制。
+	if err := options.Validate(); err != nil {
+		return nil, err
+	}
+	// 固定本工作者的身份副本，外部配置修改不能在后台改变可挂载目标。
+	// 复制后的身份只归本 Runner，跨重试保持同一个已登记目标。
+	if options.AutoMount != nil {
+		identity := *options.AutoMount
+		options.AutoMount = &identity
+	}
+	return &Runner{root: root, source: source, options: options}, nil
+}
+
+// NewRunnerWithStore 接管正常暂停后的已验证存储，避免重新遍历历史。
+// 仅允许改变片长和音轨，介质身份、容量及目录预算必须完全相同。
+// 验证失败不接管所有权；成功后调用者不得再使用或关闭 carried。
+// 本入口不接收文件路径或恢复证明，只有实际 Store 对象能够交接。
+func NewRunnerWithStore(root context.Context, source *media.Process, options Options, carried *Store) (*Runner, error) {
+	runner, err := NewRunner(root, source, options)
+	if err != nil {
+		return nil, err
+	}
+	if carried != nil {
+		old := carried.options
+		if carried.failed || carried.file != nil || old.Storage != options.Storage ||
+			old.MaxBytes != options.MaxBytes || old.ReserveBytes != options.ReserveBytes ||
+			old.UsagePercent != options.UsagePercent || old.MaxSegments != options.MaxSegments ||
+			old.Mode != options.Mode || old.SyncInterval != options.SyncInterval {
+			return nil, errors.New("recording store cannot be handed to these options")
+		}
+		// 目录和 flock 持续属于同一个对象；更新只影响下一个新文件。
+		// 挂载是否仍可见在工作者中通过 Capacity 再核对，不在构造锁内执行。
+		// 历史摘要和 used 来自上一写入寿命，不按新目标片长重新解释旧录像。
+		// 新 Audio 只用于下一次初始化，旧文件的轨道和报告已经冻结。
+		// 清掉旧回调避免继续通知已退出 job，新工作者会安装自己的提交入口。
+		carried.options = runner.options
+		carried.onCommit = nil
+		runner.carriedStore = carried
+	}
+	return runner, nil
+}
+
+// Pause 停止采集并完成当前文件，正常成功时交出仍持锁的 Store。
+// 此操作只用于同一设备串行配置切换，不能与开启请求并行调用。
+// 超时会撤销保留意图；旧工作者仍占原槽位，调用者不能绕过它重开。
+// 磁盘同步发生在工作者或锁外，mu 不覆盖任何文件 I/O。
+func (r *Runner) Pause(ctx context.Context) (*Store, error) {
+	r.mu.Lock()
+	job := r.job
+	if job != nil {
+		job.keepStore = true
+	}
+	r.mu.Unlock()
+	// keepStore 必须先于取消发布，唯一工作者在结束时才能选择交接路径。
+	// SetAllowed(false) 同时将 desired 清零，禁止监督者在交接窗口自动重启。
+	// 只有 done 已完成且没有清理错误，接收方才可能获得有效 retained。
+	err := r.SetAllowed(ctx, false)
+	r.mu.Lock()
+	var carried *Store
+	if job != nil {
+		job.keepStore = false
+		carried, job.retained = job.retained, nil
+	}
+	r.mu.Unlock()
+	// 清理错误意味着该存储不能作为正常交接证明。
+	// 释放已经发布的对象；尚在收口的工作者看见撤销标志后自行关闭。
+	if err != nil && carried != nil {
+		err = errors.Join(err, carried.Close())
+		carried = nil
+	}
+	return carried, err
+}
+
+// Idle 只表示没有仍在运行或收口的工作者。
+// 失败候选未空闲时必须继续占据设备的唯一录像槽位。
+func (r *Runner) Idle() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.job == nil {
+		return true
+	}
+	select {
+	case <-r.job.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// SetAllowed 开启时仅登记工作，成功返回不代表录像首片已提交。
+// 关闭时先取消并释放采集引用，再按调用者预算等待文件收口。
+func (r *Runner) SetAllowed(ctx context.Context, allowed bool) error {
+	// 此锁只保护意图和工作者代际，磁盘同步与 SDK 清理必须在锁外。
+	// 关闭请求即使超时也保留取消状态，不能因为调用者退出自动重开。
+	// 后来的开启请求可更新 desired，但要等旧工作者彻底结束。
+	r.mu.Lock()
+	r.desired = allowed
+	if allowed {
+		if err := r.root.Err(); err != nil {
+			r.mu.Unlock()
+			return err
+		}
+		// 若旧工作仍在退出，复用它的寿命槽位，而非创建第二个磁盘写入器。
+		// done 已关闭说明资源清理完成，可以安全建立下一代。
+		if r.job != nil {
+			select {
+			case <-r.job.done:
+				r.job = nil
+			default:
+				// 旧工作者取消后尚未收口，保存开启意图；完成时再开始新一代。
+				r.mu.Unlock()
+				return nil
+			}
+		}
+		r.startJobLocked()
+		r.mu.Unlock()
+		return nil
+	}
+	job := r.job
+	if job == nil {
+		carried := r.carriedStore
+		r.carriedStore = nil
+		r.mu.Unlock()
+		// 未启动的候选也可能持有交接句柄，取消必须释放其排他锁。
+		if carried != nil {
+			return carried.Close()
+		}
+		return nil
+	}
+	// 先取消输入循环，再在锁内取得当前引用副本，释放本身是幂等操作。
+	// 即使工作者正阻塞于 TF 同步，控制面仍能单独撤销采集订阅。
+	// 因此慢卡不会迫使摄像头许可继续处于开启事实。
+	job.cancel()
+	lease := job.lease
+	audio := job.audio
+	r.mu.Unlock()
+	var releaseErr error
+	if audio != nil {
+		audio.Invalidate("record", 2)
+		releaseErr = audio.Set(ctx, "record", false, 2)
+	}
+	if lease != nil {
+		releaseErr = errors.Join(releaseErr, lease.Release(ctx))
+	}
+	// done 的关闭先于读取 cleanupErr，提供明确的 happens-before 边界。
+	// 超时只表示收口尚未结束，后续新工作仍不能绕过这一个工作者。
+	select {
+	case <-job.done:
+		return errors.Join(releaseErr, job.cleanupErr)
+	case <-ctx.Done():
+		return errors.Join(releaseErr, ctx.Err())
+	}
+}
+
+// startJobLocked 只在前一代磁盘工作者彻底结束后创建下一代。
+// 调用者持 mu，同一时刻最多一个 job，不随重试或配置请求增长。
+func (r *Runner) startJobLocked() {
+	// 子上下文继承设备根寿命，另一个取消句柄对应全局摄像头许可。
+	// 每代只分配一个 done 通道，完成后不会为重试积累 goroutine。
+	life, cancel := context.WithCancel(r.root)
+	job := &recordJob{ctx: life, cancel: cancel, done: make(chan struct{}), ready: make(chan error, 1)}
+	r.job = job
+	go r.supervise(job)
+}
+
+// supervise 只在上一尝试完全结束后重试，保留单个磁盘工作者。
+// 退避最长一分钟，缺卡时不会忙循环或依赖网络恢复。
+func (r *Runner) supervise(job *recordJob) {
+	// 退出尾声在同一锁内发布 done 并核对最新意图，避免关闭与重开丢事件。
+	// 旧 job 的磁盘和媒体句柄已在 once 中释放，才允许创建下一代。
+	// 根上下文取消优先级最高，不能被迟到的开启意图复活。
+	defer func() {
+		r.mu.Lock()
+		carried := r.carriedStore
+		r.carriedStore = nil
+		r.mu.Unlock()
+		if carried != nil {
+			job.cleanupErr = errors.Join(job.cleanupErr, carried.Close())
+		}
+		r.mu.Lock()
+		close(job.done)
+		if r.job == job && r.desired && r.root.Err() == nil {
+			r.startJobLocked()
+		}
+		r.mu.Unlock()
+	}()
+	delay := 5 * time.Second
+	for job.ctx.Err() == nil {
+		// 每次尝试包含打开、恢复、采集及关闭的全部寿命。
+		// 上一尝试没有返回就不会启动下一次，防止卡阻塞造成工作者泄漏。
+		err := r.once(job)
+		job.readyOnce.Do(func() { job.ready <- err })
+		if job.ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			slog.Warn("continuous recording attempt ended", "error", err)
+		}
+		// 退避不占媒体资源，取消时主动停止 timer。
+		// 连续失败逐步放缓到一分钟；没有“重试次数耗尽后永久忘记录像”的状态。
+		timer := time.NewTimer(delay)
+		select {
+		case <-job.ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		if delay < time.Minute {
+			delay *= 2
+			if delay > time.Minute {
+				delay = time.Minute
+			}
+		}
+	}
+}
+
+// once 先核对真实存储和排他锁，卡不可用时不占用媒体通道。
+// 释放采集引用先于可能阻塞的文件同步，避免影响其他硬件生命周期。
+func (r *Runner) once(job *recordJob) error {
+	// 显式登记后才准备专用卡；缺卡或错卡与其他存储错误共用有界退避。
+	// 此步骤不持控制锁、不获取采集引用，也不阻塞另一位直播消费者。
+	// 旧配置没有登记对象时，仍只接受已经准备好的存储目录。
+	// 挂载失败只结束本次录像尝试，控制连接及 Viewer 生命周期保持各自管理。
+	// 真实录像提交仍需后续 Store 恢复、取得共享媒体引用并收到完整 AU。
+	// 因此自动挂载日志与 clip committed 日志分别表示不同事实。
+	// 配置只登记固定分区，不搜索其他卡、U 盘或默认可写目录。
+	// 首次缺卡会返回错误并退避；随后可见介质仍须逐项通过身份校验。
+	// 原有错误挂载不在此修正或卸载，避免与其他管理者争用文件系统。
+	// 根上下文取消后，各准备步骤在继续执行前检查取消状态。
+	// 可能阻塞的内核 I/O 仍由同一工作者承担，不因超时创建第二个工作者。
+	// 挂载点只能为空目录；录像树只在实际目标卷上逐级创建。
+	// 准备完成不授予媒体所有权，下一步 Acquire 仍由共享管理器执行。
+	// 元数据查询不经过此路径，因此查历史录像不会触发挂载或目录写入。
+	r.mu.Lock()
+	store := r.carriedStore
+	r.carriedStore = nil
+	r.mu.Unlock()
+	if store == nil && r.options.AutoMount != nil {
+		mounted, err := storage.Prepare(job.ctx, r.options.Storage, *r.options.AutoMount)
+		if err != nil {
+			return fmt.Errorf("prepare continuous recording storage: %w", err)
+		}
+		if mounted {
+			slog.Info("recording storage automatically mounted")
+		}
+	}
+
+	// 先取得介质排他锁和恢复结果，缺卡不应为了失败重试持续启动传感器。
+	// 成功返回的 Store 只属于本次尝试，所有后续早退都要关闭它。
+	options := r.options
+	options.recoveryContext = job.ctx
+	var err error
+	// carried 来自同一已持锁目录，不能由普通文件名或未验证缓存构造。
+	// 若不存在交接对象，重启/故障路径必须按原流程恢复存储。
+	// 新 job 的取消上下文替换旧代际，旧取消不能让后续恢复立即失败。
+	if store == nil {
+		store, err = OpenStore(options)
+	} else {
+		// 保留原目录描述符与锁，只复核挂载代际；故障不降级到路径重开。
+		store.options = options
+		_, _, err = store.dir.Capacity()
+		if err != nil {
+			err = errors.Join(err, store.Close())
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if err = job.ctx.Err(); err != nil {
+		return errors.Join(err, store.Close())
+	}
+	// 首个非空快照已经同步到介质，才允许上层确认录像启动完成。
+	noticeID := ""
+	store.onCommit = func() {
+		if store.index.InitBytes > 0 && store.index.ID != noticeID && !store.index.Complete {
+			noticeID = store.index.ID
+			if r.options.OnRecording != nil {
+				notice := store.index
+				notice.Fragments = nil
+				notice.Reports = nil
+				r.options.OnRecording(notice)
+			}
+		}
+		if len(store.index.Fragments) > 0 {
+			job.readyOnce.Do(func() { job.ready <- nil })
+		}
+	}
+	// 共享同一个 C 进程：有观看者时增加引用，无观看者时由 Recorder 首次启动。
+	// 订阅独立有界，磁盘变慢不会在分发锁内等待此循环。
+	lease, err := r.source.Acquire(job.ctx, media.Recorder)
+	if err != nil {
+		return errors.Join(err, store.Close())
+	}
+	// 硬件准备期间许可可能被撤销，登记前必须再次核对上下文。
+	// 已经取消时释放刚取得引用，不能让控制面漏掉尚未登记的采集者。
+	r.mu.Lock()
+	if job.ctx.Err() != nil {
+		r.mu.Unlock()
+		// 摘除共享引用先于同步文件尾部，隐私关闭不等待卡缓存刷新。
+		// 清理上下文独立于已取消的 job，保留有限时间让 C/SDK 正常退出。
+		// 若还有 Viewer，Release 只撤销 Recorder，不停止共享进程。
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err = lease.Release(cleanup)
+		cancel()
+		return errors.Join(err, store.Close(), job.ctx.Err())
+	}
+	job.lease = lease
+	r.mu.Unlock()
+	var audio *media.Audio
+	if r.options.Audio {
+		if r.options.OpenAudio == nil {
+			_ = lease.Release(job.ctx)
+			return errors.Join(errors.New("recording audio executor missing"), store.Close())
+		}
+		audio, err = r.options.OpenAudio(job.ctx)
+		if err == nil {
+			audio.Invalidate("record", 1)
+			err = audio.Set(job.ctx, "record", true, 1)
+		}
+		if err != nil {
+			if audio != nil {
+				audio.Close()
+			}
+			cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			return errors.Join(err, lease.Release(cleanup), store.Close())
+		}
+		r.mu.Lock()
+		job.audio = audio
+		r.mu.Unlock()
+	}
+	engine := NewEngine(store, r.source.RequestKeyframe)
+	slog.Info("continuous recording source acquired")
+	var runErr error
+	// 存储写入与恢复都在此工作者中执行，SDK 回调只提供编码 AU。
+	// 通道关闭、根退出或写入错误均进入同一回收路径。
+	// 单次 Engine.Push 的内核磁盘等待不可强杀，但控制面可以并发释放引用。
+loop:
+	for {
+		select {
+		case <-job.ctx.Done():
+			runErr = job.ctx.Err()
+			break loop
+		case frame, ok := <-lease.Frames:
+			if !ok {
+				runErr = errors.New("recording source ended")
+				break loop
+			}
+			if audio != nil {
+				// 关键帧到达时，至多等待 150ms 补齐上一 GOP 的真实音频。
+				// 使用有界等待，不用静音样本掩盖掉帧或时钟不一致。
+				until := time.NewTimer(150 * time.Millisecond)
+			collectAudio:
+				for {
+					select {
+					case sample, ok := <-audio.AACFrames():
+						if !ok {
+							err = errors.New("recording audio source closed")
+							break collectAudio
+						}
+						if err = engine.PushAudio(sample); err != nil {
+							break collectAudio
+						}
+					default:
+						if frame.Flags&media.FlagKeyframe == 0 || len(engine.samples) == 0 || engine.AudioReadyUntil(frame.TimestampUS) {
+							break collectAudio
+						}
+						select {
+						case sample, ok := <-audio.AACFrames():
+							if !ok {
+								err = errors.New("recording audio source closed")
+							} else {
+								err = engine.PushAudio(sample)
+							}
+						case <-until.C:
+							err = errors.New("recording audio boundary timed out")
+						case <-job.ctx.Done():
+							err = job.ctx.Err()
+						}
+						if err != nil {
+							break collectAudio
+						}
+					}
+				}
+				until.Stop()
+				if err != nil {
+					runErr = err
+					break loop
+				}
+			}
+			if err = engine.Push(frame); err != nil {
+				runErr = err
+				break loop
+			}
+		}
+	}
+	r.mu.Lock()
+	if job.lease == lease {
+		job.lease = nil
+		job.audio = nil
+	}
+	r.mu.Unlock()
+	if audio != nil {
+		audio.Close()
+	}
+	cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	releaseErr := lease.Release(cleanup)
+	cancel()
+	// 此后只涉及 TF 文件，不能再次获取硬件或提交网络控制请求。
+	// 清理结果由 done 发布给关闭请求；正常取消也不能掩盖实际关闭错误。
+	r.mu.Lock()
+	keep := job.keepStore && r.root.Err() == nil && errors.Is(runErr, context.Canceled) && releaseErr == nil
+	r.mu.Unlock()
+	var closeErr error
+	if keep {
+		closeErr = engine.Finish("reconfigure")
+		// Finish 完成之前 Pause 可能超时或根可能退出，发布前必须再次核对。
+		// 未转交的对象仍归本工作者，随后按正常关闭释放 flock。
+		r.mu.Lock()
+		if closeErr == nil && job.keepStore && r.root.Err() == nil {
+			job.retained = store
+			store = nil
+		}
+		r.mu.Unlock()
+		if store != nil {
+			closeErr = errors.Join(closeErr, store.Close())
+		}
+	} else {
+		closeErr = engine.Close()
+	}
+	r.mu.Lock()
+	job.cleanupErr = errors.Join(releaseErr, closeErr)
+	r.mu.Unlock()
+	slog.Info("continuous recording resources released", "dropped_input_frames", engine.Dropped)
+	return errors.Join(runErr, releaseErr, closeErr)
+}
+
+// StartReady 开始后等待真实持久分片，排队成功不能替代就绪。
+// 首次失败或调用者取消后撤销本次许可，禁止后台假启动。
+func (r *Runner) StartReady(ctx context.Context) error {
+	if err := r.SetAllowed(ctx, true); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	job := r.job
+	r.mu.Unlock()
+	if job == nil {
+		return errors.New("recording worker not started")
+	}
+	var result error
+	select {
+	case result = <-job.ready:
+		// 就绪结果留给同一代后续等待者，不创建无界监听者。
+		job.ready <- result
+	case <-ctx.Done():
+		result = ctx.Err()
+	}
+	// 就绪与超时可能同时变为可读，成功分支也必须重新检查操作预算。
+	// 超时后保留的后台工作不能再被当作已确认策略继续运行。
+	// 停止结果仍受独立清理预算约束，Idle 决定能否安全恢复上一写入器。
+	if result == nil {
+		result = ctx.Err()
+	}
+	if result != nil {
+		stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return errors.Join(result, r.SetAllowed(stop, false))
+	}
+	return nil
+}
+
+// Allowed 返回本写入器当前持有的启动意图，供配置失败时恢复旧代际。
+// 只读取受锁保护的许可，不把它当作实际录制成功证明。
+func (r *Runner) Allowed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.desired
+}

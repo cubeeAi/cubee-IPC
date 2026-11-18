@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "getMediaUploadUrl request",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "type": {
+      "const": "getMediaUploadUrl"
+    },
+    "reqId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "ts": {
+      "type": "integer"
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "recordingId",
+        "mediaType",
+        "fileName",
+        "contentType",
+        "size"
+      ],
+      "properties": {
+        "recordingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "mediaType": {
+          "const": "thumbnail"
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "contentType": {
+          "type": "string",
+          "enum": [
+            "image/jpeg",
+            "image/png",
+            "image/webp",
+            "image/gif"
+          ]
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5242880
+        }
+      }
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "type",
+    "reqId",
+    "ts",
+    "payload"
+  ]
+}

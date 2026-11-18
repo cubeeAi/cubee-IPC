@@ -58,6 +58,22 @@
     }
   },
   {
+    "module": "github.com/abema/go-mp4",
+    "version": "v1.7.4",
+    "licenses": [
+      {
+        "path": "licenses/go-modules/github.com__abema__go-mp4_v1.7.4/LICENSE",
+        "sha256": "d4385d60c65fc945b344c72249745013525f5044cb28aae55d54026b34fa6040"
+      }
+    ],
+    "origin": {
+      "VCS": "git",
+      "URL": "https://github.com/abema/go-mp4",
+      "Hash": "0f35e18a665497d8f91f9e23d2f8896b58a6918e",
+      "Ref": "refs/tags/v1.7.4"
+    }
+  },
+  {
     "module": "github.com/antlr4-go/antlr/v4",
     "version": "v4.13.1",
     "licenses": [
@@ -108,6 +124,22 @@
         "sha256": "77d1b21a5460ffc70d50101e9490a44b35dd713dab8a6f847c54ce4d3e81234a"
       }
     ]
+  },
+  {
+    "module": "github.com/bluenviron/mediacommon/v2",
+    "version": "v2.10.0",
+    "licenses": [
+      {
+        "path": "licenses/go-modules/github.com__bluenviron__mediacommon__v2_v2.10.0/LICENSE",
+        "sha256": "76215646305d291d1555379a5bf42eb69e68c4de4edbf456d70d5772f6a411ae"
+      }
+    ],
+    "origin": {
+      "VCS": "git",
+      "URL": "https://github.com/bluenviron/mediacommon",
+      "Hash": "059ab2e28705f0c8cac17465bf969ee39d9ba73d",
+      "Ref": "refs/tags/v2.10.0"
+    }
   },
   {
     "module": "github.com/cespare/xxhash/v2",

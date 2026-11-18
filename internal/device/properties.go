@@ -1,0 +1,477 @@
+// 普通遥测使用顶层属性标识符，不额外添加私有元数据。
+// 版本属性由独立可靠报告发送，不混入周期普通采样。
+// 普通全量用于校准本期已知且具备执行依据的实际状态。
+// 增量只携带实际发生变化的顶层属性。
+// recordingSettings 对象和 storageInfo 数组始终整体替换。
+// 省略未知字段不会被解释成删除平台旧值。
+// false 和零值必须显式编码，不能通过 omitempty 隐去关闭许可。
+// 全量周期与增量发送分别调度，属性变化不重置周期。
+// 断网普通采样不积压，恢复后按当前状态发送。
+// 录像配置是持久意图，不等同于此刻硬件正在写卡。
+// 存储故障通过实际存储快照表达，不私自改写用户许可。
+// 容量来自内核文件系统统计，不能用标称卡容量替代。
+// 未知容量省略，不把读取失败转成零容量事实。
+// 只有块设备确实不存在时才能标记 absent。
+// 尚无证据的介质损坏不自动推断成 needsFormat。
+// 属性接单和最终完成沿用同一个命令 reqId。
+// 已有命令身份与重放保护由外层持久日志负责。
+// 先校验完整输入与执行能力，再接纳可能改变设备的操作。
+// 独立工作者承担文件同步、媒体启停和 SDK 调用。
+// 控制循环只接纳后台完成事件，不读取后台可变状态。
+// 同一时刻最多执行一个扩展属性操作。
+// 摄像头和麦克风操作也要遵守该互斥边界。
+// 时区只使用合法 IANA 名称，不接受固定偏移或路径。
+// 本地时间显示改变不能修改录像 UTC 索引与历史画面。
+// 全时模式保留事件参数但不执行预录、延录或检测。
+// 启用事件录像必须明确拒绝，不能静默改成全时录像。
+// 新录像策略失败后只恢复仍有效的旧许可。
+// 全局关闭与设备根退出优先于配置失败回滚。
+// 夜视硬件未核实，合法枚举也不能仅靠保存配置回 DONE。
+// PIR、侦测、通知和功耗没有执行器时明确拒绝并省略伪状态。
+// 属性控制在唯一控制循环校验和接单，后台执行磁盘与硬件动作。
+// 不支持的产品能力明确拒绝，不创建模拟属性或额外 MQTT 元数据。
+package device
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"github.com/cubeeAi/cubee-IPC/internal/cubee"
+	"github.com/cubeeAi/cubee-IPC/internal/media"
+	"github.com/cubeeAi/cubee-IPC/internal/mqtt"
+	"github.com/cubeeAi/cubee-IPC/internal/recording"
+	"github.com/cubeeAi/cubee-IPC/internal/storage"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// storageProperty 是单个槽位的完整事实，不含卷路径或内容。
+// 容量未知时省略，不能以零值伪装已读取到容量。
+type storageProperty struct {
+	// ID 固定为本板 TF 槽位，不随卷标和挂载路径变化。
+	ID    string   `json:"storageId"`
+	State string   `json:"state"`
+	Total *float64 `json:"totalMiB,omitempty"`
+	Used  *float64 `json:"usedMiB,omitempty"`
+	Free  *float64 `json:"freeMiB,omitempty"`
+}
+
+// inspectTimeZone 只识别实际系统配置，不使用浏览器或固定偏移猜测。
+// 当前文件与标准 UTC 数据相符时可以报告 Etc/UTC。
+// 只读取设备自己的系统配置。
+// 软链接指向标准 zoneinfo 名称时再次验证该 IANA 名称。
+// 普通文件需要与已知 TZif 内容匹配。
+// 不通过系统当前 UTC 偏移猜测 IANA 地区。
+// 夏令时地区在不同日期可能具有不同偏移。
+// 无法确认具体名称时省略遥测字段。
+// 该探测不会修改系统时钟或时区文件。
+func inspectTimeZone(path string) string {
+	if name, err := os.Readlink(path); err == nil {
+		if n := strings.Index(name, "zoneinfo/"); n >= 0 {
+			name = name[n+9:]
+			if _, err := zoneData(name); err == nil {
+				return name
+			}
+		}
+	}
+	actual, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	names := []string{"Etc/UTC"}
+	if data, err := os.ReadFile("/etc/timezone"); err == nil {
+		names = append([]string{strings.TrimSpace(string(data))}, names...)
+	}
+	for _, name := range names {
+		data, err := zoneData(name)
+		if err == nil && bytes.Equal(actual, data) {
+			return name
+		}
+	}
+	return ""
+}
+
+// ordinaryFields 返回可证实的完整普通状态；版本有独立上报时机。
+// PIR、检测、功耗和通知尚无执行器，因此不伪造其取值。
+// 调用者是唯一控制循环，无需给属性结构再加并发写锁。
+// 摄像头和麦克风字段表达当前已接纳的许可。
+// 录像完整策略只有初始化完成后才加入。
+// 存储快照缺失时不造空数组覆盖平台状态。
+// 显示和夜视属性需要已有真实执行依据。
+// 每次返回新的 map，编码器不会修改持久状态。
+// 对象成员顺序不承担业务语义。
+func (l *liveCoordinator) ordinaryFields() map[string]any {
+	fields := map[string]any{"cameraEnabled": l.enabled, "microphoneEnabled": l.microphone.Load()}
+	if l.properties.SchemaVersion != 0 {
+		fields["recordingSettings"] = l.properties.Recording
+	}
+	if l.storageSnapshot != nil {
+		fields["storageInfo"] = l.storageSnapshot
+	}
+	if l.properties.TimeZone != "" {
+		fields["timeZone"] = l.properties.TimeZone
+	}
+	if l.properties.TimeFormat != "" {
+		fields["timeFormat"] = l.properties.TimeFormat
+	}
+	if l.properties.NightVisionMode != "" {
+		fields["nightVisionMode"] = l.properties.NightVisionMode
+	}
+	return fields
+}
+
+// publishOrdinary 全量带全部已知普通属性，增量仅带变化顶层值。
+// 对象和数组整体替换，省略不表示删除；报文不添加私有标记。
+// full 表示周期校准，false 表示变化增量。
+// 对比对象是该连接最近已发送的完整普通快照。
+// 每个顶层对象先独立编码后比较。
+// 只有发生变化的顶层键进入增量包。
+// 元数据不参与属性差异判断。
+// 没有变化时不发送仅含元数据的空包。
+// 生成时刻使用当前 Unix 秒。
+// 最终字节大小检查在完整 JSON 编码之后。
+// 普通 QoS 0 不等待业务 ACK。
+// 发布失败不更新已发送比较基线。
+// 成功之后整体更换比较快照。
+// 本函数不能重置全量定时器。
+// 重连由连接循环建立新的基线。
+// 不会缓存断网期间每个过期普通采样。
+func (l *liveCoordinator) publishOrdinary(ctx context.Context, client mqtt.Client, full bool) error {
+	snapshot := make(map[string]json.RawMessage)
+	fields := make(map[string]json.RawMessage)
+	for name, value := range l.ordinaryFields() {
+		data, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		snapshot[name] = data
+		if full || !bytes.Equal(data, l.lastOrdinary[name]) {
+			fields[name] = data
+		}
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	fields["schemaVersion"] = json.RawMessage("1")
+	fields["ts"], _ = json.Marshal(time.Now().Unix())
+	data, err := json.Marshal(fields)
+	if err != nil || len(data) > 16384 {
+		return errors.New("ordinary telemetry exceeds payload budget")
+	}
+	if err = client.Publish(ctx, mqtt.Message{Topic: l.topics.Telemetry, Payload: data, QoS: 0}); err != nil {
+		return err
+	}
+	l.lastOrdinary = snapshot
+	return nil
+}
+
+// observeStorage 独占慢速预检，以固定间隔投递完整快照。
+// 工作在设备根上下文内，离线不积压采样，也不会触发格式化。
+// 工作者数量与设备实例绑定。
+// 配置转换只选择明确登记的 TF 目标。
+// Probe 不执行格式化、修复或挂载。
+// 状态事件包含完整数组，供主循环整体替换。
+// 容量计算使用 MiB 而不是十进制 MB。
+// 已用块与可用块各按内核事实计算。
+// 缺卡只有明确不存在的错误才能成立。
+// 队列拥塞时等待一个有限事件槽，不另起采样任务。
+// 根上下文取消同时打断事件投递和下一周期等待。
+// 定时器在工作者返回时释放。
+func (l *liveCoordinator) observeStorage(ctx context.Context) {
+	options, err := l.recordingConfig.Options(l.recordingRoot)
+	if err != nil {
+		return
+	}
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		report, probeErr := storage.Probe(options.Storage)
+		value := storageProperty{ID: "sd0", State: "error"}
+		if errors.Is(probeErr, os.ErrNotExist) {
+			value.State = "absent"
+		}
+		// Used 使用总块减 Bfree，可用量使用 Bavail，两者可能因保留块不相加。
+		// 因此不能用 total-free 伪造已用容量，也不能把预留空间报成用户数据。
+		// 非就绪状态不携带容量指针，读取失败和真实零值分别表达。
+		if probeErr == nil && report.Ready {
+			value.State = "ready"
+			total := float64(report.TotalBytes) / (1024 * 1024)
+			used := float64(report.UsedBytes) / (1024 * 1024)
+			free := float64(report.AvailableBytes) / (1024 * 1024)
+			value.Total, value.Used, value.Free = &total, &used, &free
+		}
+		select {
+		case l.events <- liveEvent{kind: "storage", storage: []storageProperty{value}}:
+		case <-ctx.Done():
+			return
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// extendedProperty 校验支持范围后才持久接单，耗时工作只占一个槽位。
+// 同一请求的幂等仍由外层 command 处理，后台只回传独立结果。
+// raw 必须对应当前产品属性类型。
+// 完整录像对象先校验八字段存在性。
+// 支持范围检查发生在持久接单之前。
+// 只读或未实现属性不会进入执行队列。
+// 同一时刻的资源变更通过 BUSY 收口。
+// 接单阶段落盘后才允许启动后台。
+// 后台持有本次配置独立副本。
+// 媒体和文件操作使用设备根上下文派生的有限预算。
+// 网络连接断开不会擅自改变该持久配置操作。
+// 时区写入失败不能伪造系统已经应用。
+// 属性快照提交失败需要恢复原系统时区。
+// 真实执行成功后才允许公布新的属性副本。
+// 完成结果只投递给唯一控制循环。
+// 工作者不直接修改命令表或发送 DONE。
+// 根退出时迟到结果不能重新启动设备资源。
+func (l *liveCoordinator) extendedProperty(ctx context.Context, client mqtt.Client, e cubee.Envelope, name string, raw json.RawMessage) error {
+	next := l.properties
+	if next.SchemaVersion == 0 {
+		next = propertyState{SchemaVersion: 1, Recording: recording.DefaultSettings()}
+	}
+	switch name {
+	case "timeZone":
+		if err := json.Unmarshal(raw, &next.TimeZone); err != nil {
+			return l.final(ctx, client, e, "", false, "BAD_PAYLOAD")
+		}
+		if _, err := zoneData(next.TimeZone); err != nil {
+			return l.final(ctx, client, e, "", false, "BAD_PAYLOAD")
+		}
+	case "recordingSettings":
+		settings, err := recording.ParseSettings(raw)
+		if err != nil {
+			return l.final(ctx, client, e, "", false, "BAD_PAYLOAD")
+		}
+		if settings.Enabled && settings.Mode != "continuous" {
+			return l.final(ctx, client, e, "", false, "UNSUPPORTED")
+		}
+		next.Recording = settings
+	case "timeFormat":
+		if err := json.Unmarshal(raw, &next.TimeFormat); err != nil || (next.TimeFormat != "12h" && next.TimeFormat != "24h") {
+			return l.final(ctx, client, e, "", false, "BAD_PAYLOAD")
+		}
+	case "nightVisionMode":
+		// 本期明确不实现夜视，合法枚举也不能仅保存配置就返回成功。
+		return l.nightProperty(ctx, client, e, raw)
+	default:
+		return l.final(ctx, client, e, "", false, "UNSUPPORTED")
+	}
+	if l.propertyChanging || l.changing || l.microphoneChanging {
+		return l.final(ctx, client, e, "", false, "BUSY")
+	}
+	if err := l.journal.record(e, "", true, "ACCEPTED"); err != nil {
+		return err
+	}
+	if err := l.flush(ctx, client); err != nil {
+		return err
+	}
+	l.propertyChanging = true
+	work, cancel := context.WithTimeout(l.root, 20*time.Second)
+	l.propertyCancel = cancel
+	done := make(chan struct{})
+	l.propertyDone = done
+	cameraAllowed := l.enabled
+	previousProperties := l.properties
+	previousRecorder := l.recording.Load()
+	previousRecordingAllowed := previousRecorder != nil && previousRecorder.Allowed()
+	go func() {
+		defer close(done)
+		defer cancel()
+		var result error
+		var previousZone []byte
+		zoneMissing, zoneAttempted, recordingApplied := false, false, false
+		if name == "timeZone" {
+			previousZone, result = os.ReadFile(l.timezonePath)
+			if errors.Is(result, os.ErrNotExist) {
+				zoneMissing, result = true, nil
+			}
+		}
+		if name == "timeZone" {
+			var data []byte
+			if result == nil {
+				data, result = zoneData(next.TimeZone)
+			}
+			if result == nil {
+				zoneAttempted = true
+				result = atomicPropertyFile(l.timezonePath, data, 0644)
+			}
+		} else if name == "timeFormat" {
+			var text string
+			text, result = l.displayText(next, time.Now())
+			if result == nil {
+				_, result = l.camera.DeviceControl(work, media.DeviceClock, []byte(text))
+			}
+		} else {
+			result = l.applyRecording(work, next.Recording, cameraAllowed)
+			recordingApplied = result == nil
+		}
+		// 硬件或系统配置成功后，属性文件仍需独立持久提交。
+		// 这一顺序的失败窗口必须执行回滚，不能把新目标提前发布给主循环。
+		// 接单日志与属性文件分开，崩溃后的未完成命令仍按既有幂等流程收口。
+		if result == nil {
+			if err := os.MkdirAll(filepath.Dir(l.propertiesPath), 0700); err != nil {
+				result = err
+			} else {
+				result = saveProperties(l.propertiesPath, next)
+			}
+		}
+		// 只有本次录像切换已经成功才需要此处回滚。
+		// 启动本身失败由 applyRecording 收口，不能重复重建失败候选。
+		// 回滚只恢复先前持久意图，不再次给新配置发布成功状态。
+		if result != nil && recordingApplied {
+			// 文件发布失败时先停止未持久的新策略，不再次等待候选首片。
+			// 原对象仍保存旧参数；只有新写入器彻底退出才允许恢复旧启动意图。
+			cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			current := l.recording.Load()
+			var rollback error
+			if current != nil {
+				rollback = current.SetAllowed(cleanup, false)
+			}
+			stop()
+			// 旧对象使用不可变参数，恢复不读取尚未提交的新属性副本。
+			// 先退出当前候选再换原子指针，避免任一时刻出现两个磁盘写入器。
+			// 停止未完成时保留当前槽位，下一请求也必须等待同一清理。
+			if rollback == nil {
+				l.recording.Store(previousRecorder)
+				if previousRecordingAllowed && l.root.Err() == nil {
+					rollback = previousRecorder.SetAllowed(l.root, true)
+				}
+			}
+			result = errors.Join(result, rollback)
+		}
+		if result != nil && name == "timeFormat" {
+			cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			var text []byte
+			if previousProperties.TimeFormat != "" {
+				previous, err := l.displayText(previousProperties, time.Now())
+				if err == nil {
+					text = []byte(previous)
+				}
+			}
+			_, rollback := l.camera.DeviceControl(cleanup, media.DeviceClock, text)
+			cancel()
+			result = errors.Join(result, rollback)
+		}
+		if result != nil && zoneAttempted {
+			// 首次没有系统 localtime 时，失败后恢复“缺文件”而非留下未确认时区。
+			// 读取旧文件失败会在修改前停止，不能用空字节覆盖未知原状态。
+			if zoneMissing {
+				if err := os.Remove(l.timezonePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+					result = errors.Join(result, err)
+				}
+			} else {
+				result = errors.Join(result, atomicPropertyFile(l.timezonePath, previousZone, 0644))
+			}
+		}
+		select {
+		case l.events <- liveEvent{kind: "property", request: e.RequestID, properties: &next, err: result}:
+		case <-l.root.Done():
+		}
+	}()
+	return nil
+}
+
+// nightProperty 核对夜视枚举；本期夜视不实现时明确返回不支持。
+// color 已移除，不能回退或保存成黑白模式。
+func (l *liveCoordinator) nightProperty(ctx context.Context, client mqtt.Client, e cubee.Envelope, raw json.RawMessage) error {
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return l.final(ctx, client, e, "", false, "BAD_PAYLOAD")
+	}
+	if value != "infrared" && value != "off" && value != "color" {
+		return l.final(ctx, client, e, "", false, "BAD_PAYLOAD")
+	}
+	return l.final(ctx, client, e, "", false, "UNSUPPORTED")
+}
+
+// applyRecording 先收口旧写入器，再按完整策略准备唯一新写入器。
+// 失败保持旧策略；隐私关闭不会因为存储故障重新开启采集。
+// 用户策略与存储配额继续分别建模。
+// 实际音轨是录像意图和麦克风总许可的交集。
+// 旧写入器退出后才允许建立新写入器。
+// 关闭策略即使保留旧对象也不允许继续持有采集引用。
+// 候选启动必须等到真实非空持久分片。
+// 只创建后台任务不能作为就绪条件。
+// 失败后恢复的只能是此前仍有效的旧意图。
+// 根退出优先于恢复旧录像。
+// 原子指针只发布已完成准备的候选对象。
+// 缺卡或初始化错误不会保存成成功的新策略。
+func (l *liveCoordinator) applyRecording(ctx context.Context, settings recording.Settings, cameraAllowed bool) error {
+	local := l.recordingConfig
+	local.Enabled = settings.Enabled
+	local.Mode = "continuous"
+	local.SegmentSeconds = settings.ClipDurationSec
+	options, err := local.Options(l.recordingRoot)
+	if err != nil {
+		return err
+	}
+	options.Audio = settings.AudioEnabled && l.microphone.Load()
+	options.OpenAudio = l.sharedAudio.Open
+	options.OnRecording = l.queueCover
+	// options 保留本地不变的介质和配额，只从正式策略选择片长与实际音轨。
+	// 新策略不会修改旧对象参数，因此故障时可以恢复原持久许可。
+	// Pause 完成文件后转交同一存储，下一段会建立新的业务身份和初始化。
+	previous := l.recording.Load()
+	wasAllowed := previous != nil && previous.Allowed()
+	var carried *recording.Store
+	if previous != nil {
+		carried, err = previous.Pause(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	// 无需马上开启时释放目录锁，不让停用或摄像头关闭持有闲置介质。
+	// 下次从暂停恢复时执行正常存储检查，不能借旧描述符跳过拔卡恢复。
+	// 禁用状态不应长期占住 TF 写入锁，也不能仅为预备新设置启动传感器。
+	// 摄像头之后获准开启时走正常恢复，重新检查同名挂载是否仍为原介质。
+	// 配置保存的是明确意图，实际采集就绪由后续真实媒体路径独立确认。
+	if !settings.Enabled || !cameraAllowed {
+		if carried != nil {
+			if err = carried.Close(); err != nil {
+				return err
+			}
+			carried = nil
+		}
+	}
+	if !settings.Enabled {
+		return nil
+	}
+	candidate, err := recording.NewRunnerWithStore(l.root, l.camera, options, carried)
+	if err != nil && carried != nil {
+		err = errors.Join(err, carried.Close())
+	}
+	if err == nil && cameraAllowed {
+		err = candidate.StartReady(ctx)
+	}
+	if err != nil {
+		// 异常候选可能尚在内核收口，继续占唯一槽位，后续请求只能等待它。
+		// 已取消的 StartReady 不保留启动意图，不能后台复活未确认配置。
+		if candidate != nil {
+			stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			stopErr := candidate.SetAllowed(stop, false)
+			cancel()
+			if !candidate.Idle() {
+				l.recording.Store(candidate)
+				return errors.Join(err, stopErr)
+			}
+			err = errors.Join(err, stopErr)
+		}
+		// 新策略未成功时恢复旧持久意图，绝不留下两个并行写入器。
+		// 隐私关闭与根退出优先，不能借回滚再次开启已撤销许可。
+		if wasAllowed && l.root.Err() == nil {
+			_ = previous.SetAllowed(l.root, true)
+		}
+		return err
+	}
+	l.recording.Store(candidate)
+	return nil
+}

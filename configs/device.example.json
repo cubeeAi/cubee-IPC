@@ -17,5 +17,23 @@
   "storage": {
     "application_root": "/mnt/mmcblk0p1/cubee/app",
     "recording_root": "/mnt/mmcblk0p1/cubee/recordings"
+  },
+  "recording": {
+    "enabled": false,
+    "mode": "continuous",
+    "device": "/dev/mmcblk0p1",
+    "mount_point": "/mnt/mmcblk0p1",
+    "segment_seconds": 600,
+    "max_bytes": 0,
+    "reserve_bytes": 268435456,
+    "usage_percent": 95,
+    "max_segments": 16384,
+    "sync_seconds": 5,
+    "auto_mount": null
+  },
+  "thumbnail_upload": {
+    "allowed_hosts": [
+      "cn-cubee-1312471620.cos.ap-guangzhou.myqcloud.com"
+    ]
   }
 }

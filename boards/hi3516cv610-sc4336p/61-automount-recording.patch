@@ -1,0 +1,12 @@
+--- a/etc/udev/rules.d/61-automount.rules
++++ b/etc/udev/rules.d/61-automount.rules
+@@ -1,4 +1,5 @@
+ # 匹配U盘分区（sd*[0-9]）和TF卡分区（mmcblk*p[0-9]）
+-ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z][0-9]|mmcblk[0-9]p[0-9]",RUN+="/topeet_test/udev-auto-mount.sh add %k"
++# Cubee 专用 mmcblk0p1 由录像工作者核验及挂载，其余设备沿用原规则。
++ACTION=="add", SUBSYSTEM=="block", KERNEL!="mmcblk0p1", KERNEL=="sd[a-z][0-9]|mmcblk[0-9]p[0-9]",RUN+="/topeet_test/udev-auto-mount.sh add %k"
+ 
+-ACTION=="remove", SUBSYSTEM=="block", KERNEL=="sd[a-z][0-9]|mmcblk[0-9]p[0-9]",RUN+="/topeet_test/udev-auto-mount.sh remove %k"
+\ No newline at end of file
++ACTION=="remove", SUBSYSTEM=="block", KERNEL!="mmcblk0p1", KERNEL=="sd[a-z][0-9]|mmcblk[0-9]p[0-9]",RUN+="/topeet_test/udev-auto-mount.sh remove %k"
+\ No newline at end of file

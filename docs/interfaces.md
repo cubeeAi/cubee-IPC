@@ -2,7 +2,7 @@
 
 ## Cubee MQTT
 
-正式依据为 [2026-11-16 服务端交接](server-handoff-20261116.md)所列固定提交。产品 RNHLKVOHWCHQ 的完整 TSL 包含 13 个属性、4 个服务、0 个事件；CPU / 进程内存 / MMZ 暂不属于平台遥测属性。
+基础连接仍以 [服务端交接](server-handoff-20261116.md)为准；本轮候选采用用户交付模型、[#66](https://github.com/cubeeAi/AiBot/issues/66)及本次确认的差异。审查副本 [RNHLKVOHWCHQ.tsl.json](../configs/products/RNHLKVOHWCHQ.tsl.json)含 12 个属性、5 个服务、2 个事件；导入模型不代表后端接口已经上线。CPU / 进程内存 / MMZ 仍不属于产品遥测属性。
 
 设备连接 mqtt.cubee.chat:8883，验证 TLS 证书链与主机名；ClientId = Username = deviceId，密码为设备密钥。绑定授权码不作为 MQTT 密码，密钥不写日志。
 
@@ -57,11 +57,11 @@ H.264 payload 为完整 Annex B access unit，关键帧包含 SPS/PPS；Opus pay
 
 Go 中 Frame 的 payload 由调用方拥有；C 回调借用 SDK 数据时必须在返回前发送或复制，随后释放 SDK 缓冲区。C 原生结构体不直接 memcpy 到 socket。
 
-C 已实现显式序列化、Unix server、完整帧与 IDR 请求；Go 拥有 C 子进程及单订阅者一帧队列，溢出时丢弃直到新 IDR，实际单帧上限 512 KiB。两侧进程退出与 SDK 缓冲释放有界。音频播放和抖动缓冲尚未实现；当前无音频链路。
+C 已实现显式序列化、Unix server、完整帧与 IDR 请求；Go 拥有 C 子进程及单订阅者一帧队列，溢出时丢弃直到新 IDR，实际单帧上限 512 KiB。两侧进程退出与 SDK 缓冲释放有界。0.2.0 候选新增独立音频端点和标准 Opus 播放/抖动缓冲，见下节；0.2.0 两个程序已同时部署，旧 0.1.1 只启用视频，不能混用两版端点。
 
 ## MQTT 基础实现状态
 
-完整包优先级与本地验证见 [MQTT 验证记录](mqtt-verification-20261116.md)。配置 media.executable 后启用真实 cameraEnabled 执行器、容量 1 的观看控制与持久幂等日志。cameraEnabled 表示采集许可：启用时实际起采集并验证首个可恢复帧后释放空闲采集器，观看时再启动；关闭则停止当前观看并释放硬件，完成后才回执和增量上报。启动验证失败时报告 false，不伪报成功。其余属性与服务仍明确 UNSUPPORTED。
+完整包优先级与本地验证见 [MQTT 验证记录](mqtt-verification-20261116.md)。配置 media.executable 后启用真实 cameraEnabled 执行器、容量 1 的观看控制与持久幂等日志。cameraEnabled 表示采集许可：启用时实际起采集并验证首个可恢复帧后释放空闲采集器，观看时再启动；关闭则停止当前观看并释放硬件，完成后才回执和增量上报。启动验证失败时报告 false，不伪报成功。0.2.0 候选新增 microphoneEnabled 全局采集许可；其余属性与服务仍明确 UNSUPPORTED。
 
 control_state_file 为私有原子日志，保留最多 128 条命令结果、64 个待发 ACK、512 个结束 sessionId，文件上限 256 KiB。源码已改为回收已完成且回执确认的记录；执行中、存在待发 ACK、观看尚未结束的成功 startLive 都受保护。为已接单动作预留最终 ACK 的条数和字节空间；无法安全接纳新命令时回 BUSY，不退出主控、不覆盖未确认结果。实际存储写入/同步失败仍停止控制，避免未持久化动作继续执行。
 
@@ -82,3 +82,81 @@ ACK 既有保留预算仍为 24 小时；过期未确认 ACK 不被覆盖，仍�
 versionInfo.boot.bootId 直接读取 Linux /proc/sys/kernel/random/boot_id，应用启动时捕获一次，重报、MQTT 重连及同次系统启动内的应用重启保持同一 UUID；缺失或非标准 UUID 时拒绝生成版本报告，不以进程随机值代替。
 
 bootReason 总是给出实际观测结果。当前实现仅在标准 watchdog bootstatus 明确含 WDIOF_CARDRESET 时给 WATCHDOG_RESET；无证据、零、全 1、异常或不支持时给 UNKNOWN。没有打开 /dev/watchdog、操作寄存器或写入重启意图。本板当前无该 sysfs 接口，也无 chosen boot-reason/其他已核对启动原因节点，因此现有系统只能可靠上报 UNKNOWN。POWER_ON、SOFTWARE_RESET、OTA_REBOOT 的板端识别尚未接入，不能固定推断；OTA 本次明确不做。上述原因字符串是板端约定，TSL 本身允许长度最多 100 的字符串而未列出枚举。
+
+## #65 音频控制与本地扩展（0.2.0）
+
+音频正式合同为 [WebRTC 实时控制协议第 9 节](https://github.com/cubeeAi/AiBot/blob/d0f2f42be8013f5e2a90e131f322b72e4aedba25/doc/接入/设备/WebRTC实时控制协议.md#9-ipc-直播听音与对讲)，定稿 9b5e2dde；已复核 d0f2f42b 的 9.1～9.5 未变化。topic 为 cubee.voice.control.v1，可靠定向传输、完整 JSON 最多 1024 UTF-8 字节。仅接受当前 viewer:{十进制 userId}:{sessionId} 的 audio.state.get、audio.mic.set、audio.talk.set，回复来自 device:{deviceId}；不接受 AI 退出、持久属性写入或新发话授权类型。
+
+新观看 listenEnabled/talkEnabled 均为 false。state.get 只发现完整实现能力，不打开 AI/AO。实际 C 音频执行器支持双向时上报 FULL_DUPLEX，当前 aec=false。mic 开启只有在真实 AI/Opus 与 LiveKit microphone 轨道首个样本成功后完成；talk 开启核对精确 publication SID、实际 viewer、音频类型和 microphone source，在 AO 与该轨道订阅准备好后回 ready，首个有效 PCM 成功写入 AO 后才发 playing。该状态不代表声学出声或 AEC 通过。
+
+先接纳回 ACCEPTED，再按真实结果回 COMPLETED 或明确失败；两种 ACK 都带实际状态。请求 seq 为正安全整数，设备 ACK/状态共用递增序号；原包重复回原字节。每会话最多 32 条回执、8 个已验证来源、每方向一个可替换待执行目标和 8 个同目标等待者。完成回执至少保留 60 秒，淘汰后仍保留来源水位。最多记住 64 个已使用 SID；达到上限时新开启回 BUSY，停止及状态查询继续处理，新观看重建集合。停止使旧代际先失效，缓存满也执行清理，不能因 BUSY 继续播放；下一次开启必须新 SID。
+
+每个准备动作总窗口至多 5 秒，执行器预留 1.5 秒用于失败清理。客户端仍有自己的总期限，超时只能视作未确认。SDK 的发布响应等待为 10 秒；对不可取消接口只容许一个在途调用，超时后立即禁用本地音轨，迟到结果只撤销发布；原调用退出前新听音准备回 BUSY。信令经公开 WebSocket Dialer 包装为每次写至多 750 ms，证书链和主机名校验保持启用。不修改模块缓存或 SDK 源码。
+
+本地音频使用同一 C 媒体进程、同一私有目录内的 `<videoSocket>.audio`，容量一个连接，socket 0600。沿用 CIPC v1 的 32 字节头，新增类型如下；旧视频 socket 和原类型 1/4 不变，2/3 保留且不启用。必须同一次 MAIN 更新两个程序，不把新类型发给旧媒体端点。
+
+| kind | 载荷与边界 |
+| --- | --- |
+| 5 控制 | 12 字节：requestId u32、generation u32、op u8（0 查询、1 mic、2 talk）、enabled u8、reserved u16=0；小端；头部时间、维度、flags 全零 |
+| 6 状态 | 16 字节：requestId u32、generation u32、op、enabled、capabilityBits、event、code i32；能力位 listen=1/talk=2/full=4；event=0 回复/1 首写/2 错误；事件 requestId=0 |
+| 7 上行 | generation u32 + 一个完整标准 Opus 包；实际 AI 16 kHz、单声道、signed16、320 点/20 ms；头部为 SDK 采集微秒和 20000 us 时长 |
+| 8 下行 | generation u32 + 一个完整标准 Opus 包；允许 2.5～120 ms，标准解码器输出 16 kHz 单声道；AO 以本机单调时钟和 320 点分帧 |
+
+代际标签只存在于本地 IPC，送 RTP 前剥除；Opus RTP 时钟固定 48000 Hz，SDP opus/48000/2 不表示强制双声道。上下行编码包各最多 65536 字节，另加 4 字节标签。上行三包（60 ms）；下行四包（最坏 480 ms）满时丢旧；RTP 重排八包、空洞最多等 60 ms，无积压时阻塞读取，停止主动唤醒。AO 五个 20 ms 驱动帧，单次写等待 40 ms，120 ms 包最多六次写。上述是容量/预算，实际端到端延迟未测量。
+
+writeProperty(microphoneEnabled) 接通独立全局许可。false 取消采集准备和发布，不禁止手机到扬声器；true 只允许新的听音请求，不恢复旧意图。新建/旧日志缺字段时许可缺省 true，但没有 viewer 开启不开始采音。日志升级到 schemaVersion=3，兼容读 1/2，并保留原命令水位和缓存保护。0.1.1 不能读新版日志；回退应用必须配套恢复升级前日志，部署前保存原始备份。没有录像实现，不伪造录像音频控制成功。
+
+观看结束、viewer 离开、指定轨道卸载或解除静音后再次静音，会收口相应资源；RTP 停顿/DTX 不判断离线。MQTT/LiveKit 故障、重连或 cameraEnabled=false 沿原观看取消路径回收。新观看新 sessionId，不恢复旧听音/发话。音频错误保留真实 error/errorCode，默认保留视频。实现与实际验证范围见 [实施记录](audio-implementation-20261117.md)。
+
+部署补充：0.2.0 已在不重启板卡的条件下上线并续开挂测；手机 Web 发话时真实 AI/AO 同时运行、退出后释放已观测。声学听感/AEC 与未执行的异常场景仍待验收，具体数据见实施记录。
+
+## 本地录像接口（2026-11-17，0.3.0）
+
+Process.Acquire(ctx, Viewer/Recorder) 为固定角色取得一次本地采集引用；每角色容量为一，返回 Lease 及只读完整 AU 队列。Lease.Release(ctx) 摘除自己的队列，仅最后一个引用停止媒体进程；清理使用独立预算。Process.Stop(ctx) 用于全局关闭和故障，撤销所有旧引用，旧引用不能影响后来启动的进程。Start/Subscribe/Stop 保留用于独占诊断，不应与正式共享引用混用。
+
+Viewer 一帧、Recorder 四帧，每帧最多 512 KiB；Recorder 最多保留 2 MiB，并由录像工作者拒绝超过 500 ms 的陈旧输入。共享载荷由 Go 持有并且只能读取。队列溢出时清空本角色旧帧、等待含 SPS/PPS 的新 IDR，关键帧请求有既有限速。完整 AU 读取期限为两秒，失败取消当前源并清空队列；不让失效采集无限保留旧帧。没有在分发路径执行磁盘、网络或用户回调。
+
+独立 cubee-storage-probe 只读验证显式块设备、独立挂载点、录像子目录、身份和容量；失败不创建或改写任何目录。其快照不代替录像器逐次写入保护。以上接口已随 0.3.0 部署，全时视频写入、循环覆盖及本地查询/定位实板通过；没有增加 MQTT 或客户端远程回放能力。录像控制和音频许可仍需依据正式合同实施。
+
+## 全时/事件录像与回看（设计提案）
+
+用户确认全时和事件是互斥单选模式；一个录像器先提交旧模式片段，再进入新模式，共用 fMP4、片段索引和读取接口。两模式均采用循环覆盖，按实际录像开始时间清理最早已完成片段及关联索引，不永久保留事件文件。事件模式使用有界预录/延录及合并，真实检测源单独验收。结构、参考与验证要求见 [录像与回看设计](recording-design-20261117.md)。
+
+固定合同 66ad9641 的 recordingSettings 已有 audioEnabled、clipDurationSec（1～60）、retriggerSec（0～60）、stopWhenInactive；全局 microphoneEnabled 对录像音频同样生效。模式/启停、预录/延录、事件身份与回放授权/查询/seek 需新增正式合同；新增平台合同保持提案；本轮全时录制由显式本地配置启用，既有控制器仍明确拒绝尚无执行器的后端录像配置，不发布新的 MQTT 类型。
+
+## 全时录像部署进展（2026-11-17）
+
+MAIN 0.3.0 已实现共享采集消费者、H.264 fMP4 写入、持久时间索引、本地分页/定位、最旧已完成文件循环回收和提交边界恢复，主机竞态、静态检查及 ARM 构建通过；已部署 0.3.0，真实 TF 全时写入、小配额最旧回收、时间定位及完整/分片解码均通过，正常参数持续录像。旧配置不自动开启录像，事件模式/AAC/远程回放没有伪支持。配置、内存/目录预算、故障与平台合同边界见 [实施记录](recording-implementation-20261117.md)。
+
+## 本轮属性与全时录像候选
+
+本节描述新增源码，尚未安装到板端。旧 0.3.0 的实测继续按原记录解释，不能代替新增音轨、OSD 和 COS 实传验收。
+
+- 普通属性与完整版本分开发送。连接后普通首包随机等待 0～60 秒，全量间隔采用 getConfig 基准的 80%～120%；实际变化立即按顶层增量发送，不重置全量定时器。versionInfo 在启动/重连时独立用 QoS 1 完整上报，不随每个普通周期重复。
+- 普通快照包含 cameraEnabled、microphoneEnabled、完整 recordingSettings、真实 storageInfo，以及能够确认的 timeZone/timeFormat。未实现的 PIR、检测、通知、功耗和夜视不填模拟值。
+- timeZone 为可读写 IANA 名称，未配置时默认 Asia/Shanghai；启动在实际应用并保存后上报，已有明确地区选择保持。固件携带固定时区数据，真实替换系统 TZif 并持久化属性后回 DONE；OSD 使用该规则，录像 UTC 时间与历史画面不变。timeFormat 的 12h 必须显示 AM/PM，SDK 实际更新成功才能完成；媒体未运行时不会为了设置显示而绕过许可启动摄像头。
+- nightVisionMode 仅保留 infrared/off，移除 color。用户已确认当前模组没有安装红外外设，仅预留 GPIO 扩展口；本期不实现夜视，两个模式均返回 UNSUPPORTED，不生成夜视遥测。后续外设、板级映射与切换验收单独处理。
+- recordingSettings 八字段必填并整体替换。启用仅支持 continuous；全时保存但忽略四个事件参数，事件模式启用拒绝。首次无许可保持关闭，既有显式本地全时许可可以迁移。实际启动须等到非空录像分片已提交，不能只登记后台任务就回 DONE。正常配置切换先结束旧文件，再交接原存储对象和排他锁；重启、介质变化或故障仍走正常恢复，失败候选未退出时不另起写入器。
+- 同一 C AI 将真实 PCM 供给 Opus 与 AAC-LC。录像 AAC 为 16kHz 单声道、1024 点、标准 ADTS；Go 去除公开 ADTS 头后封装 fMP4，不重编码。microphoneEnabled 约束全部采音，audioEnabled 只控制录像音轨。观看退出保留录像采音引用；AEC 仍未实现。
+
+### 本地协议扩展与持久格式
+
+CIPC 音频端点新增 kind=9（四字节代际 + 标准 ADTS）、op=3（录像采音），能力 bit3 表示 AAC 录像接口。旧 bit0/1/2 和 Opus 格式保留，新 Go 对没有 bit3 的媒体服务明确拒绝录音轨。新功能需要匹配 MAIN/C 媒体产物，不能混装后宣称可用。
+
+设备控制使用同目录 `.control` Unix stream，权限 0600。请求为 `CCP1`、一字节操作、三字节零保留、四字节小端长度及最多 32 字节载荷；响应为四字节有符号错误码、四字节长度和最多 512 KiB 数据。操作 1 更新/清除时间 OSD，操作 2 抓取 320×180 JPEG，操作 3 的红外硬件当前未实现。JPEG 前八字节是原始采集 PTS，仅作本地校验，不上传此前缀。
+
+录像索引写出 schema 2，兼容读取原 schema 1。新增独立 recordingId、实际 AAC 标记和冻结事件；旧视频历史不自动伪造平台身份。旧应用不能读取新字段，回退须按实际产物与状态格式制定方案。
+
+### 录像与缩略图上行
+
+每个完成全时段上报 recordingIndexed，detections=[]，来源仅 local/sd0。覆盖从实际分片生成，每包至多 32 个区间和 16 KiB JSON；分包身份、原时间和字节冻结。独立 TF `.event` 发件箱在视频淘汰后仍保留未确认业务事实，上限 16384 条/64 MiB；满时拒绝新关键提交，保留旧项，不无限缓存或覆盖未确认事实。PUBACK 后才推进持久进度。
+
+缩略图只在段内真实抓取，上传前核对 PTS 属于该完成段的实际覆盖。申请使用 req/resp 的 getMediaUploadUrl；[请求 Schema](../configs/products/getMediaUploadUrl.request.schema.json)将五个 payload 字段列为必填。图片按 HTTPS PUT 原始字节直传，成功后冻结 mediaUploadCompleted；失败省略 mediaRef/ranges。预留 mediaRef 不当作已生效 thumbnailRef，签名 URL 不写入属性、索引、缓存或日志。
+
+`thumbnail_upload.allowed_hosts` 必须显式配置，缺省关闭；只接受最多四个精确 COS 桶域名。用户本轮确认的域名已放入 device.example.json。其他返回域名、HTTP、非标准端口和重定向拒绝。失败最多三次有界尝试，过期重申用新 reqId，不给原请求续期。
+
+本轮属性/录像适配不实现事件录像、检测、夜视、云视频或循环覆盖后的平台可用性同步。工作区另有独立回放变更，其实现与验证按对应任务记录，不并入本轮交付声明。
+
+## 全时录像回放候选
+
+独立回放建会使用 startPlayback / startPlaybackSession / stopPlayback，实际播放控制走 cubee.ipc.playback.v1；设备与直播共用观看槽，不取得现场采集引用。复用 recordingId 与真实 ranges，支持无声一倍速播放、暂停、IDR 拖动和恢复。实现、取消与循环覆盖约束、完整协议入口及平台配套边界见 [设备端全时回放](playback.md)。代码接入和构建通过不等于客户端实板播放已验收。

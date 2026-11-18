@@ -1,0 +1,66 @@
+// 回放映射只缓存身份，不能把目录或媒体描述符跨暂停保留。
+// 本文件验证快速定位路径仍会发现实际删除，不靠缓存冒充资源存在。
+package recording
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// noPlaybackEnumeration 只在测试中禁止再次扫描目录。
+// 它仍把文件打开交给真实临时目录，不能伪造索引或样本。
+// 产品代码不能通过配置选择该替身。
+// 第二次打开如果退回全目录查找，测试会明确失败。
+type noPlaybackEnumeration struct{ directory }
+
+// Names 模拟不允许重复枚举，真实可用性核验仍由 Open 完成。
+// 失败不是合法空目录，防止扫描路径无声绕开该断言。
+func (d noPlaybackEnumeration) Names(func(string) error) error {
+	return errors.New("unexpected repeated recording directory scan")
+}
+
+// TestPlaybackSourceReusesIdentityWithoutKeepingMedia 验证同片拖动不重复扫描。
+// 首次打开来自真实 Engine 生成的完整录像与业务身份。
+// 暂停用 Close 释放实际目录，缓存只留下两条身份字符串。
+// 第二次允许读取正式 idx，但禁止重新枚举整卡。
+// 目标时间仍由读取器重新校验，并定位到当前合法 IDR。
+// 随后删除 idx，第三次打开必须报告不存在。
+// 缓存命中不能跳过存在性、摘要、范围或初始化验证。
+// 没有挂载、格式化或用户媒体参与测试。
+func TestPlaybackSourceReusesIdentityWithoutKeepingMedia(t *testing.T) {
+	path, index, start := playbackFixture(t)
+	ctx := context.Background()
+	source := &PlaybackSource{open: func() (directory, error) { return newTestDirectory(t, path), nil }}
+	first, err := source.Open(ctx, index.RecordingID, start, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// 禁止扫描但保留真实读取，明确区分寻址缓存与媒体保留。
+	// 若只是复用已打开 Reader，这里的再次 Close 与删除断言会暴露问题。
+	source.open = func() (directory, error) { return noPlaybackEnumeration{newTestDirectory(t, path)}, nil }
+	second, err := source.Open(ctx, index.RecordingID, start.Add(1500*time.Millisecond), time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !second.Info().Position.Equal(start.Add(time.Second)) {
+		t.Fatal("cached identity changed seek semantics")
+	}
+	if err = second.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// 缓存不能授权跳过循环删除事实，即使物理媒体还未删也不能再开。
+	// idx 不存在与普通读取错误分别报告，不将其当作可播空文件。
+	if err = os.Remove(filepath.Join(path, index.ID+".idx")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = source.Open(ctx, index.RecordingID, start, time.Time{}); PlaybackCode(err) != "RECORDING_NOT_FOUND" {
+		t.Fatalf("cached identity revived deleted recording: %v", err)
+	}
+}
