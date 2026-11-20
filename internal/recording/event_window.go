@@ -62,6 +62,31 @@ func (t *detectionTimeline) nextHit(pts uint64) (eventHit, bool) {
 	return hit, true
 }
 
+// releaseEventFacts 释放已冻结事件的历史标记。纯检测窗口也走这里，
+// 即使没有首个 IDR、没有媒体检查点，也不会耗尽检测器的待写队列。
+func (t *detectionTimeline) releaseEventFacts(before uint64) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	full := len(t.facts) >= 256
+	keep := t.facts[:0]
+	for _, m := range t.facts {
+		if m.Last >= before {
+			keep = append(keep, m)
+		}
+	}
+	clear(t.facts[len(keep):])
+	t.facts = keep
+	if full && len(keep) < 256 {
+		select {
+		case t.room <- struct{}{}:
+		default:
+		}
+	}
+}
+
 // armed 让关闭分析的配置可正常待命，有检测许可时须等真实有效观察。
 // 包括零目标的正常画面，启动属性事务无需等待现场出现目标。
 func (t *detectionTimeline) armed() bool {
@@ -214,7 +239,7 @@ func (e *Engine) eventEnding(pts uint64) bool {
 
 // advanceEvent 在处理下一帧前消费观察。同一窗口内的多次命中只延长一次录制。
 // 空闲期间的帧不会创建文件；结束后必须从下一 IDR 建立新的参考链。
-func (e *Engine) advanceEvent(pts uint64, key bool) error {
+func (e *Engine) advanceEvent(pts uint64, observedUTC int64, key bool) error {
 	w := e.event
 	for {
 		h, ok := e.store.detector.nextHit(pts)
@@ -226,6 +251,17 @@ func (e *Engine) advanceEvent(pts uint64, key bool) error {
 		}
 		if h.pts > w.deadline && e.eventEnding(h.pts) {
 			if err := e.endWindow(h.pts); err != nil {
+				return err
+			}
+		}
+		if !w.started {
+			// 逻辑触发可能早于首个可播 IDR。先保存真实检测时刻，再回填预录媒体。
+			// 首个 IDR 尚未来到时，借本帧的接收 UTC 建立局部映射；时间差可为负。
+			utc := observedUTC + (int64(h.pts) - int64(pts))
+			if e.anchored {
+				utc = e.anchorUTC + (int64(h.pts) - int64(e.anchorPTS))
+			}
+			if _, err := e.store.BeginEventAt(h.pts, utc); err != nil {
 				return err
 			}
 		}
@@ -270,11 +306,12 @@ func (e *Engine) finishBoundary(reason string) error {
 		return e.store.Finish(reason)
 	}
 	w := e.event
-	if w.started {
+	if w.active {
 		if err := e.store.EndEvent(reason); err != nil {
 			return err
 		}
 	}
+	e.store.detector.releaseEventFacts(e.last.TimestampUS)
 	*w = eventWindow{policy: w.policy, floor: max(w.floor, e.last.TimestampUS)}
 	return nil
 }

@@ -236,7 +236,7 @@ func (e *Engine) Push(frame media.Frame) error {
 	e.last = frame
 	e.last.Payload = nil
 	if e.event != nil {
-		if err = e.advanceEvent(frame.TimestampUS, key); err != nil {
+		if err = e.advanceEvent(frame.TimestampUS, observed.UnixMicro(), key); err != nil {
 			return err
 		}
 	}

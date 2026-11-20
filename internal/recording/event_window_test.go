@@ -3,7 +3,9 @@ package recording
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -121,6 +123,23 @@ func TestEventZeroPreAndSegmentEnd(t *testing.T) {
 	if err != nil || keys == 0 || idx.CaptureStartUS != 2_000_000 || idx.EndUTCUS-idx.StartUTCUS != 3_000_000 {
 		t.Fatalf("unexpected IDR/segment boundary: start=%d duration=%d requests=%d err=%v", idx.CaptureStartUS, idx.EndUTCUS-idx.StartUTCUS, keys, err)
 	}
+	// 瞬时移动先于 IDR，须保留真实的检测时间与身份；可回放范围单独从 IDR 开始。
+	dir := newTestDirectory(t, path)
+	defer dir.Close()
+	reports := eventFiles(t, path, "*.event")
+	if len(reports) != 1 {
+		t.Fatal("missing event outbox", reports)
+	}
+	id := filepath.Base(reports[0])
+	frozen, err := readReport(dir, strings.TrimSuffix(id, ".event"))
+	requireEventOK(t, err)
+	var msg indexEvent
+	requireEventOK(t, json.Unmarshal(frozen.Packets[0], &msg))
+	p := msg.Params
+	hitUTC := utcMillis(now.UnixMicro() + 700000)
+	if p.Start != hitUTC || len(p.Detections) != 1 || p.Detections[0].Start != hitUTC || p.Detections[0].Target != "motion" || len(p.Media) != 1 || len(p.Media[0].Ranges) != 1 || p.Media[0].Ranges[0].Start != utcMillis(now.UnixMicro()+1000000) {
+		t.Fatal("logical trigger was lost or precedes playable media incorrectly", p)
+	}
 }
 
 // TestEventPreRollBudget 使用大 GOP 检查整组淘汰，独立核对时间和数量上限。
@@ -206,5 +225,38 @@ func TestEventReconfigureRetainsHistory(t *testing.T) {
 	event, err := readIndexFile(filepath.Join(path, eventFile+".idx"))
 	if err != nil || !event.Complete || event.Mode != "events" {
 		t.Fatal(event.ID, err)
+	}
+}
+
+// TestEventBeforeFirstKeyFrame 输入只有 P 帧时能保存已确认的移动事实。
+// 平台可以显示这次检测，但不能为缺少合法解码起点的媒体生成播放范围。
+func TestEventBeforeFirstKeyFrame(t *testing.T) {
+	path := t.TempDir()
+	s := eventStore(t, path, new(Catalog))
+	s.detector = newTimeline(DetectionConfig{Enabled: true})
+	s.detector.signals = &eventSignals{}
+	e := NewEngine(s, nil)
+	now := time.Now()
+	for n := 0; n < 6; n++ {
+		pts := uint64(1_000_000 + n*100000)
+		if n == 2 || n == 4 {
+			s.detector.observe(pts, []detectBox{{target: 4}})
+		}
+		requireEventOK(t, e.Push(engineFrame(now, pts, uint64(n+1), false)))
+	}
+	requireEventOK(t, e.Close())
+	names := eventFiles(t, path, "*.event")
+	if len(names) != 1 || len(eventFiles(t, path, "*.mp4")) != 0 {
+		t.Fatal("incorrect detection-only output", names)
+	}
+	dir := newTestDirectory(t, path)
+	defer dir.Close()
+	frozen, err := readReport(dir, strings.TrimSuffix(filepath.Base(names[0]), ".event"))
+	requireEventOK(t, err)
+	var msg indexEvent
+	requireEventOK(t, json.Unmarshal(frozen.Packets[0], &msg))
+	p := msg.Params
+	if len(p.Media) != 0 || len(p.Detections) != 1 || p.Detections[0].Start != utcMillis(now.UnixMicro()+200000) || p.Detections[0].End != utcMillis(now.UnixMicro()+400000) {
+		t.Fatal("wrong detection-only facts", p)
 	}
 }
