@@ -65,6 +65,8 @@ type Options struct {
 	AutoMount *storage.MountIdentity
 	// Mode 不能同时取两个值，也不接受未约定的第三种模式。
 	Mode string
+	// Event 保存已经通过协议范围校验的预录、延录和窗口结束条件。
+	Event EventOptions
 	// SegmentSeconds 为目标文件长度，切分发生在完整 GOP 边界。
 	SegmentSeconds int
 	// MaxBytes 为应用配额；零表示采用文件系统容量的 UsagePercent。
@@ -79,7 +81,7 @@ type Options struct {
 }
 
 // Validate 在访问文件或硬件前核对全部预算和模式。
-// 事件模式未实现时明确失败，不能静默执行全时录像。
+// 两种模式共用存储限额，无效模式在取得采集引用前失败。
 func (o Options) Validate() error {
 	if err := o.Detection.validate(); err != nil {
 		return err
@@ -92,8 +94,11 @@ func (o Options) Validate() error {
 			return err
 		}
 	}
-	if o.Mode != "continuous" {
-		return errors.New("only continuous recording is implemented; modes are mutually exclusive")
+	if o.Mode != "continuous" && o.Mode != "events" {
+		return errors.New("invalid recording mode")
+	}
+	if !o.Event.valid() {
+		return errors.New("invalid event recording window settings")
 	}
 	if o.SegmentSeconds < 1 || o.SegmentSeconds > MaxSegmentSeconds {
 		return errors.New("recording segment seconds must be within 1..900")

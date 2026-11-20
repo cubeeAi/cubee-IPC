@@ -22,8 +22,8 @@
 // 摄像头和麦克风操作也要遵守该互斥边界。
 // 时区只使用合法 IANA 名称，不接受固定偏移或路径。
 // 本地时间显示改变不能修改录像 UTC 索引与历史画面。
-// 全时模式保留事件参数但不执行预录、延录或检测。
-// 启用事件录像必须明确拒绝，不能静默改成全时录像。
+// 全时模式保留事件参数，检测只添加标记，不控制全时写入。
+// 两种互斥模式都需在执行器准备成功后发布。
 // 新录像策略失败后只恢复仍有效的旧许可。
 // 全局关闭与设备根退出优先于配置失败回滚。
 // 夜视硬件未核实，合法枚举也不能仅靠保存配置回 DONE。
@@ -299,9 +299,6 @@ func (l *liveCoordinator) extendedProperty(ctx context.Context, client mqtt.Clie
 		if err != nil {
 			return l.final(ctx, client, e, "", false, "BAD_PAYLOAD")
 		}
-		if settings.Enabled && settings.Mode != "continuous" {
-			return l.final(ctx, client, e, "", false, "UNSUPPORTED")
-		}
 		next.Recording = settings
 	case "timeFormat":
 		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &next.TimeFormat) != nil || (next.TimeFormat != "12h" && next.TimeFormat != "24h") {
@@ -471,31 +468,42 @@ func (l *liveCoordinator) nightProperty(ctx context.Context, client mqtt.Client,
 	return l.final(ctx, client, e, "", false, "UNSUPPORTED")
 }
 
+// recordingOptions 在开机恢复、麦克风许可变更及 MQTT 切换时构造同一完整策略。
+// 本机决定介质与配额，录像模式和窗口取持久属性，音轨还须经过全局隐私许可。
+func (l *liveCoordinator) recordingOptions(settings recording.Settings) (recording.Options, error) {
+	local := l.recordingConfig
+	local.Enabled = settings.Enabled
+	local.Mode = settings.Mode
+	local.SegmentSeconds = settings.ClipDurationSec
+	options, err := local.Options(l.recordingRoot)
+	if err != nil {
+		return options, err
+	}
+	options.Event = settings.EventOptions()
+	options.Audio = settings.AudioEnabled && l.microphone.Load()
+	options.OpenAudio = l.sharedAudio.Open
+	options.OnRecording = l.queueCover
+	options.Catalog = &l.catalog
+	return options, nil
+}
+
 // applyRecording 先收口旧写入器，再按完整策略准备唯一新写入器。
 // 失败保持旧策略；隐私关闭不会因为存储故障重新开启采集。
 // 用户策略与存储配额继续分别建模。
 // 实际音轨是录像意图和麦克风总许可的交集。
 // 旧写入器退出后才允许建立新写入器。
 // 关闭策略即使保留旧对象也不允许继续持有采集引用。
-// 候选启动必须等到真实非空持久分片。
+// 全时模式等待首个非空持久分片；事件模式等待可采集、可检测的待命状态。
 // 只创建后台任务不能作为就绪条件。
 // 失败后恢复的只能是此前仍有效的旧意图。
 // 根退出优先于恢复旧录像。
 // 原子指针只发布已完成准备的候选对象。
 // 缺卡或初始化错误不会保存成成功的新策略。
 func (l *liveCoordinator) applyRecording(ctx context.Context, settings recording.Settings, detection recording.DetectionSettings, cameraAllowed bool) error {
-	local := l.recordingConfig
-	local.Enabled = settings.Enabled
-	local.Mode = "continuous"
-	local.SegmentSeconds = settings.ClipDurationSec
-	options, err := local.Options(l.recordingRoot)
+	options, err := l.recordingOptions(settings)
 	if err != nil {
 		return err
 	}
-	options.Audio = settings.AudioEnabled && l.microphone.Load()
-	options.OpenAudio = l.sharedAudio.Open
-	options.OnRecording = l.queueCover
-	options.Catalog = &l.catalog
 	// options 保留本地不变的介质和配额，只从正式策略选择片长与实际音轨。
 	// 新策略不会修改旧对象参数，因此故障时可以恢复原持久许可。
 	// Pause 完成文件后转交同一存储，下一段会建立新的业务身份和初始化。

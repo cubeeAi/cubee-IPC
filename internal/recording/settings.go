@@ -1,5 +1,5 @@
 // 平台策略与本地存储预算分别建模；未授权时始终关闭录像。
-// 全时模式保存完整事件参数，但不执行尚未实现的事件逻辑。
+// 事件窗口参数仅在 events 模式执行，模式切换保留完整对象。
 package recording
 
 import (
@@ -20,22 +20,18 @@ type Settings struct {
 	AudioEnabled bool `json:"audioEnabled"`
 	// ClipDurationSec 是物理文件目标，边界对齐关键帧。
 	ClipDurationSec int `json:"clipDurationSec"`
-	// 事件参数在全时模式下仅保留，不影响持续采集。
-	// PreRecordSec 保留平台整体替换值，本期不建立预录内存池。
-	// 不因收到非零值就开启事件采集，模式支持由执行器另行判定。
+	// PreRecordSec 限制触发前可用的压缩关键帧历史，实际长度还受字节上限约束。
 	PreRecordSec int `json:"preRecordSec"`
-	// PostRecordSec 不影响全时片长；全时只使用 ClipDurationSec。
-	// 保存这些字段是协议完整替换语义，不构成事件录像能力声明。
+	// PostRecordSec 是最后有效活动后的延录目标。
 	PostRecordSec int `json:"postRecordSec"`
-	// RetriggerSec 与检测触发源相关，本期没有计时器或隐藏检测器执行它。
-	// 模式切换若请求启用 events，返回明确不支持而非沿用 continuous。
+	// RetriggerSec 控制同源重复触发，独立事件仍须接纳。
 	RetriggerSec int `json:"retriggerSec"`
 	// StopWhenInactive 不控制全时录像。
 	StopWhenInactive bool `json:"stopWhenInactive"`
 }
 
 // DefaultSettings 为无旧许可的设备建立安全关闭策略。
-// 关闭状态保留 events 不代表支持启用事件录像。
+// 安装或升级不自动授予录像许可。
 func DefaultSettings() Settings {
 	return Settings{Mode: "events", ClipDurationSec: DefaultSegmentSeconds}
 }
@@ -44,8 +40,7 @@ func DefaultSettings() Settings {
 // 不能静默截短数值或把未知模式替换为全时模式。
 func (s Settings) Validate() error {
 	if (s.Mode != "events" && s.Mode != "continuous") || s.ClipDurationSec < 1 || s.ClipDurationSec > MaxSegmentSeconds ||
-		s.PreRecordSec < 0 || s.PreRecordSec > 60 || s.PostRecordSec < 0 || s.PostRecordSec > 60 ||
-		s.RetriggerSec < 0 || s.RetriggerSec > 60 {
+		!s.EventOptions().valid() {
 		return errors.New("recordingSettings outside protocol bounds")
 	}
 	return nil

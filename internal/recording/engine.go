@@ -1,5 +1,5 @@
 // Engine 接收完整 Annex B AU，复用硬编码载荷，不进行视频解码或编码。
-// 一个 Engine 只执行 continuous，事件模式尚未接入实际检测源。
+// 模式在本次工作者寿命内固定；事件模式仅在已确认的检测窗口内提交。
 // 时间轴的一个映射代际可以包含多个正常轮转文件。
 // 正常切段不重设 UTC 锚点，避免磁盘调度抖动在文件交界处累积漂移。
 // 接收墙上时钟相对 PTS 跳变超过两秒时结束当前文件并重建映射。
@@ -25,6 +25,8 @@ import (
 // Engine 由录像工作者串行调用，队列与硬件所有权仍归媒体管理器。
 // 未提交 GOP 的总字节、帧数和时间都有限制，溢出后从新 IDR 恢复。
 type Engine struct {
+	// event 仅由录像线程访问，连续录像不分配待命缓冲。
+	event *eventWindow
 	// 音频缓冲只由录像工作者使用，配置在初始化块中固定为本代事实。
 	audioSamples []audioSample
 	audioLast    uint64
@@ -60,7 +62,11 @@ type Engine struct {
 // NewEngine 不取得硬件，调用者必须已持有唯一 Recorder 引用。
 // requestKeyframe 只投递有界请求，不能在该回调中操作 SDK。
 func NewEngine(store *Store, requestKeyframe func()) *Engine {
-	return &Engine{store: store, requestKeyframe: requestKeyframe, waiting: true}
+	e := &Engine{store: store, requestKeyframe: requestKeyframe, waiting: true}
+	if store != nil && store.options.Mode == "events" {
+		e.event = &eventWindow{policy: store.options.Event}
+	}
+	return e
 }
 
 // waitForKey 清空本工作者未提交的 GOP 并要求新的解码恢复点。
@@ -106,7 +112,15 @@ func (e *Engine) flush() error {
 			return err
 		}
 	}
-	err = e.store.writeAV(e.init, e.firstPTS, utc, e.samples, audio, firstAudio)
+	if e.event == nil {
+		err = e.store.writeAV(e.init, e.firstPTS, utc, e.samples, audio, firstAudio)
+	} else {
+		group := eventGOP{e.init, e.firstPTS, utc, e.samples, audio, firstAudio, e.bytes}
+		for _, sample := range audio {
+			group.bytes += len(sample.Payload)
+		}
+		err = e.event.accept(e.store, group)
+	}
 	e.samples = nil
 	e.bytes = 0
 	return err
@@ -142,7 +156,7 @@ func (e *Engine) Push(frame media.Frame) error {
 		if err = e.flush(); err != nil {
 			return err
 		}
-		if err = e.store.Finish("stale_input"); err != nil {
+		if err = e.finishBoundary("stale_input"); err != nil {
 			return err
 		}
 		e.waitForKey()
@@ -192,13 +206,23 @@ func (e *Engine) Push(frame media.Frame) error {
 		if clockChanged {
 			reason = "clock_change"
 		}
-		if err = e.store.Finish(reason); err != nil {
+		if e.event != nil && !clockChanged && frame.TimestampUS > e.last.TimestampUS {
+			// 同一采集时钟内的丢帧只结束物理段；窗口仍有效时继续同一业务身份。
+			e.event.pre, e.event.bytes = nil, 0
+			err = e.store.Finish(reason)
+		} else {
+			err = e.finishBoundary(reason)
+		}
+		if err != nil {
 			return err
 		}
 		e.waitForKey()
 		// 只有真实生产者 PTS 回退才重置检测代际，普通 UTC 校准不会改变 NPU 的时基。
 		if frame.TimestampUS < e.last.TimestampUS {
 			e.store.detector.resetClock()
+			if e.event != nil {
+				e.event.floor = 0
+			}
 		}
 		if clockChanged || frame.TimestampUS < e.anchorPTS {
 			e.anchored = false
@@ -212,6 +236,11 @@ func (e *Engine) Push(frame media.Frame) error {
 	// 保存头部事实，不保存上一帧媒体载荷，避免额外滞留一个大 AU。
 	e.last = frame
 	e.last.Payload = nil
+	if e.event != nil {
+		if err = e.advanceEvent(frame.TimestampUS, key); err != nil {
+			return err
+		}
+	}
 	// 等待状态不积累 P 帧，也不让新采集代际依赖上一次录像的参考图像。
 	// 正常首帧就是 IDR 时可以直接向下建立参数与时间映射。
 	if e.waiting && !key {
@@ -255,8 +284,10 @@ func (e *Engine) Push(frame media.Frame) error {
 		// 参数集副本只在变化时替换，写入 ftyp/moov 的上限固定为 64 KiB。
 		// 第三方封装器仅处理容器，真实编码数据来自唯一 C 服务。
 		if !bytes.Equal(sps, e.sps) || !bytes.Equal(pps, e.pps) {
-			if err = e.store.Finish("codec_change"); err != nil {
-				return err
+			if len(e.init) > 0 {
+				if err = e.finishBoundary("codec_change"); err != nil {
+					return err
+				}
 			}
 			e.sps = append([]byte(nil), sps...)
 			e.pps = append([]byte(nil), pps...)
@@ -279,7 +310,16 @@ func (e *Engine) Push(frame media.Frame) error {
 		}
 		e.firstPTS = frame.TimestampUS // 该值同时定位下个 GOP 首帧以及新索引的采集锚点。
 		utc := e.anchorUTC + int64(frame.TimestampUS-e.anchorPTS)
-		if err = e.beginGOP(frame.TimestampUS, utc); err != nil {
+		// 事件模式不写空文件，也须在报告就绪前确认时间能生成合法的 TF 索引。
+		if e.event != nil && (utc < MinUTCUS || utc > MaxUTCUS) {
+			return errors.New("invalid event recording wall clock")
+		}
+		if e.event == nil {
+			err = e.beginGOP(frame.TimestampUS, utc)
+		} else {
+			err = e.event.beginGOP(e.store, e.init, frame.TimestampUS, utc)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -305,7 +345,7 @@ func (e *Engine) Push(frame media.Frame) error {
 		if err = e.flush(); err != nil {
 			return err
 		}
-		if err = e.store.Finish("gop_budget"); err != nil {
+		if err = e.finishBoundary("gop_budget"); err != nil {
 			return err
 		}
 		e.waitForKey()
@@ -362,7 +402,7 @@ func (e *Engine) Finish(reason string) error {
 	if err := e.finishSamples(); err != nil {
 		return err
 	}
-	return e.store.Finish(reason)
+	return e.finishBoundary(reason)
 }
 
 // finishSamples 只由唯一录像工作者调用，不能与 Push 并发。

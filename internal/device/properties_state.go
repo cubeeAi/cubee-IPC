@@ -166,7 +166,7 @@ func atomicPropertyFile(path string, data []byte, mode os.FileMode) error {
 // 版本字段与完整录像对象均必须存在。
 // 录像对象继续使用正式八字段校验器。
 // 未知结构字段使恢复明确失败。
-// 已开启但未实现的事件模式不能静默切到全时。
+// 保存的模式在重启后重新取得对应的录像或待命状态。
 // 持久时区须在当前归档中仍合法。
 // 历史显示枚举也要经过范围检查。
 // 返回状态在交给工作者之前由主循环持有。
@@ -184,7 +184,7 @@ func loadProperties(path string, cfg config.Config) (propertyState, error) {
 				return state, e
 			}
 			state.Recording.Enabled = true
-			state.Recording.Mode = "continuous"
+			state.Recording.Mode = options.Mode
 			state.Recording.ClipDurationSec = options.SegmentSeconds
 		}
 		return state, nil
@@ -219,9 +219,6 @@ func loadProperties(path string, cfg config.Config) (propertyState, error) {
 	}
 	if state.SchemaVersion != 1 {
 		return state, errors.New("unsupported property state version")
-	}
-	if state.Recording.Enabled && state.Recording.Mode != "continuous" {
-		return state, errors.New("persisted recording mode not implemented")
 	}
 	if err = state.Recording.Validate(); err != nil {
 		return state, err

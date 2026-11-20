@@ -49,7 +49,7 @@ func TestSettingsContract(t *testing.T) {
 	// 协议上限只代表合法输入，执行器仍须独立判定能力。
 	// 九百零一秒必须拒绝，不能静默裁剪为十五分钟。
 	// 时间下限仍为一秒，零不能借默认值绕过完整策略校验。
-	// 预录、延录和重触发参数仍保持原来的六十秒独立限制。
+	// 预录、延录最多六十秒，同源重复触发间隔按当前平台合同最多三百六十秒。
 	// 提高单段目标上限不允许这三个事件字段随之扩大。
 	// 默认片长改变也不自动授予 enabled 或音频采集许可。
 	for _, duration := range []int{0, 901} {
@@ -65,6 +65,15 @@ func TestSettingsContract(t *testing.T) {
 	data, _ = json.Marshal(good)
 	if _, err := ParseSettings(data); err != nil {
 		t.Fatal("fifteen-minute strategy rejected", err)
+	}
+	// 读取与属性回报保持原值，老固件的六十秒边界不再误拒新版客户端。
+	for _, seconds := range []int{60, 61, 360, 361} {
+		good.RetriggerSec = seconds
+		data, _ = json.Marshal(good)
+		got, err := ParseSettings(data)
+		if (err == nil) != (seconds <= 360) || (err == nil && got.RetriggerSec != seconds) {
+			t.Fatal(seconds, got, err)
+		}
 	}
 	defaults := DefaultSettings()
 	if defaults.Enabled || defaults.AudioEnabled || defaults.Mode != "events" || defaults.ClipDurationSec != 600 {

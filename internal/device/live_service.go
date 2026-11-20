@@ -277,18 +277,10 @@ func newLiveCoordinator(ctx context.Context, cfg config.Config) (*liveCoordinato
 		}
 	}
 	if live.properties.Recording.Enabled {
-		local := live.recordingConfig
-		local.Enabled = true
-		local.Mode = "continuous"
-		local.SegmentSeconds = live.properties.Recording.ClipDurationSec
-		options, err := local.Options(cfg.Storage.RecordingRoot)
+		options, err := live.recordingOptions(live.properties.Recording)
 		if err != nil {
 			return nil, err
 		}
-		options.Audio = live.properties.Recording.AudioEnabled && live.microphone.Load()
-		options.OpenAudio = live.sharedAudio.Open
-		options.OnRecording = live.queueCover
-		options.Catalog = &live.catalog
 		runner, makeErr := recording.NewRunner(ctx, camera, options)
 		err = makeErr
 		live.recording.Store(runner)
