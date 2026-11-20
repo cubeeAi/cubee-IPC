@@ -254,6 +254,15 @@ func (e *Engine) endWindow(pts uint64) error {
 	return nil
 }
 
+// cutMedia 截断物理参考链和旧预录。相同采集时基内的编码换代或丢帧
+// 可以保留活动事件身份，后续文件从新的 IDR 开始并单独报告实际覆盖。
+func (e *Engine) cutMedia(reason string) error {
+	if e.event != nil {
+		e.event.pre, e.event.bytes = nil, 0
+	}
+	return e.store.Finish(reason)
+}
+
 // finishBoundary 先结束逻辑窗口，再清空仅属于本代的预录引用和触发节拍。
 // 完成空场、换模式及输入断流均不会把未触发的预录内容提交到磁盘。
 func (e *Engine) finishBoundary(reason string) error {

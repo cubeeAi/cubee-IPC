@@ -208,8 +208,7 @@ func (e *Engine) Push(frame media.Frame) error {
 		}
 		if e.event != nil && !clockChanged && frame.TimestampUS > e.last.TimestampUS {
 			// 同一采集时钟内的丢帧只结束物理段；窗口仍有效时继续同一业务身份。
-			e.event.pre, e.event.bytes = nil, 0
-			err = e.store.Finish(reason)
+			err = e.cutMedia(reason)
 		} else {
 			err = e.finishBoundary(reason)
 		}
@@ -285,7 +284,7 @@ func (e *Engine) Push(frame media.Frame) error {
 		// 第三方封装器仅处理容器，真实编码数据来自唯一 C 服务。
 		if !bytes.Equal(sps, e.sps) || !bytes.Equal(pps, e.pps) {
 			if len(e.init) > 0 {
-				if err = e.finishBoundary("codec_change"); err != nil {
+				if err = e.cutMedia("codec_change"); err != nil {
 					return err
 				}
 			}
@@ -345,7 +344,7 @@ func (e *Engine) Push(frame media.Frame) error {
 		if err = e.flush(); err != nil {
 			return err
 		}
-		if err = e.finishBoundary("gop_budget"); err != nil {
+		if err = e.cutMedia("gop_budget"); err != nil {
 			return err
 		}
 		e.waitForKey()
