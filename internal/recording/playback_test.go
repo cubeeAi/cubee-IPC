@@ -299,11 +299,11 @@ func TestPlaybackSyntheticVideoDecodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := newTestDirectory(t, path)
-	var id string
+	var index Index
 	if err = dir.Names(func(name string) error {
 		if strings.HasSuffix(name, ".idx") {
 			i, e := readIndex(dir, strings.TrimSuffix(name, ".idx"))
-			id = i.RecordingID
+			index = i
 			return e
 		}
 		return nil
@@ -311,6 +311,20 @@ func TestPlaybackSyntheticVideoDecodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = dir.Close()
+	for _, mode := range []string{"continuous", "events"} {
+		t.Run(mode, func(t *testing.T) {
+			recordings, id := path, index.RecordingID // 全时对照组读取编码器最初生成的完整文件。
+			if mode == "events" {
+				recordings, id = splitEventFixture(t, path, index) // 事件组通过独立 Store 将四个 GOP 写入四个文件。
+			}
+			checkSyntheticPlayback(t, ffmpeg, recordings, id, start) // 两组都从同一请求时间和同一源画面验证。
+		})
+	}
+}
+
+// checkSyntheticPlayback 对两种存储方式应用相同的逐帧断言与独立解码器。
+func checkSyntheticPlayback(t *testing.T, ffmpeg, path, id string, start time.Time) {
+	t.Helper()
 	// 输入使用索引的稳定业务身份，不能从物理文件顺序挑选最新片。
 	// 恢复开始点与前一 GOP 同一逻辑范围，不跨缺口。
 	// 目录由测试读取器独占，异常退出仍经 defer 关闭。

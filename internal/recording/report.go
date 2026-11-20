@@ -1,6 +1,6 @@
 // 录像报告以可信设备身份与 recordingId 定位，而不是文件路径。
 // 本地文件 ID 只参与描述符相对寻址和循环回收。
-// 每个新文件另取 128 位随机业务身份，重启和校时不复用旧值。
+// 全时段与逻辑事件分别取得 128 位随机业务身份，事件内各物理段共享该值。
 // 全时录像完成段对应一条逻辑记录，不汇总成进行中的长记录。
 // 检测标记来自与本段相交的实测结果；没有命中时编码为空数组。
 // 仅有封面不代表有可播放视频，报告来源只来自已提交分片。
@@ -72,7 +72,7 @@ type indexEvent struct {
 	Params indexParams `json:"params"`
 }
 
-// indexParams 描述一个已完成全时段及其本地来源。
+// indexParams 描述已收口的逻辑录像及其本地来源。
 // Detections 携带本包分配到的检测标记，和媒体覆盖分别分页。
 type indexParams struct {
 	// RecordingID 与物理 ID 分离，分包共享相同逻辑录像身份。
@@ -80,7 +80,7 @@ type indexParams struct {
 	RecordingID string `json:"recordingId"`
 	// Channel 为本板唯一视频通道零，不从 SDK 通道号直接透传。
 	Channel int `json:"channel"`
-	// Mode 当前只能描述已完成 continuous，未接入 events 触发源。
+	// Mode 区分完成的全时段与已收口的逻辑事件窗口。
 	Mode string `json:"mode"`
 	// Start 表示逻辑总起点；可播放覆盖仍必须以 Ranges 为准。
 	Start string `json:"startAt"`
@@ -186,13 +186,22 @@ func buildReportsWithPrecision(index Index, stamp int64, mergeRounding bool) ([]
 		detections := marks[min(lo, len(marks)):min(hi, len(marks))]
 		params := indexParams{index.RecordingID, 0, "continuous", utcMillis(index.StartUTCUS), utcMillis(index.EndUTCUS),
 			part, count, detections, sources}
-		data, err := json.Marshal(indexEvent{"recordingIndexed", fmt.Sprintf("%s:p%d", index.RecordingID, part), "info", stamp, params})
-		if err != nil || len(data) > 16384 {
-			return nil, errors.New("recording report exceeds 16KiB")
+		data, err := marshalReport(params, stamp)
+		if err != nil {
+			return nil, err
 		}
 		packets = append(packets, data)
 	}
 	return packets, nil
+}
+
+// marshalReport 是全时与事件录像共用的协议编码入口，限制完整 UTF-8 信封大小。
+func marshalReport(params indexParams, stamp int64) (json.RawMessage, error) {
+	data, err := json.Marshal(indexEvent{"recordingIndexed", fmt.Sprintf("%s:p%d", params.RecordingID, params.Part), "info", stamp, params})
+	if err != nil || len(data) > 16384 {
+		return nil, errors.New("recording report exceeds 16KiB")
+	}
+	return data, nil
 }
 
 // validateReports 防止磁盘中的原始 JSON 被改成另一种事件或身份。
@@ -425,8 +434,12 @@ func MarkReportSent(options storage.Options, id string, part int) error {
 }
 
 // reportFile 为独立 TF 发件箱条目，冻结的包不随媒体淘汰被覆盖。
-// 单条最多 64KiB，全部条目最多 64MiB/16384 条，满时拒绝新关键提交。
+// 单条最多 256 KiB，全部条目最多 64 MiB/16384 条，满时拒绝新关键提交。
 type reportFile struct {
+	// First 和 Total 仅用于跨多个磁盘条目的事件；单文件与旧卡保持同一 JSON。
+	// 分包信封保存全局编号，而每个 sent 进度只确认当前文件内的包。
+	First       int               `json:"first,omitempty"`
+	Total       int               `json:"total,omitempty"`
 	RecordingID string            `json:"recordingId"`
 	Packets     []json.RawMessage `json:"packets"`
 }
@@ -460,18 +473,26 @@ func readReport(dir directory, id string) (reportFile, error) {
 	if decoder.Decode(&struct{}{}) != io.EOF {
 		return saved, errors.New("recording outbox trailing data")
 	}
-	if !businessID.MatchString(saved.RecordingID) || len(saved.Packets) < 1 || len(saved.Packets) > 16 {
+	count := len(saved.Packets)
+	if !businessID.MatchString(saved.RecordingID) || count < 1 || count > 16 {
 		return saved, errors.New("invalid recording outbox identity")
 	}
+	total := saved.Total // 旧条目缺省为零，分片条目明确保存全局包数。
+	if saved.First == 0 && total == 0 {
+		total = count // 历史及小事件使用独立完整的单个磁盘条目。
+	} else if total <= 16 || total > maxReportCount*16 || saved.First < 0 || saved.First%16 != 0 || saved.First > total-count || count != min(16, total-saved.First) {
+		return saved, errors.New("invalid recording outbox partition")
+	}
 	seen := make(map[string]bool)
-	var commonStart, commonEnd string
+	var commonStart, commonEnd, commonMode string
 	var commonStamp int64
+	var previousEnd time.Time // 同一磁盘条目内的范围跨 MQTT 包也须保持时间顺序。
 	for n, packet := range saved.Packets {
 		var event indexEvent
 		if len(packet) > 16384 || cubee.DecodeJSON(packet, &event) != nil || event.Event != "recordingIndexed" || event.Type != "info" ||
 			event.Timestamp < MinUTCUS/1000 || event.Timestamp > MaxUTCUS/1000 ||
-			event.Params.RecordingID != saved.RecordingID || event.Params.Part != n || event.Params.Count != len(saved.Packets) ||
-			event.Message != fmt.Sprintf("%s:p%d", saved.RecordingID, n) {
+			event.Params.RecordingID != saved.RecordingID || event.Params.Part != saved.First+n || event.Params.Count != total ||
+			event.Message != fmt.Sprintf("%s:p%d", saved.RecordingID, saved.First+n) {
 			return saved, errors.New("invalid recording outbox packet")
 		}
 		params := event.Params
@@ -480,14 +501,17 @@ func readReport(dir directory, id string) (reportFile, error) {
 			return saved, errors.New("invalid report start time")
 		}
 		end, err := time.Parse(time.RFC3339Nano, params.End)
-		if err != nil || !end.After(start) || params.Channel != 0 || params.Mode != "continuous" ||
+		if err != nil || !end.After(start) || params.Channel != 0 || (params.Mode != "continuous" && params.Mode != "events") ||
 			params.Detections == nil || len(params.Detections) > 32 || params.Media == nil || len(params.Media) > 1 {
 			return saved, errors.New("invalid report recording facts")
 		}
-		if n == 0 {
-			commonStart, commonEnd, commonStamp = params.Start, params.End, event.Timestamp
+		if saved.Total != 0 && params.Mode != "events" {
+			return saved, errors.New("only events may span outbox entries")
 		}
-		if params.Start != commonStart || params.End != commonEnd || event.Timestamp != commonStamp {
+		if n == 0 {
+			commonStart, commonEnd, commonStamp, commonMode = params.Start, params.End, event.Timestamp, params.Mode
+		}
+		if params.Start != commonStart || params.End != commonEnd || event.Timestamp != commonStamp || params.Mode != commonMode {
 			return saved, errors.New("inconsistent report parts")
 		}
 		for _, m := range params.Detections {
@@ -497,7 +521,7 @@ func readReport(dir directory, id string) (reportFile, error) {
 			seen[m.ID] = true
 		}
 		if len(params.Media) == 0 {
-			if n == 0 || len(params.Detections) == 0 {
+			if params.Part == 0 || len(params.Detections) == 0 {
 				return saved, errors.New("empty report facts")
 			}
 			continue
@@ -506,7 +530,7 @@ func readReport(dir directory, id string) (reportFile, error) {
 		if src.Source != "local" || src.Storage != "sd0" || len(src.Ranges) < 1 || len(src.Ranges) > 32 {
 			return saved, errors.New("invalid local report ranges")
 		}
-		previous := start
+		previous := previousEnd
 		for _, span := range src.Ranges {
 			first, e := time.Parse(time.RFC3339Nano, span.Start)
 			if e != nil {
@@ -518,6 +542,7 @@ func readReport(dir directory, id string) (reportFile, error) {
 			}
 			previous = last
 		}
+		previousEnd = previous
 	}
 	return saved, nil
 }
@@ -550,8 +575,14 @@ func (q *reportQuota) save(dir directory, index Index) error {
 	if len(index.Reports) == 0 {
 		return nil
 	}
-	if existing, err := readReport(dir, index.ID); err == nil {
-		expected, _ := json.Marshal(reportFile{index.RecordingID, index.Reports})
+	return q.saveFile(dir, index.ID, reportFile{RecordingID: index.RecordingID, Packets: index.Reports})
+}
+
+// saveFile 保存一个有界的发件箱条目。恢复已发布的一部分时，先核对冻结字节与确认进度。
+// 事件分包可各自重传，文件 ID 属于物理目录，消息 ID 和 partIndex 始终属于整个事件。
+func (q *reportQuota) saveFile(dir directory, id string, entry reportFile) error { // 调用者持有目录写锁，所有成员名由已验证索引生成。
+	if existing, err := readReport(dir, id); err == nil {
+		expected, _ := json.Marshal(entry)
 		actual, _ := json.Marshal(existing)
 		if !bytes.Equal(expected, actual) {
 			return errors.New("recording outbox identity conflict")
@@ -564,7 +595,7 @@ func (q *reportQuota) save(dir directory, index Index) error {
 	// 网络发送者和恢复者职责不同：发送者提交进度，恢复者只读取这个证明。
 	// 已确认的业务事实可以释放 event 字节，但旧索引不得再制造新消息。
 	// 因此即使介质还保留视频，也不应在每次启动重新通知同一录像。
-	progress, err := dir.Open(index.ID+".sent", false)
+	progress, err := dir.Open(id+".sent", false)
 	if err == nil {
 		data, readErr := io.ReadAll(io.LimitReader(progress, 17))
 		closed := progress.Close()
@@ -572,16 +603,16 @@ func (q *reportQuota) save(dir directory, index Index) error {
 			return errors.Join(readErr, closed)
 		}
 		count, e := strconv.Atoi(string(data))
-		if e != nil || count < 0 || count > len(index.Reports) {
+		if e != nil || count < 0 || count > len(entry.Packets) {
 			return errors.New("invalid completed report progress")
 		}
-		if count == len(index.Reports) {
+		if count == len(entry.Packets) {
 			return nil
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	data, err := json.Marshal(reportFile{index.RecordingID, index.Reports})
+	data, err := json.Marshal(entry)
 	if err != nil || len(data) > maxOutboxEntryBytes {
 		return errors.New("recording outbox entry exceeds budget")
 	}
@@ -595,7 +626,7 @@ func (q *reportQuota) save(dir directory, index Index) error {
 	if err := q.reserve(dir, int64(len(data))); err != nil {
 		return err
 	}
-	temp := index.ID + ".event.tmp"
+	temp := id + ".event.tmp"
 	if err = dir.Remove(temp); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -611,7 +642,7 @@ func (q *reportQuota) save(dir directory, index Index) error {
 	if err != nil || closed != nil {
 		return errors.Join(err, closed)
 	}
-	if err = dir.Rename(temp, index.ID+".event", false); err != nil {
+	if err = dir.Rename(temp, id+".event", false); err != nil {
 		return err
 	}
 	// rename 已改变可见集合。即使后续目录同步失败，重开写者也会从磁盘重建。
