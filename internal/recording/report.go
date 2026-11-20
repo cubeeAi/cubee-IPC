@@ -354,6 +354,9 @@ func (c *Catalog) ScanReports(ctx context.Context, options storage.Options, afte
 			}
 			// 视频已经淘汰时，完成进度也不再需要保留为恢复门禁。
 			indexFile, openErr := dir.Open(id+".idx", false)
+			if errors.Is(openErr, os.ErrNotExist) {
+				indexFile, openErr = dir.Open(id+eventFactsSuffix, false)
+			}
 			if openErr == nil {
 				if err = indexFile.Close(); err != nil {
 					return nil, cursor, err

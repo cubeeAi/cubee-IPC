@@ -86,6 +86,7 @@ func (s *Store) BeginEvent() (string, error) {
 // eventPart 记录首尾连续区间的内侧边界，用于跨文件扩展回放区间。
 // 文件内的缺口仍由该文件的精确 GOP 表定位。目录无需常驻所有分片。
 type eventPart struct {
+	retired            bool   // 视频已循环淘汰，仅参与逻辑时间和检测事实的冻结。
 	id                 string // 物理 ID 只用于固定目录内定位。
 	start, end         int64  // UTC 微秒，右端点属于下一个采样区间。
 	headEnd, tailStart int64  // 首个连续区间的右端与末个连续区间的左端。
@@ -137,8 +138,13 @@ func (s *Store) endEvent(ctx context.Context, reason string) (err error) {
 			parts = append(parts, *clip.event)
 		}
 	}
-	if len(parts) != 0 {
-		if err = s.saveEventReport(ctx, parts); err != nil { // 发件箱满时保留活动标记，空间释放后可在开卡时重试。
+	// 同一事件内按 UTC 顺序写入；被循环覆盖的成员必为当前可播成员的前缀。
+	reportParts := parts
+	if len(s.retired) > 0 {
+		reportParts = append(s.retired, parts...)
+	}
+	if len(reportParts) != 0 {
+		if err = s.saveEventReport(ctx, reportParts); err != nil { // 发件箱满时保留活动标记，空间释放后可在开卡时重试。
 			return err
 		}
 	}
@@ -150,6 +156,9 @@ func (s *Store) endEvent(ctx context.Context, reason string) (err error) {
 	}
 	if len(parts) != 0 {
 		s.catalog.publishEvent(s.dir.Identity(), s.eventID, parts) // 热目录在同一把锁下发布所有成员。
+	}
+	if err = s.forgetRetired(); err != nil {
+		return err
 	}
 	s.eventID, s.eventEnd = "", 0 // 下一窗口重新建立 UTC 边界，允许事件之间校时。
 	return nil

@@ -17,7 +17,15 @@ func (s *Store) eventIndexes(ctx context.Context, parts []eventPart) iter.Seq2[I
 				yield(Index{}, ctx.Err())
 				return
 			}
-			index, err := readIndex(s.dir, p.id) // 验证每份正式快照，不从 .partial 或目录 mtime 猜测范围。
+			var index Index
+			var err error
+			if p.retired {
+				index, _, err = archivedIndex(s.dir, p.id)
+				// 仍可上报真实检测和逻辑时间，已删除的媒体必须从可播区间中排除。
+				index.Fragments = nil
+			} else {
+				index, err = readIndex(s.dir, p.id)
+			}
 			if err == nil && (!index.Complete || index.Mode != "events" || index.RecordingID != s.eventID ||
 				index.StartUTCUS != p.start || index.EndUTCUS != p.end || i > 0 && parts[i-1].end-p.start >= 1000) { // 回拨达到协议时间精度后不能用同一 UTC 轴解释两段。
 				err = errors.New("inconsistent event recording segment")
@@ -219,7 +227,7 @@ func (s *Store) saveEventReport(ctx context.Context, parts []eventPart) error {
 		entry.Packets = append(entry.Packets, packet)
 		if len(entry.Packets) == perFile || params.Part+1 == count { // 尾文件不足十六包也需要发布。
 			// 每物理段最多 512 条区间或标记，故每 16 包至少有一个可用的受管文件名。
-			// 这些末段仍受当前事件保护。进度文件在断电重建期间始终有对应索引。
+			// 完成索引或待冻结事实索引为重启重放保留相同的分包与进度身份。
 			id := parts[len(parts)-files+params.Part/perFile].id
 			if err = s.catalog.reports.saveFile(s.dir, id, entry); err != nil { // 部分条目此前已确认时，保存入口识别相应的 sent 进度。
 				return err

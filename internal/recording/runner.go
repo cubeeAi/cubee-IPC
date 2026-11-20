@@ -100,7 +100,7 @@ func NewRunnerWithStore(root context.Context, source *media.Process, options Opt
 	}
 	if carried != nil {
 		old := carried.options
-		if carried.failed || carried.file != nil || old.Storage != options.Storage ||
+		if carried.failed || carried.file != nil || carried.eventID != "" || old.Storage != options.Storage ||
 			old.MaxBytes != options.MaxBytes || old.ReserveBytes != options.ReserveBytes ||
 			old.UsagePercent != options.UsagePercent || old.MaxSegments != options.MaxSegments ||
 			old.SyncInterval != options.SyncInterval {

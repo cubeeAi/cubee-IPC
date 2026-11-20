@@ -97,6 +97,9 @@ type closedClip struct {
 // Store 独占目录锁、当前文件和有界历史目录。
 // 使用者必须串行调用写入与关闭，不得从实时采集回调调用。
 type Store struct {
+	// retired 保存当前逻辑事件中视频已淘汰的成员时间摘要；检测事实留在 TF。
+	retired      []eventPart
+	retiredBytes uint64
 	// eventID 仅由持有目录写锁的写者读写。非空时轮转保持同一业务身份。
 	eventID string
 	// eventEnd 是上个已关闭成员的 UTC 右边界，用来在新段落盘前识别回拨。
@@ -633,17 +636,17 @@ func (s *Store) ensureSpace(additional uint64) error {
 		}
 		// 候选集合只由已验证索引建立，并已按 UTC 从早到晚排序。
 		// 不扫描用户目录猜测可删文件，也不按扩展名批量删除全部 mp4。
-		victim := 0
-		// 回拨后其他已完成录像可能排在活动成员之后。仍按 UTC 选择最老的可回收文件。
-		for victim < len(s.history) && s.eventID != "" && s.history[victim].logical == s.eventID {
-			victim++
+		oldest := s.history[0]
+		// 两种模式共用实际录像时间排序。活动事件内已完成的最旧文件也可释放视频，
+		// 只暂存其已校验的索引，供整个窗口结束时上报完整检测和真实剩余覆盖。
+		retiring := oldest.event != nil && oldest.logical == s.eventID
+		var metadataBytes uint64
+		if retiring {
+			metadataBytes, err = s.retireEventPart(oldest)
+		} else {
+			err = s.dir.Rename(oldest.id+".idx", oldest.id+".deleting", false)
 		}
-		if victim == len(s.history) {
-			return errors.New("recording quota exhausted by active event") // 未冻结窗口独占全部可回收空间时显式背压。
-		}
-		oldest := s.history[victim]
-		// 删除事务先使索引退出查询，再删除媒体；崩溃后可按墓碑继续。
-		if err = s.dir.Rename(oldest.id+".idx", oldest.id+".deleting", false); err != nil {
+		if err != nil {
 			return fmt.Errorf("mark oldest recording for deletion: %w", err)
 		}
 		// 墓碑目录项先持久化再删媒体，查询者从此不再列出该片。
@@ -651,18 +654,21 @@ func (s *Store) ensureSpace(additional uint64) error {
 		if err = s.dir.Sync(); err != nil {
 			return err
 		}
-		if err = s.removeTombstone(oldest.id); err != nil {
+		if retiring {
+			err = s.removeRetiredMedia(oldest.id)
+		} else {
+			err = s.removeTombstone(oldest.id)
+		}
+		if err != nil {
 			return err
 		}
 		slog.Info("oldest recording recycled", "recording_id", oldest.id)
 		// 实际删除事务完成才更新内存计费，失败时保留旧摘要并终止本次尝试。
 		// 下次启动从磁盘事务重建历史，不能依赖故障前的内存继续运行。
 		s.catalog.forgetPath(s.dir.Identity(), oldest.logical, oldest.id)
-		// 常规删除头部只移动切片起点。跳过受保护前缀时，先把前缀右移一格。
-		copy(s.history[1:victim+1], s.history[:victim])
 		s.history[0] = closedClip{} // 释放旧摘要引用，内存占用随可见历史缩减。
 		s.history = s.history[1:]
-		s.used -= oldest.bytes
+		s.used -= oldest.bytes - metadataBytes
 	}
 }
 
@@ -756,6 +762,9 @@ func (s *Store) recover() error {
 		return err
 	}
 	s.eventID = active
+	if err = s.recoverRetired(); err != nil {
+		return err
+	}
 	names := make([]string, 0)
 	if err := s.dir.Names(func(name string) error {
 		if err := s.recoveryCanceled(); err != nil {
