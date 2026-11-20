@@ -292,14 +292,19 @@ func (c *Catalog) ScanReports(ctx context.Context, options storage.Options, afte
 		return nil, after, err
 	}
 	defer dir.Close()
+	return c.scanReports(ctx, dir, after)
+}
+
+// scanReports 在调用者已固定的目录上完成一次分页；调用者负责归还目录句柄。
+func (c *Catalog) scanReports(ctx context.Context, dir directory, after string) ([]PendingReport, string, error) {
 	names := make([]string, 0, 128)
-	err = dir.Names(func(name string) error {
+	err := dir.Names(func(name string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if strings.HasSuffix(name, ".event") {
 			id := strings.TrimSuffix(name, ".event")
-			if recordID.MatchString(id) && id > after {
+			if reportKey(id) && id > after {
 				names = append(names, id)
 			}
 		}
@@ -319,6 +324,17 @@ func (c *Catalog) ScanReports(ctx context.Context, options storage.Options, afte
 			return nil, cursor, err
 		}
 		cursor = id
+		// 纯检测条目没有 idx 来保留 ACK 进度。先等逻辑事务收口再公开这类条目，
+		// 这样清理 .sent 后重启，也不会从残留的活动标记再次生成同一报告。
+		if businessID.MatchString(id) {
+			active, err := readEventMarker(dir, activeEventFile)
+			if err != nil {
+				return nil, cursor, err
+			}
+			if active == id {
+				continue
+			}
+		}
 		saved, err := readReport(dir, id)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -396,7 +412,7 @@ func (c *Catalog) ScanReports(ctx context.Context, options storage.Options, afte
 // 目录同步失败仍返回错误，允许之后重复投递。
 // 视频是否仍保留不决定业务结果的确认进度。
 func MarkReportSent(options storage.Options, id string, part int) error {
-	if !recordID.MatchString(id) || part < 1 || part > MaxParts {
+	if !reportKey(id) || part < 1 || part > MaxParts {
 		return errors.New("invalid recording send progress")
 	}
 	dir, err := storage.OpenDirectory(options)
@@ -404,6 +420,11 @@ func MarkReportSent(options storage.Options, id string, part int) error {
 		return err
 	}
 	defer dir.Close()
+	return markReportSent(dir, id, part)
+}
+
+// markReportSent 将单个已确认分包的进度与同一目录代际的冻结文件核对后持久化。
+func markReportSent(dir directory, id string, part int) error {
 	saved, err := readReport(dir, id)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -447,6 +468,9 @@ type reportFile struct {
 	Packets     []json.RawMessage `json:"packets"`
 }
 
+// reportKey 全时段和事件成员可以用物理名，纯检测额外条目用原逻辑名，两类名称互斥。
+func reportKey(id string) bool { return recordID.MatchString(id) || businessID.MatchString(id) }
+
 // readReport 只读一个受管名称，不能将磁盘原文直接当成任意上行。
 // 验证信封、身份、类型、分包和长度，拒绝被替换的事件载荷。
 // 输入 id 仅用于固定目录中的单个叶子文件。
@@ -477,7 +501,7 @@ func readReport(dir directory, id string) (reportFile, error) {
 		return saved, errors.New("recording outbox trailing data")
 	}
 	count := len(saved.Packets)
-	if !businessID.MatchString(saved.RecordingID) || count < 1 || count > 16 {
+	if businessID.MatchString(id) && id != saved.RecordingID || !businessID.MatchString(saved.RecordingID) || count < 1 || count > 16 {
 		return saved, errors.New("invalid recording outbox identity")
 	}
 	total := saved.Total // 旧条目缺省为零，分片条目明确保存全局包数。
@@ -504,11 +528,11 @@ func readReport(dir directory, id string) (reportFile, error) {
 			return saved, errors.New("invalid report start time")
 		}
 		end, err := time.Parse(time.RFC3339Nano, params.End)
-		if err != nil || !end.After(start) || params.Channel != 0 || (params.Mode != "continuous" && params.Mode != "events") ||
+		if err != nil || end.Before(start) || end.Equal(start) && (params.Mode != "events" || len(params.Media) > 0) || params.Channel != 0 || (params.Mode != "continuous" && params.Mode != "events") ||
 			params.Detections == nil || len(params.Detections) > 32 || params.Media == nil || len(params.Media) > 1 {
 			return saved, errors.New("invalid report recording facts")
 		}
-		if saved.Total != 0 && params.Mode != "events" {
+		if (saved.Total != 0 || businessID.MatchString(id)) && params.Mode != "events" {
 			return saved, errors.New("only events may span outbox entries")
 		}
 		if n == 0 {
@@ -524,7 +548,7 @@ func readReport(dir directory, id string) (reportFile, error) {
 			seen[m.ID] = true
 		}
 		if len(params.Media) == 0 {
-			if params.Part == 0 || len(params.Detections) == 0 {
+			if params.Mode != "events" && params.Part == 0 || len(params.Detections) == 0 {
 				return saved, errors.New("empty report facts")
 			}
 			continue

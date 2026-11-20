@@ -57,7 +57,7 @@ func (q *reportQuota) measure(ctx context.Context, dir directory) error {
 			return ctx.Err()
 		}
 		id, ok := strings.CutSuffix(name, ".event") // 只承认已发布的正式事件，排除临时项和发送进度。
-		if !ok || !recordID.MatchString(id) {
+		if !ok || !reportKey(id) {
 			return nil
 		}
 		file, err := dir.Open(name, false)  // 目录接口复核挂载和普通文件类型。

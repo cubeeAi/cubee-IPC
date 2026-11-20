@@ -102,6 +102,8 @@ type Store struct {
 	retiredBytes uint64
 	// eventID 仅由持有目录写锁的写者读写。非空时轮转保持同一业务身份。
 	eventID string
+	// trigger 保存首个 IDR 之前的逻辑边界与已确认检测，仅由目录写者更新。
+	trigger eventTrigger
 	// eventEnd 是上个已关闭成员的 UTC 右边界，用来在新段落盘前识别回拨。
 	eventEnd int64
 	// catalog 的生命周期独立于录像任务，正常移交 Store 时沿用同一配额。
@@ -757,11 +759,11 @@ func (s *Store) recover() error {
 	// 先收集有界索引名称，避免修改目录流时漏掉已经提交的文件。
 	// 读取完整分片表后仅保留清理摘要，启动内存不随媒体总大小增长。
 	// 恢复先完成受管物理文件的截尾与改名，随后才汇总中断的逻辑事件。
-	active, err := readEventMarker(s.dir, activeEventFile)
+	active, trigger, err := readActiveTrigger(s.dir)
 	if err != nil {
 		return err
 	}
-	s.eventID = active
+	s.eventID, s.trigger = active, trigger
 	if err = s.recoverRetired(); err != nil {
 		return err
 	}

@@ -38,6 +38,10 @@ func readEventMarker(dir directory, name string) (string, error) {
 	if err = errors.Join(err, file.Close()); err != nil { // 错误路径也归还普通文件句柄。
 		return "", err
 	}
+	// 带触发快照的标记在身份后追加换行与 JSON。目录扫描只读取固定宽度的身份。
+	if len(data) == 37 && data[36] == '\n' {
+		data = data[:36]
+	}
 	if !businessID.Match(data) { // 与成员索引共用完整匹配规则。
 		return "", errors.New("invalid active recording event")
 	}
@@ -47,13 +51,26 @@ func readEventMarker(dir directory, name string) (string, error) {
 // BeginEvent 在写入首个 GOP 之前调用。同一窗口的重复调用返回原业务身份，延录时长由引擎决定。
 // 返回成功前同步事务标记；以后的每个媒体检查点都可在重启后归属同一个事件。
 func (s *Store) BeginEvent() (string, error) {
-	if s.failed || s.options.Mode != "events" { // 故障态由排他恢复处理，不能开第二个逻辑写者。
+	return s.beginEvent(nil)
+}
+
+// beginEvent 在同一次原子替换里持久化身份与可选触发事实。更新失败仍保留上个成功快照。
+func (s *Store) beginEvent(trigger *eventTrigger) (string, error) {
+	if s.failed || s.options.Mode != "events" {
 		return "", errors.New("recording store is not ready for events")
 	}
-	if s.eventID != "" { // 窗口合并不更新持久标记，无额外 TF 写放大。
-		return s.eventID, nil
+	id := s.eventID
+	if id != "" && trigger == nil {
+		return id, nil
 	}
-	id, err := newRecordingID() // 先取得完整身份再触碰旧的临时文件。
+	if id == "" {
+		var err error
+		id, err = newRecordingID()
+		if err != nil {
+			return "", err
+		}
+	}
+	data, err := encodeEventMarker(id, trigger)
 	if err != nil {
 		return "", err
 	}
@@ -65,14 +82,14 @@ func (s *Store) BeginEvent() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	_, err = file.WriteString(id) // 按固定宽度保存，不附加平台相关换行。
+	_, err = file.Write(data) // 首次触发与录制身份一起落盘，避免断电后只剩空窗口。
 	if err == nil {
 		err = file.Sync() // 发布名字前持久化文件内容。
 	}
 	if err = errors.Join(err, file.Close()); err != nil {
 		return "", err
 	}
-	if err = s.dir.Rename(tmp, activeEventFile, false); err != nil { // 不覆盖已有事务，防止意外丢失上一事件的收口依据。
+	if err = s.dir.Rename(tmp, activeEventFile, s.eventID != ""); err != nil { // 只允许当前事务更新本窗口的早期检测。
 		return "", err
 	}
 	if err = s.dir.Sync(); err != nil { // 目录同步完成后标记才能作为媒体归属的前置条件。
@@ -80,6 +97,9 @@ func (s *Store) BeginEvent() (string, error) {
 		return "", err
 	}
 	s.eventID = id
+	if trigger != nil {
+		s.trigger = *trigger
+	}
 	return id, nil
 }
 
@@ -143,7 +163,7 @@ func (s *Store) endEvent(ctx context.Context, reason string) (err error) {
 	if len(s.retired) > 0 {
 		reportParts = append(s.retired, parts...)
 	}
-	if len(reportParts) != 0 {
+	if len(reportParts) != 0 || len(s.trigger.Marks) != 0 {
 		if err = s.saveEventReport(ctx, reportParts); err != nil { // 发件箱满时保留活动标记，空间释放后可在开卡时重试。
 			return err
 		}
@@ -160,6 +180,7 @@ func (s *Store) endEvent(ctx context.Context, reason string) (err error) {
 	if err = s.forgetRetired(); err != nil {
 		return err
 	}
+	s.trigger = eventTrigger{}
 	s.eventID, s.eventEnd = "", 0 // 下一窗口重新建立 UTC 边界，允许事件之间校时。
 	return nil
 }

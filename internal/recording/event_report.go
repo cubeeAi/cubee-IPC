@@ -130,12 +130,21 @@ func (s *Store) eventPages(ctx context.Context, parts []eventPart) iter.Seq2[ind
 		indexes := s.eventIndexes(ctx, parts)                     // 两个视图复用相同的成员校验与恢复上下文。
 		nextRange, stopRanges := iter.Pull2(eventRanges(indexes)) // 范围迭代器最多暂存一个未结束的连续区间。
 		defer stopRanges()
-		nextMark, stopMarks := iter.Pull2(eventMarks(indexes)) // 检测游标独立，两个列表的分页边界可以不同。
+		// 早期检测的 UTC 锚点与首个媒体文件互相独立，只接入标记迭代器。
+		// 下方沿用 detectionId 的跨段去重，因此一个持续过程可以同时跨过首个 IDR 和物理段边界。
+		markIndexes := func(yield func(Index, error) bool) {
+			if len(s.trigger.Marks) != 0 && !yield(Index{StartUTCUS: s.trigger.UTC, Marks: s.trigger.Marks}, nil) {
+				return
+			}
+			indexes(yield)
+		}
+		start, end := s.trigger.bounds(parts)
+		nextMark, stopMarks := iter.Pull2(eventMarks(markIndexes)) // 检测游标独立，两个列表的分页边界可以不同。
 		defer stopMarks()
 		for part := 0; ; part++ { // 从零起算，全局序号跨越所有物理文件。
 			params := indexParams{
 				RecordingID: s.eventID, Mode: "events", Part: part,
-				Start: utcMillis(parts[0].start), End: utcMillis(parts[len(parts)-1].end), // 公共窗口包括中间不可播放的时间。
+				Start: utcMillis(start), End: utcMillis(end), // 公共窗口包括中间不可播放的时间。
 				Detections: []detectionEvent{}, Media: []indexSource{}, // 空集合按合同编码为数组。
 			}
 			var ranges []coverage
@@ -194,7 +203,7 @@ func (s *Store) saveEventReport(ctx context.Context, parts []eventPart) error {
 		return errors.New("event has no committed facts")
 	}
 	files := (count + perFile - 1) / perFile // 向上取整，余包也有独立的确认进度。
-	if files > len(parts) {
+	if files > len(parts)+1 || files > len(parts) && len(s.trigger.Marks) == 0 {
 		return errors.New("event exceeds physical index fact budget")
 	}
 	if files == 1 { // 多条目事件重新流式读取，避免整份报文常驻。
@@ -207,7 +216,8 @@ func (s *Store) saveEventReport(ctx context.Context, parts []eventPart) error {
 		}
 	}
 	// 取自已持久化的末样本。若报告已发布、活动标记仍在，重算得到相同时间和字节。
-	stamp := parts[len(parts)-1].end / 1000
+	_, end := s.trigger.bounds(parts)
+	stamp := end / 1000
 	var entry reportFile // 一次序列化并同步一个受字节配额限制的文件。
 	for params, err := range pages {
 		if err != nil {
@@ -227,8 +237,12 @@ func (s *Store) saveEventReport(ctx context.Context, parts []eventPart) error {
 		entry.Packets = append(entry.Packets, packet)
 		if len(entry.Packets) == perFile || params.Part+1 == count { // 尾文件不足十六包也需要发布。
 			// 每物理段最多 512 条区间或标记，故每 16 包至少有一个可用的受管文件名。
-			// 完成索引或待冻结事实索引为重启重放保留相同的分包与进度身份。
-			id := parts[len(parts)-files+params.Part/perFile].id
+			// 成员的完成索引或临时事实索引为恢复保留相同的分包与进度身份。
+			i := len(parts) - files + params.Part/perFile
+			id := s.eventID // 纯检测或额外首包使用业务名，避免创建可被误认成物理媒体的索引。
+			if i >= 0 {
+				id = parts[i].id
+			}
 			if err = s.catalog.reports.saveFile(s.dir, id, entry); err != nil { // 部分条目此前已确认时，保存入口识别相应的 sent 进度。
 				return err
 			}
