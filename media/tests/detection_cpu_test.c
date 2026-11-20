@@ -10,7 +10,7 @@
 static unsigned char yplane[360][672], vuplane[180][704], bgr[3][640][640];
 // 复用一份与 OM 相同的张量，每个独立场景先清空；输出只容纳契约内的 32 个框。
 static float head[84 * CUBEE_DETECT_ANCHORS];
-static unsigned char wire[12 + 32 * 9]; // 与 CCP1 的最大回复等长，便于检测满载时的越界写。
+static unsigned char wire[12 + 32 * 10]; // 与 CCP1 的最大回复等长，便于检测满载时的越界写。
 
 // cubee_fill 仅生成测试字节，两个种子分别覆盖亮度和色度的全范围。
 static void cubee_fill(unsigned char *p, size_t n, uint32_t seed)
@@ -141,12 +141,12 @@ static void cubee_check_policy(void)
 {
     size_t n = 0;
     memset(head, 0, sizeof(head));
-    cubee_put(0, 0, 0.2f);
+    cubee_put(0, 0, 0.2f); // 旧版高灵敏度会留下这一弱框，迁移后仍需验证旧客户端路径。
     memset(wire, 0, sizeof(wire));
-    wire[0] = 2;
+    wire[0] = 2; // 模拟旧媒体响应头，后处理只负责填写其结果字段。
     assert(!cubee_detections_selected(head, 1, 0, wire, &n) && n == 12);
-    assert(!cubee_detections_selected(head, 1, 100, wire, &n) && n == 21 && !wire[3]);
-    assert(!cubee_detections_selected(head, 4, 100, wire, &n) && n == 12);
+    assert(!cubee_detections_selected(head, 1, 100, wire, &n) && n == 21 && !wire[3]); // 旧版 9 字节人框可以过筛，却达不到该档位的强证据条件。
+    assert(!cubee_detections_selected(head, 4, 100, wire, &n) && n == 12); // 仅启用宠物时，人形再符合分数也不应占一个输出槽。
     // 高分接受框在版本二响应中带强证据，不能给屏蔽的类别设置标志。
     cubee_put(0, 0, 0.9f);
     assert(!cubee_detections_selected(head, 1, 50, wire, &n) && wire[3] == 1);
@@ -156,16 +156,37 @@ static void cubee_check_policy(void)
     // 整幅曝光变化被共同亮度抵消；小块真实局部移动仅在高灵敏度下通过。
     memset(yplane, 100, sizeof(yplane));
     assert(!cubee_motion_sample(&m, yplane[0], sizeof(yplane[0]), 100));
-    struct cubee_motion low = m;
+    struct cubee_motion low = m; // 低档和高档共用同一历史基线，对比相同局部变化。
     for (unsigned y = 0; y < 64; y++)
         memset(yplane[y], 180, 64);
     assert(cubee_motion_sample(&m, yplane[0], sizeof(yplane[0]), 100) == 2);
     assert(!cubee_motion_sample(&low, yplane[0], sizeof(yplane[0]), 0));
-    assert(!cubee_motion_sample(&m, yplane[0], sizeof(yplane[0]), 100));
+    assert(!cubee_motion_sample(&m, yplane[0], sizeof(yplane[0]), 100)); // 同一亮块持续存在但已停止变化，帧差应自然结束。
+}
+
+// cubee_check_scored 核对新请求的逐类门槛、真实分数和不同版本的框长度。
+static void cubee_check_scored(void)
+{
+    const unsigned char floors[] = {55, 60, 40}; // 使用均衡档的接续下限，刻意让人与宠物的阈值不同。
+    size_t length = 0;
+    memset(head, 0, sizeof(head));
+    memset(wire, 0, sizeof(wire));
+    wire[0] = 3; // 模拟操作 4 的新版结果头；时间戳由设备取帧路径写入。
+    // 猫超过宠物下限，但全类最高分属于人且未过人形下限，必须整框丢弃。
+    cubee_put(0, 15, 0.45f);
+    cubee_channel(4)[0] = 0.50f; // 在同一 anchor 写入较高的人形分数，构造跨类别竞争。
+    assert(!cubee_detections_scored(head, 7, floors, wire, &length) && length == 12);
+    // 两个类别恰好过各自下限，回包保留每框分数且不会继承旧强证据位。
+    cubee_put(0, 0, 0.55f);
+    cubee_put(1, 16, 0.40f); // 狗与人在不同 anchor 上命中，不应在产品类别间互相抑制。
+    assert(!cubee_detections_scored(head, 7, floors, wire, &length));
+    assert(length == 32 && wire[1] == 2 && wire[3] == 0); // 两个十字节框加十二字节头，强证据中的物体位必须清零。
+    assert(wire[12] == 1 && wire[21] == 55 && wire[22] == 3 && wire[31] == 40); // 按绝对字节偏移解码两行，能发现写分数时覆盖下一行类别的错误。
 }
 
 int main(void)
 {
+    cubee_check_scored();
     cubee_check_policy();
     memset(head, 0, sizeof(head)); // 后续旧协议回归仍从空张量开始。
     cubee_check_pixels();

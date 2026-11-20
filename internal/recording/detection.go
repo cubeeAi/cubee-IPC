@@ -107,28 +107,39 @@ type detectPoint struct{ x, y int }
 
 // detectBox 只保存短时关联需要的信息，定位完成后不保留图像或身份特征。
 type detectBox struct {
-	target        byte        // 本机产品类别编号，代际内与 C 端枚举对应。
-	foot          detectPoint // 使用检测框底边中点判断越线与入区。
-	width, height int         // 同一位置若尺度差异过大，也放弃关联。
+	target        byte           // 本机产品类别编号，代际内与 C 端枚举对应。
+	foot          detectPoint    // 使用检测框底边中点判断越线与入区。
+	width, height int            // 同一位置若尺度差异过大，也放弃关联。
+	score         byte           // v3 的逐框整数分数；旧回复只供旧格式读取。
+	prior         [2]detectPoint // 首次确认可回看最多两个有效脚点。真实框底边严格大于零，y=0 表示空槽。
 }
 
 // decodeObservation 不依赖 C 结构体填充。空画面也有 PTS，未知版本不能被当成空画面。
 func decodeObservation(raw []byte) (uint64, []detectBox, error) {
-	if len(raw) < 12 || raw[1] > 32 || len(raw) != 12+int(raw[1])*9 {
+	if len(raw) < 12 || raw[1] > 32 { // 先检查固定头部和计数，后续读版本、步幅和分配均受此边界约束。
 		return 0, nil, errors.New("invalid detection length")
 	}
 	// v1 仅包含有框目标；v2 使用保留位表示真实移动与逐类别的强证据。
+	stride := 9 // v1 与 v2 共用相同的矩形行宽。
 	switch raw[0] {
 	case 1:
 		if raw[2] != 0 || raw[3] != 0 {
 			return 0, nil, errors.New("invalid reserved detection flags")
 		}
 	case 2:
-		if raw[2] > 1 || raw[3] > 15 {
+		if raw[2] > 1 || raw[3] > 15 { // 旧版的强证据掩码有四位，保留历史观察的读取能力。
 			return 0, nil, errors.New("invalid detection evidence flags")
+		}
+	case 3:
+		stride = 10                             // 第十个字节是本框自己的分数；只有移动继续使用强证据位。
+		if raw[2] > 1 || raw[3]&^byte(8) != 0 { // 逐框分数已取代物体的整类强标志，只有帧差可以占用该字节。
+			return 0, nil, errors.New("invalid scored detection flags")
 		}
 	default:
 		return 0, nil, errors.New("invalid detection header")
+	}
+	if len(raw) != 12+int(raw[1])*stride { // 拒绝截断和尾随数据，不能用旧步幅逐行错读新结果。
+		return 0, nil, errors.New("invalid detection payload length")
 	}
 	// 与视频共享设备单调时基，禁止把错误的最大无符号值换算成 Unix 时间。
 	pts := binary.LittleEndian.Uint64(raw[4:])
@@ -137,20 +148,27 @@ func decodeObservation(raw []byte) (uint64, []detectBox, error) {
 	}
 	// 条数已通过线协议上限校验，容量至多 32，空结果照常推进采样进度。
 	boxes := make([]detectBox, 0, raw[1])
-	// 按九字节读取一个完整矩形，零面积或超出归一化边界的输入整体拒绝。
-	for b := raw[12:]; len(b) > 0; b = b[9:] {
-		var c [4]int
+	// 各版本共用前九字节矩形，零面积或超出归一化边界的输入整体拒绝。
+	for b := raw[12:]; len(b) > 0; b = b[stride:] {
+		var c [4]int // 依序为左、上、右、下，单位是原图宽高的万分之一。
 		for i := range c {
 			c[i] = int(binary.LittleEndian.Uint16(b[1+2*i:])) // 避免奇数地址上按本机对齐要求读取 uint16。
 		}
 		if b[0] < 1 || b[0] > 3 || c[2] > 10000 || c[3] > 10000 || c[2] <= c[0] || c[3] <= c[1] {
 			return 0, nil, errors.New("invalid detection box")
 		}
-		boxes = append(boxes, detectBox{b[0], detectPoint{(c[0] + c[2]) / 2, c[3]}, c[2] - c[0], c[3] - c[1]})
+		box := detectBox{target: b[0], foot: detectPoint{(c[0] + c[2]) / 2, c[3]}, width: c[2] - c[0], height: c[3] - c[1]}
+		if stride == 10 {
+			box.score = b[9] // 取本行最后一个字节，多个同类框可以有不同分数。
+			if box.score > 100 {
+				return 0, nil, errors.New("invalid detection score")
+			}
+		}
+		boxes = append(boxes, box)
 	}
-	// v2 的移动位只有在真实帧差命中时置位，没有可供几何规则关联的框。
+	// v2、v3 的移动位只有在真实帧差命中时置位，没有可供几何规则关联的框。
 	if raw[2] == 1 {
-		boxes = append(boxes, detectBox{target: 4})
+		boxes = append(boxes, detectBox{target: 4}) // 移动项只参与在场区间，坐标和模型分数字段均为空。
 	}
 	// 强证据必须来自本帧实际交付的类别，不能用保留位为另一类绕过连续确认。
 	var observed byte
@@ -171,10 +189,18 @@ type ruleSide struct {
 
 // detectTrack 只连接相邻分析帧的框；新出现或无法确定关联时重建规则状态。
 type detectTrack struct {
-	box    detectBox
+	trackPosition
 	states [4]ruleSide // 固定规则顺序属于当前配置代际。
-	pts    uint64      // 只允许跟最近相邻采样短时关联。
 }
+
+// trackPosition 供时间确认和越线关联共用距离与采集时钟约束，各自持有独立的状态。
+type trackPosition struct {
+	box detectBox // 最后实测的类别、位置、尺寸，借助值拷贝避免复用原始响应时失效。
+	pts uint64    // 上次命中的采集 PTS，用于判定关联是否跨过允许的遮挡时长。
+}
+
+// position 仅返回几何与时间值；匹配器不能修改调用方的规则或确认票数。
+func (p trackPosition) position() trackPosition { return p }
 
 // detectionTimeline 只在短持锁区处理元数据。NPU、TF、MQTT 不持这把锁。
 // facts 只保留最近 GOP 附近的事实；已提交的标记由当前索引拥有。
@@ -280,10 +306,11 @@ func boxDistance(a, b detectBox) int {
 
 // matchTrack 在相邻采样中寻找双向唯一的最近邻。
 // 两个候选落在约 1% 画幅的歧义范围内时，保留目标检测但跳过这次规则关联。
-func matchTrack(index int, boxes []detectBox, tracks []detectTrack, pts uint64) int {
+func matchTrack[T interface{ position() trackPosition }](index int, boxes []detectBox, tracks []T, pts uint64) int {
 	const ambiguity = 100 * 100             // 比较的是归一化距离的平方，使近似等距目标保持未关联。
 	best, first, second := -1, 1<<30, 1<<30 // 保留前两名距离以检验最近邻是否唯一。
-	for i, tr := range tracks {
+	for i, item := range tracks {
+		tr := item.position()
 		if pts <= tr.pts || pts-tr.pts > 750000 { // 设备时钟回退或长遮挡后不能推断期间穿过哪个区域。
 			continue
 		}
@@ -299,11 +326,28 @@ func matchTrack(index int, boxes []detectBox, tracks []detectTrack, pts uint64) 
 	}
 	// 旧框也必须首选当前框。两个目标交会时，处理顺序不能决定哪一个触发规则。
 	for j, other := range boxes {
-		if j != index && boxDistance(other, tracks[best].box) <= first+ambiguity { // 反向也要唯一，避免两个当前框同时继承旧轨迹。
+		if j != index && boxDistance(other, tracks[best].position().box) <= first+ambiguity { // 反向也要唯一，避免两个当前框同时继承旧轨迹。
 			return -1
 		}
 	}
 	return best
+}
+
+// advance 只在离开滞回带时更新最后可靠脚点，返回这一小段是否经过规则边界。
+func (s *ruleSide) advance(r DetectionRule, p detectPoint) bool {
+	side := r.side(p)
+	if side == 0 { // 处在线边模糊区域时保留上次已确认的侧别。
+		return false
+	}
+	old := *s
+	*s = ruleSide{side, p}                 // 即使仍在同一侧，也应更新下次判断有限线交点所用的脚点。
+	if old.side == 0 || old.side == side { // 首次出现在区内只能建立位置，无法据此认定曾经入侵。
+		return false
+	}
+	if r.Behavior == "regionIntrusion" {
+		return side == 1 // 从区外进入才算入侵。
+	}
+	return r.crossing(old.point, p) // 有限警戒线还需验证两侧轨迹确实经过线段。
 }
 
 // observe 按硬件 PTS 更新。丢失采集代际时断开旧身份，不连接两个不同时钟。
@@ -337,24 +381,25 @@ func (t *detectionTimeline) observe(pts uint64, boxes []detectBox) {
 		if b.target == 4 || len(t.config.Rules) == 0 { // 现场未画线时跳过个体匹配的计算和状态。
 			continue
 		}
-		tr := detectTrack{} // 零侧标志代表初次观察，无法单凭位置确定是否穿越。
-		if i := matchTrack(index, boxes, t.tracks, pts); i >= 0 {
-			tr = t.tracks[i] // 匹配成功才继承上一帧对各规则已确认的一侧。
-			// 匹配失败时保留空状态，首次定位只能作为后续穿越的起点。
+		tr := detectTrack{}    // 零侧标志代表初次观察，无法单凭位置确定是否穿越。
+		if b.prior[1].y == 0 { // 有确认前脚点的是新轨迹，不得从已离开的同类目标继承规则。
+			if i := matchTrack(index, boxes, t.tracks, pts); i >= 0 {
+				tr = t.tracks[i] // 延续中的目标沿用上一帧的规则状态。
+			}
 		}
 		for i, r := range t.config.Rules {
-			side := r.side(b.foot)
-			if side == 0 { // 在滞回带内继续沿用上一次可靠的位置。
-				continue
+			crossed := false // 每个规则分别评估；同一目标可同时越线并进入禁区。
+			// 首次确认时回看本轨迹的投票位置；即使越线发生在等待确认期间也可在当前帧报出。
+			// 每次实际定位都需推进几何状态，包括同一观察内已经触发过此规则的情形。
+			for _, point := range b.prior { // 脚点已按时间从早到晚保存，路径方向决定是否入区。
+				if point.y > 0 && tr.states[i].advance(r, point) { // 零槽没有对应的真实图像，必须跳过以免伪造区外起点。
+					crossed = true
+				}
 			}
-			// 新轨迹首次就在禁区内只能说明在场，尚无由外到内的证据。
-			old := tr.states[i]
-			if old.side != 0 && side != old.side && !emitted[i][b.target] && (r.Behavior == "regionIntrusion" && side == 1 || r.Behavior == "lineCrossing" && r.crossing(old.point, b.foot)) {
-				t.facts = append(t.facts, t.mark(b.target, &r, pts)) // 瞬时行为采用第二个确认采样的时刻，不外推中间过线时刻。
-				emitted[i][b.target] = true                          // 仅同一帧、同一规则、同一类别共用一个行为事实。
+			if (tr.states[i].advance(r, b.foot) || crossed) && !emitted[i][b.target] {
+				t.facts = append(t.facts, t.mark(b.target, &r, pts)) // 报告时间使用确认帧 PTS，已冻结的录像不回填。
+				emitted[i][b.target] = true                          // 同帧同规则同类别最多一条。
 			}
-			// 已确定两侧之后才更新基准。保持在同一侧不会反复产生行为。
-			tr.states[i] = ruleSide{side, b.foot}
 		}
 		tr.box = b   // 用这次观察的框尺寸和脚点作为下次关联依据。
 		tr.pts = pts // 历史位置和对应的采集时间共同参与下一轮门限判断。
@@ -544,7 +589,7 @@ type detectionDevice interface {
 // detectionCapture 只由分析线程持有；即便一次 RPC 读回应失败，仍需释放可能已取得的通道。
 type detectionCapture struct {
 	device          detectionDevice
-	owned, verified bool
+	owned, verified bool // owned 记录可能已占用的通道，verified 表示本次模型摘要已核对。
 }
 
 // stop 与录像生命周期配对，使用独立清理期限，以便在录像上下文取消后归还 VPSS。
@@ -555,25 +600,28 @@ func (c *detectionCapture) stop() error {
 	cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_, err := c.device.DeviceControl(cleanup, media.DeviceDetectStop, nil)
-	if err == nil || !c.device.Running() {
+	if err == nil || !c.device.Running() { // 服务退出时其通道随进程回收，后续录像重新取得所有权。
 		c.owned = false
 	}
-	c.verified = false
+	c.verified = false // 下次重新打开物体检测时再次校验权重。
 	return err
 }
 
 // read 只返回与本次设置匹配的完整观察；纯移动模式的端点会卸载之前的模型。
 func (c *detectionCapture) read(ctx context.Context, p detectionPolicy) (uint64, []detectBox, byte, error) {
 	if p.mask&7 == 0 {
-		c.verified = false
+		c.verified = false // 帧差不依赖 OM；稍后重新选择物体检测时需要核对模型。
 	} else if !c.verified {
 		if err := verifyDetectionModel(); err != nil {
 			return 0, nil, 0, err
 		}
 		c.verified = true
 	}
-	c.owned = true
-	data, err := c.device.DeviceControl(ctx, media.DeviceDetect, []byte{1, p.mask, byte(p.sensitivity)})
+	c.owned = true // 请求到达后即使回复丢失也可能已经打开硬件，需要走释放路径。
+	entry := p.entryScores()
+	// 将接续下限同步交给 C，低于下限的框不占用候选容量。用户原始滑杆值不离开属性层。
+	request := []byte{2, p.mask, byte(p.sensitivity), entry[1] - continuationMargin, entry[2] - continuationMargin, entry[3] - continuationMargin}
+	data, err := c.device.DeviceControl(ctx, media.DeviceDetect, request)
 	if err != nil {
 		return 0, nil, 0, err
 	}
@@ -581,15 +629,18 @@ func (c *detectionCapture) read(ctx context.Context, p detectionPolicy) (uint64,
 	if err != nil {
 		return 0, nil, 0, err
 	}
-	if data[0] != 2 {
-		return 0, nil, 0, errors.New("configured detection requires observation v2")
+	if data[0] != 3 { // 历史字节布局可解码，但缺少分数无法为新执行策略提供证据。
+		return 0, nil, 0, errors.New("configured detection requires scored observation v3")
 	}
 	for _, b := range boxes {
-		if p.mask&(1<<(b.target-1)) == 0 {
+		if b.target <= 3 && b.score < entry[b.target]-continuationMargin { // 防止错误后端向已确认轨迹续入低于本类接续下限的框。
+			return 0, nil, 0, errors.New("detection below requested score floor")
+		}
+		if p.mask&(1<<(b.target-1)) == 0 { // 连同帧差一起核对类别选择，平台禁用的类型不能出现在索引中。
 			return 0, nil, 0, errors.New("unrequested detection class")
 		}
 	}
-	return pts, boxes, data[3], nil
+	return pts, boxes, data[3], nil // 强度字节此时已经过版本、位掩码和同帧命中检查。
 }
 
 // run 串行处理所有推理、释放、自动确认和重配置；取帧/写盘不共享一把锁。
@@ -600,10 +651,10 @@ func (t *detectionTimeline) run(ctx context.Context, p detectionDevice, s *detec
 			slog.Warn("recording detector release failed", "error", err)
 		}
 	}()
-	var window sensitivityWindow
-	// 统计本策略处理的有效观察与自动确认抑制的候选；日志只有汇总计数和采集时钟。
+	var window sensitivityWindow // 只有本线程改动候选、干扰窗口和移动连续性。
+	// 统计本策略处理的有效观察与跨帧确认抑制的候选；日志只有汇总计数和采集时钟。
 	var observed, candidateFrames, confirmedFrames, suppressed int
-	var firstPTS, lastPTS uint64
+	var firstPTS, lastPTS uint64 // 上下界使用真实采集时间，和服务日志墙钟区分。
 	reportPolicy := func() {
 		if observed != 0 {
 			slog.Info("recording detection policy window", "mask", policy.mask, "sensitivity", policy.sensitivity, "auto", policy.auto, "first_pts", firstPTS, "last_pts", lastPTS, "observations", observed, "candidate_frames", candidateFrames, "confirmed_frames", confirmedFrames, "suppressed", suppressed)
@@ -662,7 +713,7 @@ func (t *detectionTimeline) run(ctx context.Context, p detectionDevice, s *detec
 		}
 		var pts uint64
 		var boxes []detectBox
-		var strong byte
+		var strong byte // 仅通用移动仍需要单独的强弱信息。
 		err := work.Err()
 		if err == nil {
 			switch {
@@ -675,14 +726,14 @@ func (t *detectionTimeline) run(ctx context.Context, p detectionDevice, s *detec
 			}
 		}
 		if err == nil {
-			err = work.Err()
+			err = work.Err() // 采集结束前请求若已取消，禁止将试运行结果当作正式配置生效。
 		}
 		finish()
 		if err == nil {
 			if requested != policy {
-				reportPolicy()
+				reportPolicy() // 在更换档位前结算旧策略计数，以免混合两套门槛。
 				t.reconfigurePresence(requested.mask)
-				window = sensitivityWindow{}
+				window = sensitivityWindow{} // 不同档位或类别选择的候选不能相互补票。
 			}
 			policy = requested
 			t.enabled.Store(policy.mask != 0)
@@ -694,24 +745,22 @@ func (t *detectionTimeline) run(ctx context.Context, p detectionDevice, s *detec
 				}
 				observed++
 				lastPTS = pts
-				before := len(boxes)
+				before := len(boxes) // 计数包含进入 Go 的接续候选，区别于已写入录像的事件数。
 				if before != 0 {
-					candidateFrames++
+					candidateFrames++ // 每次采集只累加一次，即使同一帧有多个框。
 				}
-				if policy.auto {
-					boxes = window.filter(pts, boxes, strong)
-					suppressed += before - len(boxes)
-				}
+				boxes = window.filter(pts, boxes, strong, policy)
+				suppressed += before - len(boxes) // 按被抑制的框或移动项累加，一帧内可大于一。
 				if len(boxes) != 0 {
 					confirmedFrames++
 				}
 
-				t.observe(pts, boxes)
+				t.observe(pts, boxes) // 没有目标通过也交付真实 PTS，让已离开目标的区间自然结束。
 			}
 		} else {
 			// 故障绝不生成空场；恢复时重新预热弱信号确认，失败命令保留原策略。
 			window = sensitivityWindow{}
-			err = errors.Join(err, capture.stop())
+			err = errors.Join(err, capture.stop()) // 将释放错误同时反馈给配置调用者，硬件未确认时不会持久化新策略。
 			t.mu.Lock()
 			t.failures++
 			t.mu.Unlock()

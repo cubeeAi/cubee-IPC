@@ -21,6 +21,11 @@ int cubee_motion_sample(struct cubee_motion *state, const unsigned char *yplane,
 int cubee_detections_selected(const float *head, unsigned mask, unsigned sensitivity,
                               unsigned char *out, size_t *length);
 
+// cubee_detections_scored 使用人、车、宠物三个百分制下限；调用方提供至少 332 字节。
+// v3 结果为 12 字节头与最多 32 个十字节框，最后一个字节为原模型分数的整数百分值。
+int cubee_detections_scored(const float *head, unsigned mask, const unsigned char floors[3],
+                            unsigned char *out, size_t *length);
+
 // 已校验的 B051 OM 固定使用 640 方形输入和 84×8400 浮点输出，加载时也要核对描述符。
 enum { CUBEE_DETECT_ANCHORS = 8400 };
 

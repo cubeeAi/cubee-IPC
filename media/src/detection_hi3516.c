@@ -252,15 +252,17 @@ static int cubee_detector_open(struct cubee_detector *s, int objects)
 int cubee_detector_read(struct cubee_detector **owner, const unsigned char *policy, unsigned char *out, size_t cap,
                         size_t *written)
 {
-    if (cap < 12 + 32 * 9 || !written)
+    // 入参版本和长度已经过 dispatch 配对校验；旧调用者只需要九字节框。
+    int scored = policy && policy[0] == 2;
+    if (cap < 12U + 32U * (scored ? 10U : 9U) || !written) // 取 SDK 帧以前先验证最坏输出容量，失败不占用分析资源。
         return -EINVAL;
     *written = 0; // 失败响应的有效载荷始终为空。
     // 在首次有录像分析需求时才取得所有权，空闲或仅直播时不装载模型。
     unsigned mask = policy ? policy[1] : CUBEE_OBJECT_MASK, sensitivity = policy ? policy[2] : 50;
-    int objects = (mask & CUBEE_OBJECT_MASK) != 0;
+    int objects = (mask & CUBEE_OBJECT_MASK) != 0; // 掩码只有移动位时绕过模型推理和张量后处理。
     // 在 NPU 和纯帧差之间切换时先归还旧资源，避免双开 VPSS 2。
     if (*owner && objects != (*owner)->loaded) {
-        int rc = cubee_detector_close(owner);
+        int rc = cubee_detector_close(owner); // 切换取帧模式必须先释放持有该通道的旧检测器。
         if (rc)
             return rc;
     }
@@ -283,10 +285,10 @@ int cubee_detector_read(struct cubee_detector **owner, const unsigned char *poli
         return -ETIMEDOUT;
     // 使用原始 VPSS 采集 PTS，与同组主路录像的采集时钟对齐。
     uint64_t pts = f.video_frame.pts; // 在向 SDK 归还帧前保存本次采集时刻。
-    int moved = 0;
+    int moved = 0; // 移动强度来自当前亮度网格，不能由目标模型分数代替。
     // 取消移动、丢帧超过两次采样或 PTS 回退时重新建立基线。
     if (!(mask & CUBEE_MOTION_MASK) || pts <= s->motion_pts || pts - s->motion_pts > 750000)
-        s->motion.ready = 0;
+        s->motion.ready = 0; // 缺少连续基线时首帧只重建亮度参考。
     s->motion_pts = pts;
     int packed = cubee_pack(&f.video_frame, s->mem[0], mask & CUBEE_MOTION_MASK ? &s->motion : NULL,
                             sensitivity, &moved); // 返回前已将有效区域拷入模型持有的内存。
@@ -297,13 +299,15 @@ int cubee_detector_read(struct cubee_detector **owner, const unsigned char *poli
         return -EIO;
     // 头部保留位显式为零，接收方遇到未知布局会拒绝，以免污染录像时间轴。
     memset(out, 0, 12);
-    out[0] = policy ? 2 : 1;
-    out[3] = moved == 2 ? CUBEE_MOTION_MASK : 0;
-    out[2] = moved != 0; // v2 单独编码移动命中，无需伪造空间矩形。 // 本地结果版本独立于 H.264 帧协议和平台消息版本。
+    out[0] = policy ? policy[0] + 1 : 1; // 空请求返回 v1，显式策略版本一和二分别返回 v2 和 v3。
+    out[3] = moved == 2 ? CUBEE_MOTION_MASK : 0; // 零框也可能出现强移动，头部命中位由同一张 VPSS 帧产生。
+    out[2] = moved != 0; // v2 和 v3 的帧差命中不占用空间框。
     for (unsigned i = 0; i < 8; i++)
         out[4 + i] = (unsigned char)(pts >> (8 * i));
-    *written = 12;
+    *written = 12; // 纯移动或零目标回复使用完整时间头，允许录像水位继续推进。
     if (!objects)
         return 0;
+    if (scored)
+        return cubee_detections_scored(s->mem[3], mask & CUBEE_OBJECT_MASK, policy + 3, out, written); // 三个接续下限随本次请求同步借用，不缓存跨请求的指针。
     return cubee_detections_selected(s->mem[3], mask & CUBEE_OBJECT_MASK, sensitivity, out, written); // 上一个同步执行的检测头只在下一次推理前有效。
 }

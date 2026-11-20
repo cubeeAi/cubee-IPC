@@ -401,14 +401,28 @@ func TestDetectionRotationContinuesCapture(t *testing.T) {
 
 // TestDetectionObservationBoundary 防止截断、未知版本和错误坐标被解读成空场，从而提前结束在场区间。
 func TestDetectionObservationBoundary(t *testing.T) {
-	base := make([]byte, 21) // 一帧仅有一个人员框，同时作为每个变体的有效对照。
-	base[0], base[1], base[12] = 1, 1, 1
+	base := make([]byte, 21)                         // 一帧仅有一个人员框，同时作为每个变体的有效对照。
+	base[0], base[1], base[12] = 1, 1, 1             // 首个目标类别和响应版本独立，后续变体复用相同的合法坐标。
 	binary.LittleEndian.PutUint64(base[4:], 7000000) // 设备单调 PTS，无需与本机 UTC 建立映射。
 	binary.LittleEndian.PutUint16(base[17:], 10000)  // 框恰好覆盖右边界；万分比 10000 本身合法。
 	binary.LittleEndian.PutUint16(base[19:], 10000)  // 下边界同样闭合，裁剪后仍有面积。
 	_, boxes, err := decodeObservation(base)
 	if err != nil || len(boxes) != 1 || boxes[0].foot != (detectPoint{5000, 10000}) {
 		t.Fatal("full-frame bounds", err)
+	}
+	// v3 分数 100 合法；越界分数和旧类别强位均不能解释成有效观察。
+	scored := append(bytes.Clone(base), 100) // 从同一矩形构造带分数的布局，避免几何差异掩盖协议错误。
+	scored[0] = 3
+	if _, boxes, err := decodeObservation(scored); err != nil || len(boxes) != 1 || boxes[0].score != 100 {
+		t.Fatal("scored observation", err)
+	}
+	scored[21] = 101 // 最小非法分数比百分制上限多一，不能截断或钳到一百。
+	if _, _, err := decodeObservation(scored); err == nil {
+		t.Fatal("out of range score accepted")
+	}
+	scored[21], scored[3] = 65, 1 // 恢复有效分数，仅留下过时的人形整类强标志，检查迁移边界。
+	if _, _, err := decodeObservation(scored); err == nil {
+		t.Fatal("per-class strong flag accepted in v3")
 	}
 	for _, tc := range []struct {
 		name   string
@@ -417,7 +431,7 @@ func TestDetectionObservationBoundary(t *testing.T) {
 		{"shortHeader", func(b []byte) []byte { return b[:11] }},                                     // 保留半个 PTS 时不得读取越界。
 		{"shortBox", func(b []byte) []byte { return b[:20] }},                                        // 缺少坐标高字节时不得补零。
 		{"extraByte", func(b []byte) []byte { return append(b, 0) }},                                 // 不吞掉本协议未定义的尾随数据。
-		{"futureVersion", func(b []byte) []byte { b[0] = 3; return b }},                              // 新布局必须经过明确协商。
+		{"futureVersion", func(b []byte) []byte { b[0] = 4; return b }},                              // 新布局必须经过明确协商。
 		{"reserved", func(b []byte) []byte { b[3] = 1; return b }},                                   // 头部扩展不能被误解释成版本 1。
 		{"tooMany", func(b []byte) []byte { b[1] = 33; return append(b, make([]byte, 32*9)...) }},    // 长度匹配仍须满足业务上限。
 		{"zeroPTS", func(b []byte) []byte { clear(b[4:12]); return b }},                              // 无采集时钟不能定位到录像段。

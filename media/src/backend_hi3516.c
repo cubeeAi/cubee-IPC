@@ -63,11 +63,16 @@ static int cubee_device_dispatch(void *opaque,unsigned operation,const unsigned 
     struct cubee_hi3516 *s=opaque;
     if (operation == CUBEE_DEVICE_DETECT || operation == CUBEE_DEVICE_DETECT_STOP) {
         if (operation == CUBEE_DEVICE_DETECT_STOP)
-            return length ? -EINVAL : cubee_detector_close(&s->detector);
-        // 空请求沿用旧版输出；新请求一次带入版本、类型掩码和实际灵敏度。
-        if (length && (length != 3 || input[0] != 1 || !input[1] || input[1] > 15 || input[2] > 100))
-            return -EINVAL;
-        return cubee_detector_read(&s->detector, length ? input : NULL, output, capacity, written);
+            return length ? -EINVAL : cubee_detector_close(&s->detector); // 停止命令没有策略载荷，格式错误时不触碰现有通道。
+        // 保留空请求和三字节旧策略。新版本在取帧前校验三个接续下限。
+        if (length) {
+            if (!((length == 3 && input[0] == 1) || (length == 6 && input[0] == 2)) || // 先配对版本与长度，短报文不能继续读取后续字段。
+                !input[1] || input[1] > 15 || input[2] > 100) // 掩码允许三种物体及通用移动，零掩码应使用停止命令。
+                return -EINVAL;
+            if (length == 6 && (input[3] > 100 || input[4] > 100 || input[5] > 100)) // 每项都是无符号百分制，超过一百即拒绝整个新请求。
+                return -EINVAL;
+        }
+        return cubee_detector_read(&s->detector, length ? input : NULL, output, capacity, written); // 空载荷以空指针选择最早的三类目标兼容布局。
     }
     return cubee_device_apply(&s->device_control,operation,input,length,output,capacity,written);
 }

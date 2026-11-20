@@ -144,6 +144,74 @@ int cubee_detections(const float *v, unsigned char *out, size_t *length)
     return cubee_detections_selected(v, CUBEE_OBJECT_MASK, 50, out, length);
 }
 
+// cubee_filter_detections 先按产品类别预筛，再核对全类最高分和获胜类别自己的门槛。
+// v3 每框附带向下取整的百分制分数，供录像线程分别判断新建与接续。
+static int cubee_filter_detections(const float *v, unsigned mask, const float thresholds[4],
+                                   int scored, unsigned char *out, size_t *length)
+{
+    const unsigned stride = scored ? 10 : 9; // 步幅同时约束下一框起点与最终发送长度。
+    // 探测每个类别平面的一段连续分数，避免在每个位置来回跳读六个大平面。
+    enum { block = 48 }; // 每个平面连续读 192 字节，整帧只需复用一组命中标志。
+    _Static_assert(CUBEE_DETECT_ANCHORS % block == 0, "incomplete detection score block"); // 整除约束确保最后一个分块也能读取完整的连续平面。
+    struct cubee_box boxes[128]; // 在栈上保存排序前的候选，场景拥挤也不会扩容。
+    unsigned count = 0, kept = 0; // count 是原始候选数，kept 是抑制和裁剪后保留的框数。
+    for (unsigned base = 0; base < CUBEE_DETECT_ANCHORS; base += block) {
+        // 每个字节对应一个位置。等于门限也算命中，NaN 不能单独触发后续全类复核。
+        unsigned char hit[block] = {0}; // 同一位置只需有一个已选细类过线，即进入全类复核。
+        for (unsigned k = 0; k < sizeof(cubee_targets); k++) {
+            if (!cubee_targets[k] || !(mask & (1u << (cubee_targets[k] - 1)))) // 全类复核仍会读取这些类别，预筛只需要产品类的分数。
+                continue;
+            const float threshold = thresholds[cubee_targets[k]]; // 猫狗共享宠物门槛，轿车、公交、卡车共享车辆门槛。
+            const float *scores = v + (4 + k) * CUBEE_DETECT_ANCHORS + base; // 模型前四个平面为框几何，类别平面从偏移四开始。
+            for (unsigned i = 0; i < block; i++)
+                hit[i] |= scores[i] >= threshold; // 多个目标细类过阈值也只复核一次。
+        }
+        // 按原位置顺序收集；同分候选传给排序和 NMS 的顺序与逐位置扫描一致。
+        for (unsigned i = 0; i < block; i++) {
+            struct cubee_box b;
+            if (!hit[i] || !cubee_candidate(v + base + i, &b) ||
+                !(mask & (1u << (cubee_targets[b.label] - 1))) || b.score < thresholds[cubee_targets[b.label]]) // 预筛赢家可能被另一类反超，须再核对最终获胜类的下限。
+                continue;
+            if (count == 128) // 候选装不下时整帧报错，不能返回部分检测。
+                return -EOVERFLOW;
+            boxes[count++] = b; // 仅保留通过全类复核的候选，容量限制先于 NMS 生效。
+        }
+    }
+    // 按置信度选框后原地压紧，写入保留前缀不会覆盖还未扫描的候选。
+    qsort(boxes, count, sizeof(*boxes), cubee_box_order);
+    for (unsigned i = 0; i < count; i++) {
+        struct cubee_box b = boxes[i]; // 取值副本，再往数组前部压紧保留框，避免覆盖本候选。
+        unsigned k = 0;
+        while (k < kept && !cubee_overlap(&boxes[k], &b))
+            k++;
+        if (k != kept) // 已有更高分的保留框解释了这次命中。
+            continue;
+        if (kept == 32) // 传输固定上限由 Go 端独立复核。
+            return -EOVERFLOW;
+        // 前九字节布局在所有版本一致，低分接续框与普通框共用坐标裁剪和 NMS。
+        unsigned char *dst = out + 12 + stride * kept; // 仅覆盖当前保留框的位置，退化框可由下一候选重用。
+        dst[0] = cubee_targets[b.label]; // 线上传产品类别，COCO 细类只服务于前面的抑制判断。
+        cubee_coordinate(dst + 1, b.x - b.w / 2, 640); // 原图横向未加边，宽度即模型的 640 像素。
+        cubee_coordinate(dst + 3, b.y - b.h / 2 - 140,
+                         360); // 逆掉上边 140 像素，否则禁区纵坐标会整体偏移。
+        cubee_coordinate(dst + 5, b.x + b.w / 2, 640);
+        cubee_coordinate(dst + 7, b.y + b.h / 2 - 140, 360); // 下边界同样还原到 360 行传感器画面，再转万分比。
+        // 完全位于补边的框裁剪后没有面积，不能用作现场区域或越线依据。
+        if ((!memcmp(dst + 1, dst + 5, 2)) || (!memcmp(dst + 3, dst + 7, 2))) // 按量化后的端点判退化，与接收方使用同一坐标精度。
+            continue;
+        // v3 为有效输出框逐个写分数，v2 汇总类别强证据，v1 的保留位维持为零。
+        if (scored)
+            dst[9] = (unsigned char)(b.score * 100.0f); // 向下取整防止模型分数因四舍五入跨过起报门槛。
+        else if (out[0] == 2 && b.score >= thresholds[dst[0]] + 0.15f)
+            out[3] |= (unsigned char)(1u << (dst[0] - 1)); // 仅兼容路径汇总类别强标志，不能用它表示某个具体框。
+        boxes[kept++] = b; // 下一候选只与真正输出且仍有面积的框比较。
+    }
+    out[1] = (unsigned char)kept; // 最终数量只含通过几何与抑制校验的框。
+    *length = 12 + stride * kept; // 零框仍返回真实的十二字节时钟头。
+    return 0;
+}
+
+// cubee_detections_selected 为旧调用方保留连续灵敏度与三类目标统一门槛。
 int cubee_detections_selected(const float *v, unsigned mask, unsigned sensitivity,
                               unsigned char *out, size_t *length)
 {
@@ -152,60 +220,16 @@ int cubee_detections_selected(const float *v, unsigned mask, unsigned sensitivit
     // 50% 精确对应已有的 0.25 分数；两端分别为 0.65 与 0.10。
     float threshold = sensitivity <= 50 ? 0.25f + (50 - sensitivity) * 0.008f
                                         : 0.25f - (sensitivity - 50) * 0.003f;
-    // 探测每个类别平面的一段连续分数，避免在每个位置来回跳读六个大平面。
-    enum { block = 48 }; // 每个平面连续读 192 字节，整帧只需复用一组命中标志。
-    _Static_assert(CUBEE_DETECT_ANCHORS % block == 0, "incomplete detection score block");
-    struct cubee_box boxes[128]; // 在栈上保存排序前的候选，场景拥挤也不会扩容。
-    unsigned count = 0, kept = 0; // count 是原始候选数，kept 是抑制和裁剪后保留的框数。
-    for (unsigned base = 0; base < CUBEE_DETECT_ANCHORS; base += block) {
-        // 每个字节对应一个位置。等于门限也算命中，NaN 不能单独触发后续全类复核。
-        unsigned char hit[block] = {0};
-        for (unsigned k = 0; k < sizeof(cubee_targets); k++) {
-            if (!cubee_targets[k] || !(mask & (1u << (cubee_targets[k] - 1)))) // 全类复核仍会读取这些类别，预筛只需要产品类的分数。
-                continue;
-            const float *scores = v + (4 + k) * CUBEE_DETECT_ANCHORS + base;
-            for (unsigned i = 0; i < block; i++)
-                hit[i] |= scores[i] >= threshold; // 多个目标细类过阈值也只复核一次。
-        }
-        // 按原位置顺序收集；同分候选传给排序和 NMS 的顺序与逐位置扫描一致。
-        for (unsigned i = 0; i < block; i++) {
-            struct cubee_box b;
-            if (!hit[i] || !cubee_candidate(v + base + i, &b) ||
-                !(mask & (1u << (cubee_targets[b.label] - 1))))
-                continue;
-            if (count == 128) // 候选装不下时整帧报错，不能返回部分检测。
-                return -EOVERFLOW;
-            boxes[count++] = b;
-        }
-    }
-    // 按置信度选框后原地压紧，写入保留前缀不会覆盖还未扫描的候选。
-    qsort(boxes, count, sizeof(*boxes), cubee_box_order);
-    for (unsigned i = 0; i < count; i++) {
-        struct cubee_box b = boxes[i];
-        unsigned k = 0;
-        while (k < kept && !cubee_overlap(&boxes[k], &b))
-            k++;
-        if (k != kept) // 已有更高分的保留框解释了这次命中。
-            continue;
-        if (kept == 32) // 传输固定上限由 Go 端独立复核。
-            return -EOVERFLOW;
-        // 每框九字节依次为产品类别和左、上、右、下四个小端坐标。
-        unsigned char *dst = out + 12 + 9 * kept; // 仅覆盖当前保留框的位置，退化框可由下一候选重用。
-        dst[0] = cubee_targets[b.label];
-        cubee_coordinate(dst + 1, b.x - b.w / 2, 640); // 原图横向未加边，宽度即模型的 640 像素。
-        cubee_coordinate(dst + 3, b.y - b.h / 2 - 140,
-                         360); // 逆掉上边 140 像素，否则禁区纵坐标会整体偏移。
-        cubee_coordinate(dst + 5, b.x + b.w / 2, 640);
-        cubee_coordinate(dst + 7, b.y + b.h / 2 - 140, 360); // 下边界同样还原到 360 行传感器画面，再转万分比。
-        // 完全位于补边的框裁剪后没有面积，不能用作现场区域或越线依据。
-        if ((!memcmp(dst + 1, dst + 5, 2)) || (!memcmp(dst + 3, dst + 7, 2)))
-            continue;
-        // 新协议只在有效且实际输出的框中汇总强证据；旧协议保留位继续为零。
-        if (out[0] == 2 && b.score >= threshold + 0.15f)
-            out[3] |= (unsigned char)(1u << (dst[0] - 1));
-        boxes[kept++] = b; // 下一候选只与真正输出且仍有面积的框比较。
-    }
-    out[1] = (unsigned char)kept; // 最终数量只含通过几何与抑制校验的框。
-    *length = 12 + 9 * kept; // 此处一次性发布完整长度，零框仍有十二字节时钟头。
-    return 0;
+    const float thresholds[] = {0, threshold, threshold, threshold}; // 按产品编号填表，保留零号让共享筛选器可直接索引。
+    return cubee_filter_detections(v, mask, thresholds, 0, out, length);
+}
+
+// cubee_detections_scored 由新请求给出每个产品类的接续下限，过低的分数不占候选槽。
+int cubee_detections_scored(const float *v, unsigned mask, const unsigned char floors[3],
+                            unsigned char *out, size_t *length)
+{
+    if ((mask & ~CUBEE_OBJECT_MASK) || floors[0] > 100 || floors[1] > 100 || floors[2] > 100) // 移动位由独立帧差算法处理，物体筛选入口只接受三个产品类别。
+        return -EINVAL;
+    const float thresholds[] = {0, floors[0] / 100.0f, floors[1] / 100.0f, floors[2] / 100.0f}; // 整数百分值只在进入张量比较时换算为模型分数。
+    return cubee_filter_detections(v, mask, thresholds, 1, out, length);
 }

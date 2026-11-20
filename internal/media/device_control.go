@@ -93,7 +93,7 @@ func (p *Process) DeviceControl(ctx context.Context, operation byte, input []byt
 		return nil, &AudioError{Code: code}
 	}
 	// 检测端点每个结果最多 32 个框；损坏长度不能触发 JPEG 级别分配。
-	if operation == DeviceDetect && size > 12+32*9 || (operation == DeviceDetectStop || operation == DeviceOSD) && size != 0 || size > 512*1024 {
+	if operation == DeviceDetect && size > 12+32*10 || (operation == DeviceDetectStop || operation == DeviceOSD) && size != 0 || size > 512*1024 {
 		return nil, errors.New("device control response exceeds budget")
 	}
 	result := make([]byte, int(size))
