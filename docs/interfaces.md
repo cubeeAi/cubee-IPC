@@ -2,7 +2,7 @@
 
 ## Cubee MQTT
 
-基础连接仍以 [服务端交接](server-handoff-20261116.md)为准；本轮候选采用用户交付模型、[#66](https://github.com/cubeeAi/AiBot/issues/66)及本次确认的差异。审查副本 [RNHLKVOHWCHQ.tsl.json](../configs/products/RNHLKVOHWCHQ.tsl.json)含 14 个属性、5 个服务、2 个事件；导入模型不代表后端接口已经上线。CPU / 进程内存 / MMZ 仍不属于产品遥测属性。
+基础连接仍以 [服务端交接](server-handoff-20261116.md)为准；本轮候选采用用户交付模型、[#66](https://github.com/cubeeAi/AiBot/issues/66)及本次确认的差异。审查副本 [RNHLKVOHWCHQ.tsl.json](../configs/products/RNHLKVOHWCHQ.tsl.json)含 14 个属性、7 个服务、5 个事件（录像删除与格式化进度的新增定义见[删除同步方案](recording-deletion-sync-20261121.md)）；导入模型不代表后端接口已经上线。CPU / 进程内存 / MMZ 仍不属于产品遥测属性。
 
 设备连接 mqtt.cubee.chat:8883，验证 TLS 证书链与主机名；ClientId = Username = deviceId，密码为设备密钥。绑定授权码不作为 MQTT 密码，密钥不写日志。
 
