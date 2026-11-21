@@ -57,6 +57,10 @@ class StartupTests(unittest.TestCase):
             if p.name in ['net-tools.config','runtime.example.conf','test_startup.py'] or p.suffix=='.md': continue
             target = self.prefix/'sbin'/p.name if p.name=='cubee-service' else self.lib/p.name
             shutil.copyfile(p,target); target.chmod(0o700)
+        # 滤光片脚本来自单板目录，测试安装路径与公开启动包一致。
+        daylight = self.lib/'daylight-filter.sh'
+        shutil.copyfile(ROOT/'boards/hi3516cv610-sc4336p'/daylight.name, daylight)
+        daylight.chmod(0o700)
         shutil.copyfile(BB, self.prefix/'bin/busybox-net'); (self.prefix/'bin/busybox-net').chmod(0o700)
         for name in ['runsv','sv','svlogd','ipcalc']:
             (self.prefix/'bin'/name).symlink_to('busybox-net')
@@ -159,6 +163,31 @@ case "$*" in '-o -4 addr show dev eth0') cat "$FIXTURE_ROOT/current-address";; e
         result=subprocess.check_output([str(BB),'ash','-c','printf "%s" "$((4102444800+1))"'],text=True)
         self.assertEqual(result,'4102444801')
 
+    # 模拟厂家命令的输出，只记录寄存器写入，不访问主机硬件。
+    # 检查本板原值 0、高位已占用、读回异常和中途失败四种情况。
+    def test_daylight_filter_writes(self):
+        self.mock('bspmd.l', '#!/bin/sh\n[ "$*" = "0x11097400 4" ] || exit 1\necho "0000:  $DIRECTION 00000000"\n')
+        self.mock('bspmm', '#!/bin/sh\necho "$*" >> "$FIXTURE_ROOT/writes"\n[ "$1" != "$FAIL_AT" ]\n')
+        writes = self.root/'writes'
+        for direction, expected in [('00000000', '0x03'), ('000000A0', '0xa3')]:
+            with self.subTest(direction=direction):
+                # 在与板端相同的 ash 中解析方向寄存器并保留其余引脚。
+                writes.write_text('')
+                env = {'PATH': self.env['CUBEE_SYSTEM_PATH'], 'DIRECTION': direction}
+                result = self.call('daylight-filter.sh', env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(writes.read_text().splitlines(), [
+                    '0x17940090 0x00001170', '0x17940094 0x00001130',
+                    '0x11097400 '+expected, '0x1109700c 0x02'])
+        # 无可信方向时零写入；复用失败时不继续启用 GPIO 输出。
+        for direction, fail_at, count in [('invalid', '', 0), ('00000000', '0x17940094', 2)]:
+            with self.subTest(direction=direction, fail_at=fail_at):
+                writes.write_text('')
+                env = {'PATH': self.env['CUBEE_SYSTEM_PATH'], 'DIRECTION': direction, 'FAIL_AT': fail_at}
+                result = self.call('daylight-filter.sh', env=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(len(writes.read_text().splitlines()), count)
+
     # test_check_and_credential_permissions 先验证合法安装条件。
     # 随后放宽样例密钥权限，要求检查立即拒绝该配置。
     # 返回失败还不够，输出中也不能出现样例密钥内容。
@@ -189,9 +218,11 @@ case "$*" in '-o -4 addr show dev eth0') cat "$FIXTURE_ROOT/current-address";; e
         self.addCleanup(lambda: process.poll() is None and (process.terminate(),process.wait(timeout=3)))
         (self.run/'main.pid').write_text(str(process.pid)+'\n')
         self.env['CUBEE_PROC']='/proc'
+        self.mock('bspmd.l', '#!/bin/sh\ntouch "$FIXTURE_ROOT/gpio.called"\n')
         result=self.call('cubee-service','start')
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertIn('preserved',result.stdout)
+        self.assertFalse((self.root/'gpio.called').exists())
         self.assertIsNone(process.poll())
         self.assertFalse((self.run/'services').exists())
         self.assertFalse((self.root/'ip.calls').exists())

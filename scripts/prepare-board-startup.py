@@ -70,6 +70,10 @@ def main():
         target=opt/('sbin' if name=='cubee-service' else 'libexec')/name
         shutil.copyfile(ROOT/'tools/board-startup'/name,target)
         target.chmod(0o755 if name!='common.sh' else 0o644)
+    # 日间滤光片接线属于当前 iTOP 板型，随公开包交付并进入安装摘要。
+    daylight = opt/'libexec/daylight-filter.sh'
+    shutil.copyfile(ROOT/'boards/hi3516cv610-sc4336p/daylight-filter.sh', daylight)
+    daylight.chmod(0o755)
     # 仅为需要的工具创建入口链接。
     for name in ['runsv','runsvdir','sv','svlogd','ipcalc']:
         (opt/'bin'/name).symlink_to('busybox-net')

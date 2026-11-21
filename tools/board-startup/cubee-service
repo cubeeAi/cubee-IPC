@@ -25,6 +25,11 @@ cubee_check() {
     # 清单不能替代可执行文件与配置的实际存在性检查。
     [ -x "$CUBEE_APP" ] && [ -r "$CUBEE_APP_CONFIG" ] || return 1
     [ -x "$CUBEE_PREFIX/bin/busybox-net" ] || return 1
+    # 老配置缺少此项时跳过滤光片；显式开关只接受 0 或 1。
+    case "${CUBEE_DAYLIGHT_FILTER:-0}" in
+        0|1) ;;
+        *) cubee_fail 'CUBEE_DAYLIGHT_FILTER must be 0 or 1'; return 1 ;;
+    esac
     # 本安装方案只支持已核对的 eth0。
     [ "$CUBEE_IFACE" = eth0 ] || return 1
     # 时间下限先做数字格式检查。
@@ -75,6 +80,12 @@ case "${1:-status}" in
         # 锁冲突代表已有启动者，不并行重复启动。
         flock -n 9 || exit 0
         if cubee_supervised; then exit 0; fi
+        # S50 已加载 SC4336P 驱动。在主控开始采集前设定共用滤光片，每次启动监督器只执行一次。
+        # 已在运行的主控、仅查状态和关闭此配置的板卡都不会走到寄存器写入。
+        if [ "${CUBEE_DAYLIGHT_FILTER:-0}" = 1 ]; then
+            "$CUBEE_PREFIX/libexec/daylight-filter.sh" ||
+                printf '%s\n' 'Cubee: daylight filter setup failed; continuing startup' >&2
+        fi
         mkdir -p "$CUBEE_RUN/services" "$CUBEE_RUN/logs"
         # 网络、时间与 MAIN 分别监督。
         # 每项服务配置独立的有限轮转日志。

@@ -18,6 +18,7 @@ prepare-board-startup.py 只生成公开文件、板级补丁、安装与下一�
 ## 运行约定
 
 - runtime.example.conf 是 root 专用配置模板；安装到 /etc/cubee/runtime.conf，0600。父目录为 0700。
+- 当前 iTOP / SC4336P 模组使用 `CUBEE_DAYLIGHT_FILTER=1`。监督器首次启动前运行板级脚本设置日间滤光片，作用于直播和新录入的视频。已确认本板用 `0x02` 后直播颜色正常。仅预留 GPIO 的模组设为 `0`，旧配置缺省为 `0`。
 - device-secret 为另行安全提供的单行数据文件，0600；读取后只在应用环境中导出，不 source、不放在参数中。
 - S90 首先验证文件和权限，发现已有匹配主控立即保留；新运行链为 DHCP → 首次 NTP 同步 → MAIN。所有 ready、supervise 和轮转日志在 /run。
 - ntp-hook 只在已同步时写 RTC 和 time-floor；未同步 stratum=16 不作成功标记。失败继续有界间隔重试，不关闭 TLS 校验。
