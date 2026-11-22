@@ -350,17 +350,13 @@ func (r *Runner) once(job *recordJob) error {
 	// 首个非空快照已经同步到介质，才允许上层确认录像启动完成。
 	noticeID := ""
 	store.onCommit = func() {
-		// 预录可能横跨几个已过去的物理段。把抓图机会留给能覆盖当前画面的那一段。
-		currentCover := options.Mode != "events" || time.Now().UnixMicro() < store.index.StartUTCUS+int64(options.SegmentSeconds)*1_000_000
-		if currentCover && store.index.InitBytes > 0 && store.index.RecordingID != noticeID && !store.index.Complete {
-			noticeID = store.index.RecordingID
-			if r.options.OnRecording != nil {
-				notice := store.index
-				notice.Marks = nil
-				notice.Fragments = nil
-				notice.Reports = nil
-				r.options.OnRecording(notice)
-			}
+		if options.OnRecording != nil && wantsCoverNotice(store.index, noticeID, options.SegmentSeconds, time.Now().UnixMicro()) {
+			noticeID = store.index.ID
+			notice := store.index
+			notice.Marks = nil
+			notice.Fragments = nil // 抓图线程按需重读已落盘的分片，回调不借出可变索引。
+			notice.Reports = nil
+			options.OnRecording(notice)
 		}
 		if options.Mode == "continuous" && len(store.index.Fragments) > 0 {
 			job.readyOnce.Do(func() { job.ready <- nil })
@@ -606,4 +602,17 @@ func (r *Runner) Allowed() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.desired
+}
+
+// wantsCoverNotice 对全时录像保留每物理段一次通知。事件录像发送已进入抓图流程的
+// 各次提交，使封面可以等到真实录像范围持久化。回填的过期预录段不会开始抓图。
+func wantsCoverNotice(index Index, lastID string, segmentSeconds int, nowUS int64) bool {
+	if index.InitBytes == 0 {
+		return false
+	}
+	if index.Mode != "events" {
+		return !index.Complete && index.ID != lastID
+	}
+	// 首次通知必须还有机会取得实拍画面；末次通知供工作者核对最后一个 GOP。
+	return index.ID == lastID || (!index.Complete && nowUS < index.StartUTCUS+int64(segmentSeconds)*1_000_000)
 }

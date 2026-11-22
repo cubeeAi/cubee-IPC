@@ -153,7 +153,7 @@ schema 2 引入独立 recordingId、实际 AAC 标记和冻结事件。0.3.5 开
 
 每个完成全时段上报 recordingIndexed，来源为 local/sd0。detections 携带已确认的 person、vehicle、pet 在场区间，以及已配置规则命中的 behavior 和 ruleId。没有命中时为 []。目标或行为的 startAt 减段 startAt 即段内出现秒数。检测只随段末上报，每包至多 32 条检测、32 个覆盖区间和 16 KiB JSON；检测续包允许 media 为空。分包身份、原时间和字节冻结。独立 TF `.event` 发件箱在视频淘汰后仍保留未确认业务事实，上限 16384 条/64 MiB；满时拒绝新关键提交，保留旧项，不无限缓存或覆盖未确认事实。PUBACK 后才推进持久进度。
 
-缩略图只在段内真实抓取，上传前核对 PTS 属于该完成段的实际覆盖。申请使用 req/resp 的 getMediaUploadUrl；[请求 Schema](../configs/products/getMediaUploadUrl.request.schema.json)将五个 payload 字段列为必填。图片按 HTTPS PUT 原始字节直传，成功后冻结 mediaUploadCompleted；失败省略 mediaRef/ranges。预留 mediaRef 不当作已生效 thumbnailRef，签名 URL 不写入属性、索引、缓存或日志。
+缩略图只在段内真实抓取，上传前核对 PTS 属于该完成段的实际覆盖。事件录像按逻辑录像 ID 采集一张，首次失败可在后续物理段补抓。图片若跨切段返回，等待同一事件的物理分片提交，再按实际 PTS 归属。申请使用 req/resp 的 getMediaUploadUrl；[请求 Schema](../configs/products/getMediaUploadUrl.request.schema.json)将五个 payload 字段列为必填。图片按 HTTPS PUT 原始字节直传，成功后冻结 mediaUploadCompleted；失败省略 mediaRef/ranges。预留 mediaRef 不当作已生效 thumbnailRef，签名 URL 不写入属性、索引、缓存或日志。
 
 `thumbnail_upload.allowed_hosts` 必须显式配置，缺省关闭；只接受最多四个精确 COS 桶域名。用户本轮确认的域名已放入 device.example.json。其他返回域名、HTTP、非标准端口和重定向拒绝。失败最多三次有界尝试，过期重申用新 reqId，不给原请求续期。
 
