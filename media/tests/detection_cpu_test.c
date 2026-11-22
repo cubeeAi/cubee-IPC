@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 // 各平面的步幅特意不同，行尾也填入伪随机字节，以发现误把填充当有效图像的情况。
@@ -150,18 +151,172 @@ static void cubee_check_policy(void)
     // 高分接受框在版本二响应中带强证据，不能给屏蔽的类别设置标志。
     cubee_put(0, 0, 0.9f);
     assert(!cubee_detections_selected(head, 1, 50, wire, &n) && wire[3] == 1);
-    struct cubee_motion m = {0};
-    memset(yplane, 40, sizeof(yplane));
-    assert(!cubee_motion_sample(&m, yplane[0], sizeof(yplane[0]), 100));
-    // 整幅曝光变化被共同亮度抵消；小块真实局部移动仅在高灵敏度下通过。
+}
+
+// cubee_motion_rect 用网格坐标绘制受控场景；生产采样仍从完整 VPSS 尺寸和有填充的步幅读取。
+static void cubee_motion_rect(unsigned x, unsigned y, unsigned w, unsigned h, unsigned char level)
+{
+    for (unsigned row = 8 * y; row < 8 * (y + h); row++) // 填满网格对应源图范围，覆盖量与采样点相位无关。
+        memset(yplane[row] + 8 * x, level, 8 * w);
+}
+
+// cubee_motion_room 保留固定家具边缘，局部灯光以不同幅度照亮同一批表面。
+static void cubee_motion_room(int glow)
+{
+    memset(yplane, 90, sizeof(yplane));
+    cubee_motion_rect(18, 9, 39, 24, 125);
+    cubee_motion_rect(18, 27, 39, 6, 69); // 同一灯斑跨越相差明显的两块表面。
+    cubee_motion_rect(43, 11, 7, 13, 151); // 加入不随灯光移动的竖直边缘。
+    for (unsigned y = 10; y < 32; y++) {
+        for (unsigned x = 20; x < 58; x++) {
+            // 模拟灯光从中心衰减。正负两组亮度变化覆盖换色及开关的往返过程。
+            int weight = 38 - abs((int)x - 39) - abs((int)y - 21);
+            int value = yplane[8 * y][8 * x] + glow * weight / 38;
+            cubee_motion_rect(x, y, 1, 1, (unsigned char)value);
+        }
+    }
+}
+
+// cubee_motion_person 以头、躯干和双腿组成可移动轮廓。不同衣物亮度覆盖同向和反向边缘。
+static void cubee_motion_person(unsigned x, unsigned char body)
+{
+    cubee_motion_rect(x + 2, 10, 4, 5, 182);
+    cubee_motion_rect(x, 15, 8, 11, body);
+    cubee_motion_rect(x + 1, 26, 2, 9, 30); // 保留两腿间的空隙，测试不规则连通形状。
+    cubee_motion_rect(x + 5, 26, 2, 9, 30);
+}
+
+// cubee_motion_observe 只读取正式 0/1/2 结果，测试不直接修改内部轨迹来制造命中。
+static int cubee_motion_observe(struct cubee_motion *s, unsigned sensitivity)
+{
+    return cubee_motion_sample(s, yplane[0], sizeof(yplane[0]), sensitivity);
+}
+
+// cubee_check_motion_light 覆盖全局曝光、硬边局部闪光、渐变光斑和灯光变化时经过的人。
+static void cubee_check_motion_light(void)
+{
+    const int glow[] = {0, 58, -33, 49, 0, -30, 58, 0}; // 生产移动核只读 Y，颜色变化在此表现为不同强度的亮度变化。
+    for (unsigned sensitivity = 0; sensitivity <= 100; sensitivity += 50) {
+        struct cubee_motion motion = {0}, exposure = {0}, patch = {0}; // 全局、硬边和渐变光斑各自维护原始采样历史。
+        for (unsigned i = 0; i < 16; i++) {
+            memset(yplane, i % 2 ? 150 : 90, sizeof(yplane)); // 对照样本是变化幅度更大的整帧闪烁。
+            assert(cubee_motion_observe(&exposure, sensitivity) == 0);
+            // 与原故障初次复现一致的 128×112 固定亮块，硬边可能留下同一位置的轮廓。
+            memset(yplane, 90, sizeof(yplane));
+            cubee_motion_rect(15, 10, 16, 14, i % 2 ? 130 : 90);
+            assert(cubee_motion_observe(&patch, sensitivity) == 0);
+            cubee_motion_room(glow[i % (sizeof(glow) / sizeof(glow[0]))]);
+            assert(cubee_motion_observe(&motion, sensitivity) == 0);
+        }
+    }
+
+    for (unsigned outfit = 0; outfit < 2; outfit++) {
+        struct cubee_motion motion = {0};
+        // 人从反光区域内部开始移动，避免测试只在其离开光斑时取得有效命中。
+        for (unsigned i = 0; i < sizeof(glow) / sizeof(glow[0]); i++) {
+            cubee_motion_room(glow[i]);
+            if (i > 0)
+                cubee_motion_person(19 + 4 * i, outfit ? 220 : 35); // 同样轨迹分别用亮衣和深衣测试。
+            int moved = cubee_motion_observe(&motion, 50);
+            if (i < 2)
+                assert(moved == 0); // 基线及首个区域变化都不能单独触发。
+            if (i == 3 || i == 5) // 首次检出与后续持续检出都应处于反光范围内。
+                assert(moved != 0); // 在灯仍变化、且人还位于光斑中时必须检出。
+        }
+    }
+}
+
+// cubee_motion_weather 在低分辨率网格上合成可复现的雨线或雪点。
+// 每格的散点位置按帧变化，各格错开相位，避免把降水绘制成整片平移的前景。
+static void cubee_motion_weather(unsigned frame, int snow)
+{
+    memset(yplane, 80, sizeof(yplane));
+    for (unsigned row = 0; row < 6; row++) {
+        for (unsigned col = 0; col < 11; col++) {
+            unsigned x = 1 + 7 * col + (row * 11 + col * 3 + frame * (1 + row % 3)) % 4;
+            unsigned y = 1 + 7 * row + (row * 3 + col * 5 + frame * (1 + col % 3)) % 4;
+            unsigned char level = 170 + (row + col + frame) % 3 * 15; // 雨雪出现时明显大于亮度噪声门槛。
+            cubee_motion_rect(x, y, 1, 1, level);
+            if (!snow) // 雨有一条纵向拖尾，雪只有一个亮点。
+                cubee_motion_rect(x, y + 1, 1, 1, level);
+        }
+    }
+}
+
+// cubee_motion_leaves 让多片相连的枝叶以不同相位来回晃动，最大摆幅小于均衡档确认距离。
+static void cubee_motion_leaves(unsigned frame)
+{
+    const unsigned sway[] = {0, 1, 2, 1}; // 摆动持续整段，不能仅靠等待固定数量的帧去除。
+    memset(yplane, 118, sizeof(yplane));
+    for (unsigned i = 0; i < 12; i++) {
+        unsigned x = 18 + 3 * i + sway[frame % 4];
+        unsigned y = 6 + i % 4 * 4 + sway[(frame + 1) % 4];
+        cubee_motion_rect(x, y, 5, 6, 42);
+        cubee_motion_rect(x + 1, y + 1, 2, 3, 72);
+    }
+}
+
+// cubee_check_motion_outdoor 回归连续降水、重复摆动以及干扰同时出现时的正常目标。
+static void cubee_check_motion_outdoor(void)
+{
+    for (unsigned scene = 0; scene < 3; scene++) {
+        struct cubee_motion motion = {0}, crossing = {0}; // 同一套环境，两条独立时间线避免在场历史污染空场样本。
+        // 枝叶与人的边缘会短暂相连，给重新建立轨迹多两次采样。
+        unsigned last = scene == 2 ? 6 : 4;
+        int hit = 0;
+        for (unsigned frame = 0; frame < 16; frame++) {
+            if (scene == 2) // 叶片大小足以形成连通区域，必须依赖区域关联和位移抑制。
+                cubee_motion_leaves(frame);
+            else
+                cubee_motion_weather(frame, scene == 1);
+            assert(cubee_motion_observe(&motion, 50) == 0);
+            if (frame >= 3 && frame <= 11) // 先确认空场再加入人，使两个过程在同一连续采样中发生。
+                cubee_motion_person(4 + 5 * frame, 31);
+            int moved = cubee_motion_observe(&crossing, 50);
+            if (frame <= 3) // 直到出现人物首个候选时都不允许单帧触发。
+                assert(moved == 0);
+            if (frame >= 4 && frame <= last)
+                hit |= moved;
+        }
+        assert(hit); // 雨雪内至迟第二次观察检出，树叶内至迟第四次。
+    }
+}
+
+// cubee_check_motion_confirmation 核对高低档、孤立候选及采集断开后重新建立基线。
+static void cubee_check_motion_confirmation(void)
+{
+    struct cubee_motion high = {0}, low = {0};
     memset(yplane, 100, sizeof(yplane));
-    assert(!cubee_motion_sample(&m, yplane[0], sizeof(yplane[0]), 100));
-    struct cubee_motion low = m; // 低档和高档共用同一历史基线，对比相同局部变化。
-    for (unsigned y = 0; y < 64; y++)
-        memset(yplane[y], 180, 64);
-    assert(cubee_motion_sample(&m, yplane[0], sizeof(yplane[0]), 100) == 2);
-    assert(!cubee_motion_sample(&low, yplane[0], sizeof(yplane[0]), 0));
-    assert(!cubee_motion_sample(&m, yplane[0], sizeof(yplane[0]), 100)); // 同一亮块持续存在但已停止变化，帧差应自然结束。
+    assert(!cubee_motion_observe(&high, 100));
+    assert(!cubee_motion_observe(&low, 0));
+    // 小且低对比度的物体，高灵敏度可确认；其他位置的小块不得继承已确认轨迹。
+    cubee_motion_rect(12, 10, 5, 7, 121);
+    assert(!cubee_motion_observe(&high, 100));
+    assert(!cubee_motion_observe(&low, 0));
+    memset(yplane, 100, sizeof(yplane));
+    cubee_motion_rect(16, 10, 5, 7, 121);
+    assert(cubee_motion_observe(&high, 100) == 2); // 高档确认同一低对比度物体移动。
+    assert(!cubee_motion_observe(&low, 0)); // 同一亮度序列低档保持抑制。
+    high.ready = 0;
+    memset(yplane, 100, sizeof(yplane));
+    assert(!cubee_motion_observe(&high, 100));
+    cubee_motion_rect(12, 10, 5, 7, 121);
+    assert(!cubee_motion_observe(&high, 100));
+    // 一亮一灭的两块区域相隔大半张画面，连续采样也不能为同一目标投票。
+    memset(yplane, 100, sizeof(yplane));
+    cubee_motion_rect(60, 10, 5, 7, 121);
+    assert(!cubee_motion_observe(&high, 100));
+    memset(yplane, 100, sizeof(yplane));
+    cubee_motion_rect(56, 10, 5, 7, 121);
+    assert(cubee_motion_observe(&high, 100) == 2);
+    // 模拟 VPSS PTS 中断。重置后先更新亮度基线，下一帧也不能继承中断前的区域。
+    high.ready = 0;
+    memset(yplane, 100, sizeof(yplane));
+    cubee_motion_rect(52, 10, 5, 7, 121);
+    assert(!cubee_motion_observe(&high, 100));
+    memset(yplane, 100, sizeof(yplane));
+    cubee_motion_rect(48, 10, 5, 7, 121);
+    assert(!cubee_motion_observe(&high, 100));
 }
 
 // cubee_check_scored 核对新请求的逐类门槛、真实分数和不同版本的框长度。
@@ -184,10 +339,14 @@ static void cubee_check_scored(void)
     assert(wire[12] == 1 && wire[21] == 55 && wire[22] == 3 && wire[31] == 40); // 按绝对字节偏移解码两行，能发现写分数时覆盖下一行类别的错误。
 }
 
+// main 依次验证两种检测输出、环境干扰序列及现有 NV21 转换和候选边界。
 int main(void)
 {
     cubee_check_scored();
     cubee_check_policy();
+    cubee_check_motion_light();
+    cubee_check_motion_outdoor();
+    cubee_check_motion_confirmation();
     memset(head, 0, sizeof(head)); // 后续旧协议回归仍从空张量开始。
     cubee_check_pixels();
     cubee_check_scores();

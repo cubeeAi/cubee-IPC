@@ -2,18 +2,37 @@
 #define CUBEE_DETECTION_CPU_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 // 三个目标类别依次占低三位，第四位请求同一帧上的移动侦测。
 enum { CUBEE_OBJECT_MASK = 7, CUBEE_MOTION_MASK = 8 };
 
-// cubee_motion 只保留上一幅 80×45 的亮度网格，帧不连续时调用者清零 ready。
+// 相邻网格点相隔 8 个亮度像素，保留最大的 32 个区域用于跨帧关联。
+enum { CUBEE_MOTION_WIDTH = 80, CUBEE_MOTION_HEIGHT = 45, CUBEE_MOTION_REGIONS = 32 };
+
+// cubee_motion_region 保存闭区间边界和轨迹起点；两倍中心坐标保留半格精度。
+struct cubee_motion_region {
+    unsigned char left, top, right, bottom;
+    unsigned char origin_x2, origin_y2;
+    signed char polarity; // 轮廓主要变亮、变暗或混合时分别取 1、-1、0。
+    uint16_t cells;
+    unsigned char hold; // 最近两次观察内有足够位移才继续上报。
+};
+
+// cubee_motion 由单个分析工作者拥有。固定工作区避免在控制线程栈上放置整张标记网格。
+// 帧不连续时调用者清零 ready，下一次取样同时丢弃旧亮度基线和区域轨迹。
 struct cubee_motion {
-    unsigned char previous[80 * 45];
+    unsigned char previous[CUBEE_MOTION_WIDTH * CUBEE_MOTION_HEIGHT];
+    unsigned char changed[CUBEE_MOTION_WIDTH * CUBEE_MOTION_HEIGHT]; // 先存局部差分掩码，再由连通分析消费。
+    int16_t delta[CUBEE_MOTION_WIDTH * CUBEE_MOTION_HEIGHT];
+    uint16_t queue[CUBEE_MOTION_WIDTH * CUBEE_MOTION_HEIGHT]; // 连通区域每个网格最多入队一次。
+    struct cubee_motion_region regions[CUBEE_MOTION_REGIONS];
+    unsigned count, sensitivity;
     int ready;
 };
 
 // cubee_motion_sample 从 640×360 的亮度平面采样；调用者保证 stride 足以覆盖每行。
-// 返回 0、1、2 分别表示静止、移动和强移动；首帧仅更新基线。
+// 首帧仅更新基线；返回 0、1、2 分别表示未确认、已确认移动和已确认强移动。
 int cubee_motion_sample(struct cubee_motion *state, const unsigned char *yplane, size_t stride,
                         unsigned sensitivity);
 

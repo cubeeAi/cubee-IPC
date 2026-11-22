@@ -105,37 +105,201 @@ static int cubee_candidate(const float *head, struct cubee_box *box)
            box->w > 0 && box->h > 0;
 }
 
-// cubee_motion_sample 用相邻帧同位置的亮度差确认画面移动，首次采样仅建立基线。
+// cubee_motion_residual 返回亮度变化超出两侧范围的有符号残差。
+// 同一区域一起增减亮度，或渐变光斑的一侧逐渐变亮时，差值仍落在邻域范围内。
+static int cubee_motion_residual(int value, int a, int b)
+{
+    int low = a < b ? a : b, high = a > b ? a : b;
+    if (value < low)
+        return value - low;
+    return value > high ? value - high : 0;
+}
+
+// cubee_motion_mark 保留在横向或纵向明显偏离局部光照变化的网格点。
+// 从两侧相隔六格处取参考，物体位移形成的局部轮廓仍可进入下一步连通分析。
+static void cubee_motion_mark(struct cubee_motion *s, int noise)
+{
+    const unsigned width = CUBEE_MOTION_WIDTH, height = CUBEE_MOTION_HEIGHT, radius = 6; // 邻域跨度为原亮度平面 48 像素。
+    for (unsigned y = 0; y < height; y++) {
+        unsigned top = y >= radius ? y - radius : 0; // 划到画面边缘时缩短取样距离。
+        unsigned bottom = y + radius < height ? y + radius : height - 1;
+        for (unsigned x = 0; x < width; x++) {
+            unsigned left = x >= radius ? x - radius : 0;
+            unsigned right = x + radius < width ? x + radius : width - 1;
+            unsigned i = y * width + x;
+            int value = s->delta[i]; // 使用带符号的帧差，变暗与变亮使用相同门槛。
+            int horizontal = cubee_motion_residual(value, s->delta[y * width + left],
+                                                   s->delta[y * width + right]);
+            int vertical = cubee_motion_residual(value, s->delta[top * width + x],
+                                                 s->delta[bottom * width + x]);
+            int residual = abs(horizontal) >= abs(vertical) ? horizontal : vertical; // 保留仅沿一个方向可见的窄轮廓。
+            s->changed[i] = residual <= -noise ? 1 : residual >= noise ? 2 : 0;
+        }
+    }
+    // 用相邻变化点筛掉零散扰动，再用连通区域决定是否有足够面积。
+    // 亮度差已用完，复用其缓冲写入过滤结果，读取掩码时不受遍历顺序影响。
+    for (unsigned y = 0; y < height; y++) {
+        for (unsigned x = 0; x < width; x++) {
+            unsigned i = y * width + x;
+            s->delta[i] = 0;
+            if (!s->changed[i])
+                continue;
+            unsigned support = 0;
+            for (unsigned ny = y > 0 ? y - 1 : y; ny <= y + 1 && ny < height; ny++)
+                for (unsigned nx = x > 0 ? x - 1 : x; nx <= x + 1 && nx < width; nx++)
+                    support += s->changed[ny * width + nx] != 0;
+            if (support >= 4)
+                s->delta[i] = s->changed[i]; // 保留主导明暗方向给跨帧匹配，不在此加权面积。
+        }
+    }
+    for (unsigned i = 0; i < width * height; i++)
+        s->changed[i] = (unsigned char)s->delta[i];
+}
+
+// cubee_motion_component 消费从 seed 可达的八邻域，保留空间相连的斜向轮廓。
+// 入队时清除标记，队列至多容纳整个网格，不会因雨雪密集而增长。
+static struct cubee_motion_region cubee_motion_component(struct cubee_motion *s, unsigned seed)
+{
+    const unsigned width = CUBEE_MOTION_WIDTH, height = CUBEE_MOTION_HEIGHT;
+    struct cubee_motion_region r = {.left = width - 1, .top = height - 1}; // 从有效坐标极值收紧真实边界。
+    unsigned tail = 1, positive = s->changed[seed] == 2;
+    s->queue[0] = seed;
+    s->changed[seed] = 0; // 种子已入队，后续邻居不能再把它加入。
+    for (unsigned head = 0; head < tail; head++) {
+        unsigned i = s->queue[head], x = i % width, y = i / width;
+        if (x < r.left)
+            r.left = x;
+        if (x > r.right)
+            r.right = x;
+        if (y < r.top)
+            r.top = y;
+        if (y > r.bottom)
+            r.bottom = y;
+        // 边缘网格只遍历画面内邻居，已入队的中心点会自动跳过。
+        for (unsigned ny = y > 0 ? y - 1 : y; ny <= y + 1 && ny < height; ny++) {
+            for (unsigned nx = x > 0 ? x - 1 : x; nx <= x + 1 && nx < width; nx++) {
+                unsigned neighbor = ny * width + nx;
+                if (s->changed[neighbor]) {
+                    positive += s->changed[neighbor] == 2;
+                    s->changed[neighbor] = 0;
+                    s->queue[tail++] = neighbor;
+                }
+            }
+        }
+    }
+    r.cells = tail; // 统计实际变化点，稀疏候选不能利用宽包围框凑面积。
+    // 主导符号用于区分同一物体的进入边和离开边。含不同明暗纹理的区域可照常关联。
+    r.polarity = positive * 4 >= tail * 3 ? 1 : positive * 4 <= tail ? -1 : 0;
+    r.origin_x2 = r.left + r.right; // 关联成功后才继承旧轨迹的位移起点。
+    r.origin_y2 = r.top + r.bottom;
+    return r;
+}
+
+// cubee_motion_match 在上一帧尚未使用的区域中找最近者。
+// 横纵位移各自受两帧较大框的尺度约束，容许快速移动时轮廓分离一小段距离。
+static int cubee_motion_match(const struct cubee_motion *s, const struct cubee_motion_region *r,
+                               const unsigned char used[CUBEE_MOTION_REGIONS])
+{
+    int match = -1, best = 2 * (CUBEE_MOTION_WIDTH + CUBEE_MOTION_HEIGHT); // 初值大于任意两框的中心距离。
+    for (unsigned i = 0; i < s->count; i++) {
+        const struct cubee_motion_region *p = &s->regions[i];
+        int dx = abs((r->left + r->right) - (p->left + p->right));
+        int dy = abs((r->top + r->bottom) - (p->top + p->bottom));
+        int pw = p->right - p->left + 1, rw = r->right - r->left + 1;
+        int ph = p->bottom - p->top + 1, rh = r->bottom - r->top + 1;
+        // 离开边会出现在上一位置，但不能吸走进入边的轨迹。
+        if (r->polarity * p->polarity < 0)
+            continue;
+        // 合并或分裂会让中心突跳。尺度变化明显的区域从新轨迹开始。
+        if (pw * 2 > rw * 3 || rw * 2 > pw * 3 || ph * 2 > rh * 3 || rh * 2 > ph * 3)
+            continue;
+        // 框尺度之外再留四格作为采样间隔内的关联余量，同时禁止一条旧轨迹给多个新区域投票。
+        if (!used[i] && dx <= (pw > rw ? pw : rw) + 8 && dy <= (ph > rh ? ph : rh) + 8 &&
+            dx + dy < best) { // 使用曼哈顿距离，等距时优先上一帧更大的候选。
+            match = (int)i;
+            best = dx + dy;
+        }
+    }
+    return match;
+}
+
+// cubee_motion_sample 在相邻有效样本中确认同一区域。门槛按局部残差的连通面积计算，
+// 只有关联上上一帧并离开轨迹起点的区域才能首次触发。轨迹断开后重新确认。
 int cubee_motion_sample(struct cubee_motion *s, const unsigned char *yplane, size_t stride,
                         unsigned sensitivity)
 {
-    int16_t delta[80 * 45];
-    int sum = 0;
-    for (unsigned y = 0; y < 45; y++) {
-        const unsigned char *row = yplane + (8 * y + 4) * stride;
-        for (unsigned x = 0; x < 80; x++) {
-            unsigned i = y * 80 + x;
+    const unsigned width = CUBEE_MOTION_WIDTH, height = CUBEE_MOTION_HEIGHT;
+    for (unsigned y = 0; y < height; y++) {
+        const unsigned char *row = yplane + (8 * y + 4) * stride; // 使用网格中心的亮度，保留 SDK 步幅。
+        for (unsigned x = 0; x < width; x++) {
+            unsigned i = y * width + x;
             unsigned char value = row[8 * x + 4];
-            // 只保留降采样亮度；没有图像通过控制 socket 离开媒体服务。
-            delta[i] = (int)value - s->previous[i];
-            s->previous[i] = value;
-            sum += delta[i];
+            s->delta[i] = value - s->previous[i];
+            s->previous[i] = value; // 帧缓冲归还后，只保留降采样数据供下次比较。
         }
     }
-    if (!s->ready) {
+    if (!s->ready || s->sensitivity != sensitivity) {
+        // 停用、采集断开或门槛变更后，旧候选不能给新观测提供确认依据。
         s->ready = 1;
+        s->sensitivity = sensitivity;
+        s->count = 0; // 旧数组无需清零，数量决定哪些条目可被匹配。
         return 0;
     }
-    // 扣除整帧共同亮度偏移，避免均匀曝光跳变被计作局部移动。
-    int shift = sum / (80 * 45);
-    int noise = 30 - (int)sensitivity / 5;
-    unsigned changed = 0;
-    for (unsigned i = 0; i < 80 * 45; i++)
-        changed += abs(delta[i] - shift) >= noise;
-    // 灵敏度越高，像素变化幅度和所需变化面积都越小。
-    unsigned area = 180 - sensitivity * 3 / 2;
-    // 两倍触发面积作为本次移动的强证据，供自动模式决定是否需要连续确认。
-    return changed >= 2 * area ? 2 : (changed >= area);
+
+    cubee_motion_mark(s, 30 - (int)sensitivity / 5);
+    unsigned min_cells = 45 - sensitivity * 3 / 8; // 三档分别为 45、27、8 个连通点。
+    // 中心以两倍网格表示。均衡档要求移动至少三格，抑制小范围原地摆动。
+    int travel2 = 8 - (int)sensitivity / 25;
+    struct cubee_motion_region next[CUBEE_MOTION_REGIONS]; // 本次候选独立保存，直到与上一帧全部匹配完。
+    unsigned count = 0;
+    for (unsigned i = 0; i < width * height; i++) {
+        if (!s->changed[i])
+            continue; // 连通区域内已处理的点也已经被标记为零。
+        struct cubee_motion_region region = cubee_motion_component(s, i);
+        // 雨点、雪点和稀疏噪声分别按连通区域过滤，不把整幅画面的小变化累加。
+        if (region.cells < min_cells || region.right - region.left < 2 || region.bottom - region.top < 2)
+            continue;
+        // 有界队列优先保留大轮廓。按面积降序关联，避免小碎片抢占更明显的轨迹。
+        unsigned at = count;
+        while (at > 0 && next[at - 1].cells < region.cells)
+            at--;
+        if (at == CUBEE_MOTION_REGIONS)
+            continue;
+        if (count < CUBEE_MOTION_REGIONS)
+            count++;
+        if (at + 1 < count)
+            memmove(next + at + 1, next + at, (count - at - 1) * sizeof(*next));
+        next[at] = region;
+    }
+
+    int moved = 0;
+    unsigned char used[CUBEE_MOTION_REGIONS] = {0}; // 仅针对上一帧，一条历史最多接续一次。
+    for (unsigned i = 0; i < count; i++) {
+        struct cubee_motion_region *r = &next[i];
+        int j = cubee_motion_match(s, r, used);
+        if (j < 0)
+            continue; // 新区域至少等下一次有效观察。
+        const struct cubee_motion_region *p = &s->regions[j];
+        used[j] = 1;
+        int dx = abs(r->origin_x2 - p->origin_x2), dy = abs(r->origin_y2 - p->origin_y2);
+        // 超过位移门槛时以当前区域为新起点。允许一拍内短暂停顿，
+        // 避免轨迹停住后同一位置反复变化仍持续被报为移动。
+        if (dx >= travel2 || dy >= travel2) {
+            r->hold = 2;
+        } else {
+            r->origin_x2 = p->origin_x2;
+            r->origin_y2 = p->origin_y2;
+            r->hold = p->hold > 0 ? p->hold - 1 : 0;
+        }
+        if (r->hold) {
+            int strength = r->cells >= 2 * min_cells ? 2 : 1; // 聚合最强的单一区域，不把无关轨迹加成强移动。
+            if (strength > moved)
+                moved = strength;
+        }
+    }
+    memcpy(s->regions, next, count * sizeof(*next)); // 上一帧缺席的区域到此过期，不给更晚的帧补投票。
+    s->count = count;
+    return moved;
 }
 
 // 旧空载荷协议和独立模型验收仍使用三类、50% 的基准门限。

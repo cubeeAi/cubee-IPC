@@ -27,7 +27,7 @@ struct cubee_detector {
     // id 由 ACL 分配，是否已取得有效 ID 由 loaded 单独记录。
     uint32_t id; // 零也可能是有效槽号，不能依靠其值判断是否需要卸载。
     // 每秒核对一次两类实时可用内存，压力过高时由调用方回收本分析代际。
-    struct cubee_motion motion; // 仅在选择移动类型且采集时间连续时沿用亮度基线。
+    struct cubee_motion motion; // 仅在选择移动类型且采集连续时沿用亮度基线与区域轨迹。
     uint64_t motion_pts;
     unsigned samples; // 仅供串行调用方节流内存检查，溢出不影响帧时间戳。
     // 四个所有权标志分别对应全局运行时、设备、模型和专用 VPSS 输出。
@@ -278,36 +278,49 @@ int cubee_detector_read(struct cubee_detector **owner, const unsigned char *poli
     }
     struct cubee_detector *s = *owner;
     // 压力检查频率约为一秒一次；低内存通过错误响应触发释放和有限退避。
-    if ((s->samples++ % 3) == 0 && (cubee_mmz_kib() < 8192 || cubee_available_kib() < 12288))
+    if ((s->samples++ % 3) == 0 && (cubee_mmz_kib() < 8192 || cubee_available_kib() < 12288)) {
+        s->motion.ready = 0;
         return -ENOMEM;
+    }
     ot_video_frame_info f = {0}; // 帧信息仅在一次取帧和归还之间有效。
-    if (ss_mpi_vpss_get_chn_frame(0, 2, &f, 650)) // 取帧有时限，传感器停顿时控制工作者可以退出。
+    // 取帧有时限，传感器停顿时控制工作者可以退出。失败也会使下一帧重新建立基线。
+    if (ss_mpi_vpss_get_chn_frame(0, 2, &f, 650)) {
+        s->motion.ready = 0;
         return -ETIMEDOUT;
+    }
     // 使用原始 VPSS 采集 PTS，与同组主路录像的采集时钟对齐。
     uint64_t pts = f.video_frame.pts; // 在向 SDK 归还帧前保存本次采集时刻。
     int moved = 0; // 移动强度来自当前亮度网格，不能由目标模型分数代替。
-    // 取消移动、丢帧超过两次采样或 PTS 回退时重新建立基线。
+    // 取消移动、两次有效采样间隔超过 750 ms 或 PTS 回退时重新建立基线。
     if (!(mask & CUBEE_MOTION_MASK) || pts <= s->motion_pts || pts - s->motion_pts > 750000)
         s->motion.ready = 0; // 缺少连续基线时首帧只重建亮度参考。
     s->motion_pts = pts;
     int packed = cubee_pack(&f.video_frame, s->mem[0], mask & CUBEE_MOTION_MASK ? &s->motion : NULL,
                             sensitivity, &moved); // 返回前已将有效区域拷入模型持有的内存。
     // 同步执行 NPU 前已归还 SDK 帧，写卡和平台连接不持有此通道的缓冲。
-    if (ss_mpi_vpss_release_chn_frame(0, 2, &f) || packed || !pts)
+    if (ss_mpi_vpss_release_chn_frame(0, 2, &f) || packed || !pts) {
+        s->motion.ready = 0;
         return -EIO;
-    if (objects && svp_acl_mdl_execute(s->id, s->sets[0], s->sets[1])) // 执行成功后才能解释非缓存设备缓冲中的输出。
+    }
+    // 推理失败时本次结果不会交给 Go，也不能为下一次移动结果提供证据。
+    if (objects && svp_acl_mdl_execute(s->id, s->sets[0], s->sets[1])) {
+        s->motion.ready = 0;
         return -EIO;
+    }
     // 头部保留位显式为零，接收方遇到未知布局会拒绝，以免污染录像时间轴。
     memset(out, 0, 12);
     out[0] = policy ? policy[0] + 1 : 1; // 空请求返回 v1，显式策略版本一和二分别返回 v2 和 v3。
     out[3] = moved == 2 ? CUBEE_MOTION_MASK : 0; // 零框也可能出现强移动，头部命中位由同一张 VPSS 帧产生。
-    out[2] = moved != 0; // v2 和 v3 的帧差命中不占用空间框。
+    out[2] = moved != 0; // v2 和 v3 的已确认移动不占用空间框。
     for (unsigned i = 0; i < 8; i++)
         out[4 + i] = (unsigned char)(pts >> (8 * i));
     *written = 12; // 纯移动或零目标回复使用完整时间头，允许录像水位继续推进。
     if (!objects)
         return 0;
-    if (scored)
-        return cubee_detections_scored(s->mem[3], mask & CUBEE_OBJECT_MASK, policy + 3, out, written); // 三个接续下限随本次请求同步借用，不缓存跨请求的指针。
-    return cubee_detections_selected(s->mem[3], mask & CUBEE_OBJECT_MASK, sensitivity, out, written); // 上一个同步执行的检测头只在下一次推理前有效。
+    // 同步借用本次检测头和请求内的接续下限，响应失败时废弃本次移动观察。
+    int rc = scored ? cubee_detections_scored(s->mem[3], mask & CUBEE_OBJECT_MASK, policy + 3, out, written) :
+                      cubee_detections_selected(s->mem[3], mask & CUBEE_OBJECT_MASK, sensitivity, out, written);
+    if (rc)
+        s->motion.ready = 0;
+    return rc;
 }
