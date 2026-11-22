@@ -6,7 +6,7 @@
 // 分页测试跨越多页，游标变化和 ID 去重共同约束完整性。
 // 取消错误与合法空结果要明确区分，命令行才能返回正确退出状态。
 // 故障输入只在本地临时目录中运行，不会开启传感器、音频或网络服务。
-// 当前没有真实事件检测源，event 拒绝测试不能标作事件录制完成。
+// 协议的事件枚举为复数 events，拒绝拼写错误和组合枚举。
 // 主机时间只用于选取合法 UTC 起点，受控 PTS 间隔决定每个样本范围。
 // 大幅 UTC 跳变单独建文件，但不改写之前已经提交的历史时间。
 // 帧元数据的 Sequence 与 ObservedAt 不参与 C 线协议序列化。
@@ -241,13 +241,13 @@ func TestIndexRejectsUnsafeOffsets(t *testing.T) {
 	}
 }
 
-// TestModesAreExclusiveAndStaleInputWaitsForKey 核对明确未实现的事件模式。
+// TestModesAreExclusiveAndStaleInputWaitsForKey 核对不合法的枚举拼写。
 // 已超时的排队帧不能变成当前录像，也不能无限保留到磁盘恢复。
 // 关闭录像与模式选择是独立概念，不接受同时启用两个模式。
 func TestModesAreExclusiveAndStaleInputWaitsForKey(t *testing.T) {
-	// 未来事件模式当前没有检测与预录后端，必须显式拒绝启用。
+	// 协议只接受复数 events，单数 event 不是有效的设置。
 	// 组合字符串和空模式也不能静默回退为 continuous。
-	// 此处仅验证选择约束，未将事件模式标作实际录像能力。
+	// 实际窗口写入由事件引擎测试覆盖。
 	for _, mode := range []string{"event", "continuous,event", "both", ""} {
 		options := testOptions()
 		options.Mode = mode

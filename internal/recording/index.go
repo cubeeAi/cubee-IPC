@@ -51,7 +51,7 @@ type Index struct {
 	Marks []detectionMark `json:"marks,omitempty"`
 	// RecordingID 是独立业务身份，与物理名称无关且覆盖后也不复用。
 	RecordingID string `json:"recordingId,omitempty"`
-	// Reports 在完成时冻结，旧视频索引没有该字段，不自动伪造历史报告。
+	// Reports 保存完成全时段的冻结包。事件段按同一身份收口后写入独立发件箱。
 	Reports    []json.RawMessage `json:"reports,omitempty"`
 	ReportedAt int64             `json:"reportedAt,omitempty"`
 
@@ -105,7 +105,12 @@ func (index Index) Validate(id string) error {
 	if stampErr != nil || stamped != index.StartUTCUS {
 		return errors.New("recording identity/UTC mismatch")
 	}
-	if index.Mode != "continuous" && index.Mode != "event" {
+	// 复数 events 使用共享业务身份，分段索引不能携带独立的上报包。
+	// 旧版单数 event 的读入规则保留，不能把它解释为新事件成员。
+	if index.Mode == "events" && (index.SchemaVersion != 3 || len(index.Reports) != 0 || index.ReportedAt != 0) {
+		return errors.New("invalid event segment schema or report") // 防止物理事件段冒用独立完成报告。
+	}
+	if index.Mode != "continuous" && index.Mode != "event" && index.Mode != "events" {
 		return errors.New("invalid recording index mode")
 	}
 	if index.StartUTCUS < MinUTCUS || index.EndUTCUS > MaxUTCUS || index.EndUTCUS < index.StartUTCUS {

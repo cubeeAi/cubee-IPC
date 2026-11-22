@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -14,10 +16,10 @@ type Catalog struct {
 	reports reportQuota // 报告确认可与录像并发，因此发送者使用同一个配额对象。
 	// covers 只保存待检查的文件名，完整索引和图片不跨轮持有。
 	covers coverQueue
-	// mu 只保护字符串寻址表，不跨目录枚举、解析或读帧持锁。
+	// mu 只保护身份和成员边界表，不跨目录枚举、解析或读帧持锁。
 	mu         sync.Mutex
 	generation string        // 来自固定目录的挂载、设备号和 inode 组合。
-	paths      playbackPaths // 仅含逻辑 ID 和物理 ID，不持有打开的媒体。
+	paths      playbackPaths // 仅含身份与事件段边界，不持有打开的媒体。
 	// revision 用于丢弃与轮转或换卡竞争的读取快照。
 	revision uint64
 	// writer 是完整恢复且持有唯一写锁的目录代际。只有写者持锁时，缺项才可直接判为不存在。
@@ -55,7 +57,7 @@ func (q *reportQuota) measure(ctx context.Context, dir directory) error {
 			return ctx.Err()
 		}
 		id, ok := strings.CutSuffix(name, ".event") // 只承认已发布的正式事件，排除临时项和发送进度。
-		if !ok || !recordID.MatchString(id) {
+		if !ok || !reportKey(id) {
 			return nil
 		}
 		file, err := dir.Open(name, false)  // 目录接口复核挂载和普通文件类型。
@@ -128,19 +130,44 @@ func (q *reportQuota) remove(dir directory, id string) error {
 	return nil
 }
 
-// playbackPaths 只记两种身份。空值标出重号，查找时不能依目录顺序任选一个。
-type playbackPaths map[string]string
+// playbackPath 只常驻定位摘要。全时录像必须唯一；事件只接受同一业务 ID 的事件段。
+type playbackPath struct {
+	physical string      // 全时段的单一受管文件名。
+	parts    []eventPart // 同一事件的可见成员，只保存寻址所需边界。
+	conflict bool        // 类型混用或全时业务 ID 重号时禁止打开。
+}
 
-// add 忽略没有业务身份的旧索引，并保留不同文件共用同一业务身份的冲突。
-func (paths playbackPaths) add(logical, physical string) {
-	if logical == "" { // schema 1 没有远程业务身份，仍计入磁盘历史。
+// playbackPaths 属于同一挂载代际，由 Catalog.mu 或构造快照的单写者持有。
+type playbackPaths map[string]playbackPath
+
+// add 登记经过校验的索引。不同类型冲突时不允许按目录顺序任选一个。
+func (paths playbackPaths) add(logical, physical string, part *eventPart) {
+	if logical == "" { // schema 1 的历史没有远程播放身份。
 		return
 	}
-	if old, ok := paths[logical]; ok && old != physical {
-		paths[logical] = "" // 再次登记同一物理索引是幂等的，两个物理文件则拒绝寻址。
+	entry := paths[logical]
+	if part != nil && entry.physical == "" {
+		entry.parts = append(entry.parts, *part) // 按值持有摘要；写者可释放读索引缓冲。
+	} else if part == nil && len(entry.parts) == 0 && (entry.physical == "" || entry.physical == physical) { // 重复登记同一个全时物理段是幂等操作。
+		entry.physical = physical
 	} else {
-		paths[logical] = physical
+		entry.conflict = true
 	}
+	paths[logical] = entry
+}
+
+// orderEvents 冷扫描没有顺序保证，写者恢复后的历史已经按相同的时间与 ID 排序。
+func (paths playbackPaths) orderEvents() {
+	for _, entry := range paths {
+		sort.Slice(entry.parts, func(i, j int) bool { return entry.parts[i].id < entry.parts[j].id }) // 受管名称中定宽 UTC 前缀已与索引起点核对。
+	}
+}
+
+// lookup 在目录锁内复制事件成员，后续回收不会修改读者持有的序列。
+func (paths playbackPaths) lookup(id string) (playbackPath, bool) {
+	entry, ok := paths[id]
+	entry.parts = slices.Clone(entry.parts) // 读者跨文件时不再借用写者的切片底层数组。
+	return entry, ok
 }
 
 // replacePlayback 用完整的新快照替换前一挂载代际；恢复失败的半份历史永不发布。
@@ -157,21 +184,40 @@ func (c *Catalog) recordPath(generation, logical, physical string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.generation == generation && c.paths != nil { // 旧卡写者的迟到通知不能给新卡添加同名索引。
-		c.paths.add(logical, physical)
+		c.paths.add(logical, physical, nil)
 	}
 	c.revision++ // 即便还没有目录表，也要让在途建表者识别这次新增。
 }
 
-// forgetPath 在循环删除后失效该身份；重号的剩余映射由下一次读取重新确认。
-func (c *Catalog) forgetPath(generation, logical string) {
+// publishEvent 将整个已收口窗口一次交给读者，物理轮转不会发布半个目录。
+func (c *Catalog) publishEvent(generation, logical string, parts []eventPart) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.generation == generation && c.paths != nil { // 新卡的表不能被此前挂载的写者更新。
+		entry := c.paths[logical]
+		// 恢复时可能已有只读预热的同一事件；以持写锁者刚复核的序列为准。
+		entry.conflict = entry.conflict || entry.physical != ""
+		entry.parts = parts // 发布后切片所有权转给目录，调用方不再写它。
+		c.paths[logical] = entry
+	}
+	c.revision++
+}
+
+// forgetPath 回收一个物理段，只剩余仍在卡上的事件成员可用于后续定位。
+func (c *Catalog) forgetPath(generation, logical, physical string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.generation == generation {
-		if existing, ok := c.paths[logical]; ok && existing == "" {
-			// 旧冲突删除一方后，必须重新扫描以识别剩余的业务身份。
-			c.writer = ""
+		entry := c.paths[logical]
+		if entry.conflict {
+			c.writer = "" // 下次扫描重新判定原冲突的幸存者。
+		} else if len(entry.parts) > 1 {
+			entry.parts = slices.DeleteFunc(entry.parts, func(p eventPart) bool { return p.id == physical }) // 可定位的幸存段沿用原业务身份。
+			c.paths[logical] = entry
+			c.revision++
+			return
 		}
-		delete(c.paths, logical) // 若该 ID 曾冲突，下一次查询可重新确认剩余文件。
+		delete(c.paths, logical) // 最后一个成员被淘汰后，整个逻辑 ID 退出热表。
 	}
 	c.revision++
 }

@@ -32,6 +32,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/cubeeAi/cubee-IPC/internal/mqtt"
 	"github.com/cubeeAi/cubee-IPC/internal/recording"
 	"log/slog"
@@ -53,7 +54,7 @@ func randomCoverID() (string, error) {
 	return "cover-" + hex.EncodeToString(data[:]), nil
 }
 
-// queueCover 仅投递有界通知，满时允许省略封面但不伪造成功。
+// queueCover 只投递有界通知，录像不等待 SDK、磁盘写入或网络。
 func (l *liveCoordinator) queueCover(index recording.Index) {
 	if len(l.allowedUploadHosts) == 0 {
 		return
@@ -61,18 +62,74 @@ func (l *liveCoordinator) queueCover(index recording.Index) {
 	select {
 	case l.thumbnailJobs <- index:
 	default:
+		l.thumbnailDrops.Add(1)
 	}
 }
 
-// captureCovers 只从已有真实采集抓图，不能绕过 cameraEnabled 启动摄像头。
-// 设备配置中的主机授权为空时直接退出。
-// 每次只处理一个通知，图片不会按段数积存在内存。
-// SDK 抓图受独立三秒预算限制。
-// 失败可以省略封面，不能用示例图片替代。
-// 图片采集 PTS 与通知的录像代际分别核对。
-// 保存完成以后图片归 TF 缓存管理。
-// 该工作者不持有平台 Token 或上传签名。
-// 根取消后不为新通知重新启动媒体服务。
+// coverCapture 只由抓图工作者持有。逻辑事件跨段时保留一张尚待核对的 JPEG，
+// 按实际 PTS 绑定到其中一个物理段。下一逻辑事件不会继承前一事件的字节或状态。
+type coverCapture struct {
+	eventID, fileID string
+	attempts        int
+	saved           bool
+	pts             uint64
+	jpeg            []byte
+}
+
+// observe 用提交通知推进事件封面。每个物理段最多抓两次，成功后忽略该逻辑事件后续通知。
+func (c *coverCapture) observe(ctx context.Context, index recording.Index,
+	snapshot func(context.Context) (uint64, []byte, error), save func(recording.Index, uint64, []byte) error,
+) error {
+	if index.Mode != "events" {
+		*c = coverCapture{}
+		pts, data, err := snapshot(ctx)
+		if err != nil {
+			return fmt.Errorf("snapshot: %w", err)
+		}
+		return save(index, pts, data)
+	}
+	if c.eventID != index.RecordingID {
+		*c = coverCapture{eventID: index.RecordingID}
+	}
+	if c.saved {
+		return nil
+	}
+	if c.fileID != index.ID {
+		c.fileID, c.attempts = index.ID, 0
+	}
+	for {
+		if c.jpeg != nil {
+			err := save(index, c.pts, c.jpeg)
+			switch {
+			case err == nil:
+				c.jpeg, c.saved = nil, true
+				return nil
+			case errors.Is(err, recording.ErrCoverWaitingCoverage), errors.Is(err, recording.ErrCoverAfterSegment):
+				return nil // 录像末端或下一物理段尚不可证实，保留原始 PTS 和图片。
+			case errors.Is(err, recording.ErrCoverOutside):
+				c.jpeg = nil // 已知缺口或图片早于当前段。活动段仍可用剩余次数抓一张。
+			default:
+				c.jpeg = nil
+				return fmt.Errorf("save: %w", err)
+			}
+		}
+		if index.Complete || c.attempts >= 2 || ctx.Err() != nil {
+			return nil
+		}
+		c.attempts++
+		pts, data, err := snapshot(ctx)
+		if err != nil {
+			if c.attempts < 2 && ctx.Err() == nil {
+				continue // 两次调用共用同一通知的截止时间，超时后不再启动 SDK。
+			}
+			return fmt.Errorf("snapshot: %w", err)
+		}
+		c.pts, c.jpeg = pts, data
+	}
+}
+
+// captureCovers 只从已运行的媒体进程抓图。每条通知共用三秒的抓图预算；TF 与 SDK
+// 操作均留在后台工作者，录像提交回调只发送消息。
 func (l *liveCoordinator) captureCovers(ctx context.Context) {
 	if len(l.allowedUploadHosts) == 0 {
 		return
@@ -81,16 +138,23 @@ func (l *liveCoordinator) captureCovers(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	var capture coverCapture
+	save := func(index recording.Index, pts uint64, jpeg []byte) error {
+		return l.catalog.SaveCover(options.Storage, index, pts, jpeg)
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case index := <-l.thumbnailJobs:
+			if dropped := l.thumbnailDrops.Swap(0); dropped != 0 {
+				slog.Warn("recording cover notices dropped", "count", dropped)
+			}
 			work, cancel := context.WithTimeout(ctx, 3*time.Second)
-			pts, data, err := l.camera.Snapshot(work)
+			err := capture.observe(work, index, l.camera.Snapshot, save)
 			cancel()
-			if err == nil {
-				_ = l.catalog.SaveCover(options.Storage, index, pts, data)
+			if err != nil && ctx.Err() == nil {
+				slog.Warn("recording cover capture failed", "recording_id", index.RecordingID, "file_id", index.ID, "error", err)
 			}
 		}
 	}

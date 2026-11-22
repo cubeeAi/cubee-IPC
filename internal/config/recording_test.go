@@ -12,7 +12,7 @@ import (
 
 // TestRecordingRequiresExplicitMode 验证开启意图和模式必须同时明确。
 // 未启用的旧配置可获得查询默认值，但该过程本身没有录制副作用。
-// event 是后续功能，当前拒绝它比悄悄改成 continuous 更准确。
+// 单数 event 不属于协议枚举，不能静默转换。
 func TestRecordingRequiresExplicitMode(t *testing.T) {
 	// 配置转换是纯计算，不应为了验证缺省模式访问板端路径。
 	// 因此主机结果只证明参数合同，不代表任何 TF 就绪结论。

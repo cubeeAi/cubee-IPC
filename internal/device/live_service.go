@@ -88,8 +88,9 @@ type liveCoordinator struct {
 	// 目的域名由设备所有者显式授权，平台响应不能修改。
 	allowedUploadHosts []string
 
-	// 封面任务最多八项，满时省略该段封面，不阻塞录像。
-	thumbnailJobs chan recording.Index
+	// 封面通知最多八项，满时记录跳过情况，不阻塞录像。
+	thumbnailJobs  chan recording.Index
+	thumbnailDrops atomic.Uint32 // 回调只累加，抓图工作者异步记录拥塞。
 
 	// display 是供 OSD 工作者只读的不可变配置快照。
 	display atomic.Pointer[propertyState]
@@ -277,18 +278,10 @@ func newLiveCoordinator(ctx context.Context, cfg config.Config) (*liveCoordinato
 		}
 	}
 	if live.properties.Recording.Enabled {
-		local := live.recordingConfig
-		local.Enabled = true
-		local.Mode = "continuous"
-		local.SegmentSeconds = live.properties.Recording.ClipDurationSec
-		options, err := local.Options(cfg.Storage.RecordingRoot)
+		options, err := live.recordingOptions(live.properties.Recording)
 		if err != nil {
 			return nil, err
 		}
-		options.Audio = live.properties.Recording.AudioEnabled && live.microphone.Load()
-		options.OpenAudio = live.sharedAudio.Open
-		options.OnRecording = live.queueCover
-		options.Catalog = &live.catalog
 		runner, makeErr := recording.NewRunner(ctx, camera, options)
 		err = makeErr
 		live.recording.Store(runner)

@@ -100,10 +100,10 @@ func NewRunnerWithStore(root context.Context, source *media.Process, options Opt
 	}
 	if carried != nil {
 		old := carried.options
-		if carried.failed || carried.file != nil || old.Storage != options.Storage ||
+		if carried.failed || carried.file != nil || carried.eventID != "" || old.Storage != options.Storage ||
 			old.MaxBytes != options.MaxBytes || old.ReserveBytes != options.ReserveBytes ||
 			old.UsagePercent != options.UsagePercent || old.MaxSegments != options.MaxSegments ||
-			old.Mode != options.Mode || old.SyncInterval != options.SyncInterval {
+			old.SyncInterval != options.SyncInterval {
 			return nil, errors.New("recording store cannot be handed to these options")
 		}
 		// 目录和 flock 持续属于同一个对象；更新只影响下一个新文件。
@@ -272,7 +272,7 @@ func (r *Runner) supervise(job *recordJob) {
 			return
 		}
 		if err != nil {
-			slog.Warn("continuous recording attempt ended", "error", err)
+			slog.Warn("recording attempt ended", "error", err)
 		}
 		// 退避不占媒体资源，取消时主动停止 timer。
 		// 连续失败逐步放缓到一分钟；没有“重试次数耗尽后永久忘记录像”的状态。
@@ -316,7 +316,7 @@ func (r *Runner) once(job *recordJob) error {
 	if store == nil && r.options.AutoMount != nil {
 		mounted, err := storage.Prepare(job.ctx, r.options.Storage, *r.options.AutoMount)
 		if err != nil {
-			return fmt.Errorf("prepare continuous recording storage: %w", err)
+			return fmt.Errorf("prepare recording storage: %w", err)
 		}
 		if mounted {
 			slog.Info("recording storage automatically mounted")
@@ -350,17 +350,15 @@ func (r *Runner) once(job *recordJob) error {
 	// 首个非空快照已经同步到介质，才允许上层确认录像启动完成。
 	noticeID := ""
 	store.onCommit = func() {
-		if store.index.InitBytes > 0 && store.index.ID != noticeID && !store.index.Complete {
+		if options.OnRecording != nil && wantsCoverNotice(store.index, noticeID, options.SegmentSeconds, time.Now().UnixMicro()) {
 			noticeID = store.index.ID
-			if r.options.OnRecording != nil {
-				notice := store.index
-				notice.Marks = nil
-				notice.Fragments = nil
-				notice.Reports = nil
-				r.options.OnRecording(notice)
-			}
+			notice := store.index
+			notice.Marks = nil
+			notice.Fragments = nil // 抓图线程按需重读已落盘的分片，回调不借出可变索引。
+			notice.Reports = nil
+			options.OnRecording(notice)
 		}
-		if len(store.index.Fragments) > 0 {
+		if options.Mode == "continuous" && len(store.index.Fragments) > 0 {
 			job.readyOnce.Do(func() { job.ready <- nil })
 		}
 	}
@@ -413,6 +411,9 @@ func (r *Runner) once(job *recordJob) error {
 	}
 	// 分析线程与本次真实录像引用同寿命。关闭时只等待配置，不触碰 VPSS。
 	detector := newTimeline(options.Detection)
+	if options.Mode == "events" {
+		detector.signals = &eventSignals{}
+	}
 	store.detector = detector
 	dc, stopDetection := context.WithCancel(job.ctx)
 	session := &detectionSession{changes: make(chan detectionChange), done: make(chan struct{})}
@@ -430,7 +431,8 @@ func (r *Runner) once(job *recordJob) error {
 		close(session.done)
 	}()
 	engine := NewEngine(store, r.source.RequestKeyframe)
-	slog.Info("continuous recording source acquired")
+	checkStandby := engine.event != nil
+	slog.Info("recording source acquired")
 	var runErr error
 	// 存储写入与恢复都在此工作者中执行，SDK 回调只提供编码 AU。
 	// 通道关闭、根退出或写入错误均进入同一回收路径。
@@ -472,7 +474,7 @@ loop:
 							break collectAudio
 						}
 					default:
-						if frame.Flags&media.FlagKeyframe == 0 || len(engine.samples) == 0 || engine.AudioReadyUntil(frame.TimestampUS) {
+						if (frame.Flags&media.FlagKeyframe == 0 && !engine.eventEnding(frame.TimestampUS)) || len(engine.samples) == 0 || engine.AudioReadyUntil(frame.TimestampUS) {
 							break collectAudio
 						}
 						select {
@@ -505,6 +507,11 @@ loop:
 			}
 			// 唯一消费者仍未取下一帧，队深是阻塞结束时实际已入队的 AU 数量。
 			// 只在慢处理且积压半队以上时记录，避免逐帧日志干扰采集。
+			// 待命不创建占位文件。目录已恢复、可解码音视频和已启用检测的首个有效观察共同确认就绪。
+			if checkStandby && !engine.waiting && detector.armed() {
+				job.readyOnce.Do(func() { job.ready <- nil })
+				checkStandby = false
+			}
 			if queued := len(lease.Frames); queued >= cap(lease.Frames)/2 && time.Since(received) >= 200*time.Millisecond {
 				slog.Info("recording worker backlog", "sequence", frame.Sequence, "queued", queued,
 					"audio_us", pushStarted.Sub(received).Microseconds(), "push_us", time.Since(pushStarted).Microseconds())
@@ -551,11 +558,11 @@ loop:
 	r.mu.Lock()
 	job.cleanupErr = errors.Join(releaseErr, closeErr)
 	r.mu.Unlock()
-	slog.Info("continuous recording resources released", "dropped_input_frames", engine.Dropped)
+	slog.Info("recording resources released", "dropped_input_frames", engine.Dropped)
 	return errors.Join(runErr, releaseErr, closeErr)
 }
 
-// StartReady 开始后等待真实持久分片，排队成功不能替代就绪。
+// StartReady 等待全时模式首次提交，或事件模式的介质、采集和检测待命条件。
 // 首次失败或调用者取消后撤销本次许可，禁止后台假启动。
 func (r *Runner) StartReady(ctx context.Context) error {
 	if err := r.SetAllowed(ctx, true); err != nil {
@@ -595,4 +602,17 @@ func (r *Runner) Allowed() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.desired
+}
+
+// wantsCoverNotice 对全时录像保留每物理段一次通知。事件录像发送已进入抓图流程的
+// 各次提交，使封面可以等到真实录像范围持久化。回填的过期预录段不会开始抓图。
+func wantsCoverNotice(index Index, lastID string, segmentSeconds int, nowUS int64) bool {
+	if index.InitBytes == 0 {
+		return false
+	}
+	if index.Mode != "events" {
+		return !index.Complete && index.ID != lastID
+	}
+	// 首次通知必须还有机会取得实拍画面；末次通知供工作者核对最后一个 GOP。
+	return index.ID == lastID || (!index.Complete && nowUS < index.StartUTCUS+int64(segmentSeconds)*1_000_000)
 }

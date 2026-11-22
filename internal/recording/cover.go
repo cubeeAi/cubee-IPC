@@ -226,6 +226,44 @@ func writeCover(dir directory, id string, state CoverState) error {
 	return dir.Sync()
 }
 
+var (
+	// ErrCoverWaitingCoverage 表示图片在活动段尚未同步的尾部，下一次提交可重新核对。
+	ErrCoverWaitingCoverage = errors.New("cover frame waiting for recording coverage")
+	// ErrCoverAfterSegment 表示图片晚于已完成段，可尝试同一事件的下一物理段。
+	ErrCoverAfterSegment = errors.New("cover frame after recording segment")
+	// ErrCoverOutside 表示图片早于本段，或落入已知录像缺口。
+	ErrCoverOutside = errors.New("cover timestamp outside real recording coverage")
+)
+
+// containsCoverPTS 按采集时钟查询真实分片，右端点属于后继片段。
+func containsCoverPTS(index Index, pts uint64) bool {
+	if pts < index.CaptureStartUS {
+		return false
+	}
+	offset := pts - index.CaptureStartUS
+	for _, fragment := range index.Fragments {
+		if fragment.StartUS <= offset && offset < fragment.EndUS {
+			return true
+		}
+	}
+	return false
+}
+
+// eventCoverCoverage 对事件封面先确定物理归属。预录和输入中断可能留下多个物理段，
+// 在录像写者提交前，不能从逻辑事件起止时间推断图片所在的片段。
+func eventCoverCoverage(index Index, pts uint64) error {
+	if containsCoverPTS(index, pts) {
+		return nil
+	}
+	if pts < index.CaptureStartUS || pts-index.CaptureStartUS < uint64(index.EndUTCUS-index.StartUTCUS) {
+		return ErrCoverOutside
+	}
+	if index.Complete {
+		return ErrCoverAfterSegment
+	}
+	return ErrCoverWaitingCoverage
+}
+
 // SaveCover 仅在原录像仍存在且抓图确实属于该采集代际时保存。
 // 早于视频首帧的图片不能绑定，最终结束边界在上传前再次核对。
 // notice 来自录像工作者已解析的真实 IDR。
@@ -249,24 +287,36 @@ func SaveCover(options storage.Options, notice Index, pts uint64, data []byte) e
 
 // SaveCover 在持久状态可见后通知轮询器，断电后的发现由首次目录扫描负责。
 func (c *Catalog) SaveCover(options storage.Options, notice Index, pts uint64, data []byte) error {
-	if !recordID.MatchString(notice.ID) || !businessID.MatchString(notice.RecordingID) || pts < notice.CaptureStartUS || len(data) < 1 || len(data) > 5242880 {
+	if !recordID.MatchString(notice.ID) || !businessID.MatchString(notice.RecordingID) || pts == 0 || len(data) < 1 || len(data) > 5242880 {
 		return errors.New("invalid recording cover")
-	}
-	config, err := jpeg.DecodeConfig(bytes.NewReader(data))
-	if err != nil || config.Width < 1 || config.Height < 1 || config.Width > 1920 || config.Height > 1080 {
-		return errors.New("invalid JPEG cover")
 	}
 	dir, err := storage.OpenDirectory(options)
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
+	return c.saveCover(dir, notice, pts, data)
+}
+
+// saveCover 校验此次抓图的物理归属并持久化，再唤醒同一挂载代际的上传队列。
+func (c *Catalog) saveCover(dir directory, notice Index, pts uint64, data []byte) error {
 	index, err := readIndex(dir, notice.ID)
 	if err != nil {
 		return err
 	}
 	if index.RecordingID != notice.RecordingID {
 		return errors.New("cover recording generation changed")
+	}
+	if index.Mode == "events" {
+		if err = eventCoverCoverage(index, pts); err != nil {
+			return err
+		}
+	} else if pts < index.CaptureStartUS {
+		return ErrCoverOutside
+	}
+	config, err := jpeg.DecodeConfig(bytes.NewReader(data))
+	if err != nil || config.Width < 1 || config.Height < 1 || config.Width > 1920 || config.Height > 1080 {
+		return errors.New("invalid JPEG cover")
 	}
 	if _, err = readCover(dir, notice.ID); err == nil {
 		return nil
@@ -381,15 +431,8 @@ func ReadCoverImage(options storage.Options, cover Cover) ([]byte, error) {
 	// 片段总起止可能含缺口，必须逐个检查实际 GOP 才能建立封面归属。
 	// 时间比较保持微秒精度，不能先转毫秒后把边界外图片并入录像。
 	// 校验只读取已有索引，不补造新的媒体范围或检测结果。
-	hit := false
-	for _, fragment := range cover.Index.Fragments {
-		if cover.State.PTS >= cover.Index.CaptureStartUS+fragment.StartUS && cover.State.PTS < cover.Index.CaptureStartUS+fragment.EndUS {
-			hit = true
-			break
-		}
-	}
-	if !hit {
-		return nil, errors.New("cover timestamp outside real recording coverage")
+	if !containsCoverPTS(*cover.Index, cover.State.PTS) {
+		return nil, ErrCoverOutside
 	}
 	dir, err := storage.OpenDirectory(options)
 	if err != nil {

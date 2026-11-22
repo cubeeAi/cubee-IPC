@@ -205,7 +205,9 @@ func (p trackPosition) position() trackPosition { return p }
 // detectionTimeline 只在短持锁区处理元数据。NPU、TF、MQTT 不持这把锁。
 // facts 只保留最近 GOP 附近的事实；已提交的标记由当前索引拥有。
 type detectionTimeline struct {
-	mu sync.Mutex // 录像采集和检测线程共同访问时间轴，文件句柄由录像端另行管理。
+	// signals 仅事件模式启用。观察按采集时间交给录像线程，预录与写卡均在锁外。
+	signals *eventSignals
+	mu      sync.Mutex // 录像采集和检测线程共同访问时间轴，文件句柄由录像端另行管理。
 	// config 与 prefix 在启动后只读，活动过程和两种唤醒信号由同一把锁协调。
 	config                                          DetectionConfig
 	prefix                                          string
@@ -239,6 +241,9 @@ func (t *detectionTimeline) resetClock() {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.signals != nil {
+		*t.signals = eventSignals{}
+	}
 	t.pts = 0                                    // 旧 PTS 水位不能用来判断新时钟代际的迟到观察。
 	t.sealed = 0                                 // 新代际可以使用比旧录像段末更小的单调时间。
 	t.tracks = nil                               // 复位两侧坐标之间不存在连续轨迹。
@@ -369,6 +374,9 @@ func (t *detectionTimeline) observe(pts uint64, boxes []detectBox) {
 	if pts < t.sealed { // 已经冻结的录像只记录迟到次数，不重新构造 messageId。
 		t.late++
 		return
+	}
+	if t.signals != nil && len(boxes) != 0 {
+		t.signals.add(pts, boxes)
 	}
 	var seen [len(targetNames)]bool // 按类别收集本次在场状态，不披露同一类别的人数。
 	// 同一采样内同规则同类别的多个过界合并为一条瞬时标记。
@@ -563,6 +571,12 @@ func (r *Runner) SetDetection(ctx context.Context, settings DetectionSettings) e
 func (t *detectionTimeline) reconfigurePresence(mask byte) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	// 尚未被视频工作者领取的触发同样服从新许可，不能在停用后开启一个窗口。
+	if t.signals != nil {
+		for i := 0; i < t.signals.size; i++ {
+			t.signals.queue[(t.signals.head+i)%len(t.signals.queue)].mask &= mask
+		}
+	}
 	for i := 1; i < len(t.active); i++ {
 		a := t.active[i]
 		if a.ID != "" && mask&(1<<(i-1)) == 0 {

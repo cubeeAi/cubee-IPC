@@ -341,3 +341,43 @@ func TestDetectionWriteWithoutRecording(t *testing.T) {
 		t.Fatal("command replay", err)
 	}
 }
+
+// TestEventPropertyWhileCameraOff 通过 MQTT 正常入口保存完整事件配置并重读。
+// 摄像头隐私关闭时只登记使用意图，不能为了返回 DONE 启动采集或访问 TF。
+func TestEventPropertyWhileCameraOff(t *testing.T) {
+	l := testLive(t)
+	l.enabled = false
+	l.propertiesPath = filepath.Join(t.TempDir(), "properties")
+	l.recordingRoot = "/mnt/mmcblk0p1/cubee/recordings"
+	want := recording.Settings{Enabled: true, Mode: "events", ClipDurationSec: 10, PreRecordSec: 2, PostRecordSec: 3, RetriggerSec: 360, StopWhenInactive: true}
+	raw, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := liveCommand("event-policy", "writeProperty", `{"identifier":"recordingSettings","value":`+string(raw)+"}")
+	client := &liveCaptureClient{}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err = l.command(ctx, client, command); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-l.events:
+		if err = l.handle(ctx, client, event); err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if len(client.sent) < 2 {
+		t.Fatal("missing final ACK")
+	}
+	var ack struct{ Code string }
+	if err = json.Unmarshal(client.sent[1].Payload, &ack); err != nil || ack.Code != "DONE" {
+		t.Fatal(ack, err)
+	}
+	got, err := loadProperties(l.propertiesPath, config.Config{})
+	if err != nil || got.Recording != want || l.recording.Load() == nil || l.recording.Load().Allowed() {
+		t.Fatal(got.Recording, err)
+	}
+}

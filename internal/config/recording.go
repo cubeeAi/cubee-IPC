@@ -11,14 +11,14 @@ import (
 )
 
 // RecordingConfig 使用单一模式枚举，不能同时开启全时与事件模式。
-// 首版只执行 continuous；event 启用将明确失败。
-// 录像音频尚未实现，本配置不包含会静默生效的音频开关。
+// continuous 持续写入，events 等待经确认的真实检测。
+// 录像音频取决于持久属性和全局麦克风许可。
 type RecordingConfig struct {
 	// Detection 仅在本机显式启用时随全时录像取得分析通道；规则为空只标目标。
 	Detection recording.DetectionConfig `json:"detection,omitempty"`
 	// Enabled 必须显式开启；缺省配置不获取录像采集引用。
 	Enabled bool `json:"enabled"`
-	// Mode 为互斥单枚举，当前仅 continuous 有真实实现。
+	// Mode 采用与平台一致的互斥枚举 continuous / events。
 	Mode string `json:"mode"`
 	// Device 和 MountPoint 固定真实介质，不能以可写路径替代身份。
 	Device     string `json:"device"`
@@ -47,7 +47,6 @@ func (c RecordingConfig) Options(root string) (recording.Options, error) {
 		return recording.Options{}, fmt.Errorf("enabled recording requires an explicit exclusive mode")
 	}
 	// 只读查询和关闭配置可以补默认值；启用配置的空模式已在前面拒绝。
-	// 后续 event 接入前不以保留枚举作为已实现能力下发给设备。
 	if c.Mode == "" {
 		c.Mode = "continuous"
 	}

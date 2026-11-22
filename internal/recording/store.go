@@ -82,6 +82,8 @@ type directory interface {
 // closedClip 仅在内存保留清理所需的摘要，不保留全部分片表。
 // 目录规模受 MaxSegments 限制，防止长期运行无界增长。
 type closedClip struct {
+	// event 是事件物理段的边界摘要，恢复与回放共用，避免常驻整卡 GOP 表。
+	event *eventPart
 	// logical 用于循环删除时撤销已登记的业务身份。
 	logical string
 	// id 是经过严格验证的受管文件标识，不是来自用户的自由路径。
@@ -95,6 +97,15 @@ type closedClip struct {
 // Store 独占目录锁、当前文件和有界历史目录。
 // 使用者必须串行调用写入与关闭，不得从实时采集回调调用。
 type Store struct {
+	// retired 保存当前逻辑事件中视频已淘汰的成员时间摘要；检测事实留在 TF。
+	retired      []eventPart
+	retiredBytes uint64
+	// eventID 仅由持有目录写锁的写者读写。非空时轮转保持同一业务身份。
+	eventID string
+	// trigger 保存首个 IDR 之前的逻辑边界与已确认检测，仅由目录写者更新。
+	trigger eventTrigger
+	// eventEnd 是上个已关闭成员的 UTC 右边界，用来在新段落盘前识别回拨。
+	eventEnd int64
 	// catalog 的生命周期独立于录像任务，正常移交 Store 时沿用同一配额。
 	catalog *Catalog
 	// detector 由本代录像采集引用管理，恢复旧文件时保持 nil。
@@ -189,7 +200,7 @@ func openStore(dir directory, options Options) (*Store, error) {
 			// 历史索引已在恢复中逐份核过，直接发布轻量映射，不再第二次打开整卡。
 			paths := make(playbackPaths, len(store.history))
 			for _, clip := range store.history {
-				paths.add(clip.logical, clip.id)
+				paths.add(clip.logical, clip.id, clip.event) // 恢复使用与实时轮转一致的事件成员摘要。
 			}
 			store.catalog.replacePlayback(dir.Identity(), paths)
 		}
@@ -303,6 +314,17 @@ func (s *Store) begin(init []byte, utc int64, capture uint64) error {
 		return err
 	}
 	id := fmt.Sprintf("rec-%020d-%s", utc, hex.EncodeToString(random[:]))
+	logical, mode := s.eventID, s.options.Mode
+	if mode == "events" && s.eventEnd-utc >= 1000 { // 先拒绝回拨，避免永久写入无法按 UTC 连播的重叠段。
+		return errors.New("event recording clock moved backwards")
+	}
+	if logical == "" {
+		var err error
+		logical, err = newRecordingID() // 全时段每文件分配一次业务身份。
+		if err != nil {
+			return err
+		}
+	}
 	file, err := s.dir.Open(id+".partial", true)
 	if err != nil {
 		return err
@@ -312,15 +334,11 @@ func (s *Store) begin(init []byte, utc int64, capture uint64) error {
 	// 初始快照没有样本，因此查询尚无可播放覆盖。
 	s.file = file
 	sum := sha256.Sum256(init)
-	var businessID [16]byte
-	if _, err = rand.Read(businessID[:]); err != nil {
-		return err
-	}
 	schema := 2
-	if s.detector != nil && s.detector.enabled.Load() {
+	if mode == "events" || s.detector != nil && s.detector.enabled.Load() { // 事件即使没有命中标记也采用支持检测的索引版本。
 		schema = 3
 	}
-	s.index = Index{RecordingID: "rec-" + hex.EncodeToString(businessID[:]), Audio: s.options.Audio, SchemaVersion: schema, ID: id, Mode: "continuous", StartUTCUS: utc, EndUTCUS: utc, CaptureStartUS: capture, ClockMapping: "producer_pts_to_receive_utc", TimeScale: 1000000, InitBytes: uint32(len(init)), InitSHA256: hex.EncodeToString(sum[:]), Bytes: uint64(len(init))}
+	s.index = Index{RecordingID: logical, Audio: s.options.Audio, SchemaVersion: schema, ID: id, Mode: mode, StartUTCUS: utc, EndUTCUS: utc, CaptureStartUS: capture, ClockMapping: "producer_pts_to_receive_utc", TimeScale: 1000000, InitBytes: uint32(len(init)), InitSHA256: hex.EncodeToString(sum[:]), Bytes: uint64(len(init))}
 	// 初始化先写后同步，空快照只能引用实际已经提交的初始化字节。
 	// 初次快照前失败的文件在重启时由孤立初始化判定处理。
 	// 初始化追加和首次空快照也可能失败，错误后保留 partial 由恢复识别。
@@ -334,7 +352,9 @@ func (s *Store) begin(init []byte, utc int64, capture uint64) error {
 	}
 	// 目录同步结束后，后续 GOP 复用这条路径。
 	// 活动索引同样占据业务身份，重复身份不能因尚未切段而漏判。
-	s.catalog.recordPath(s.dir.Identity(), s.index.RecordingID, s.index.ID)
+	if s.index.Mode != "events" { // 事件成员待逻辑收口后一次发布。
+		s.catalog.recordPath(s.dir.Identity(), s.index.RecordingID, s.index.ID)
+	}
 	return nil
 }
 
@@ -370,6 +390,9 @@ func (s *Store) writeAV(init []byte, start uint64, utc int64, samples []*fmp4.Sa
 	}()
 	if s.failed {
 		return errors.New("recording writer already failed; recovery required")
+	}
+	if s.options.Mode == "events" && s.eventID == "" { // 防止未触发的 GOP 在配额检查时提前回收历史。
+		return errors.New("recording event has not started")
 	}
 	if len(samples) == 0 || len(samples) > MaxGOPFrames || samples[0] == nil || samples[0].IsNonSyncSample {
 		return errors.New("recording GOP must start with IDR")
@@ -520,7 +543,9 @@ func (s *Store) Finish(reason string) (result error) {
 				return err
 			}
 		}
-		s.catalog.forgetPath(s.dir.Identity(), s.index.RecordingID)
+		if s.index.Mode != "events" {
+			s.catalog.forgetPath(s.dir.Identity(), s.index.RecordingID, s.index.ID)
+		}
 		return s.dir.Sync()
 	}
 	// 先发布 complete 快照，再将 partial 原子改名为 mp4。
@@ -529,7 +554,7 @@ func (s *Store) Finish(reason string) (result error) {
 	s.detector.seal(&s.index)
 	s.index.Complete = true
 	s.index.Reason = reason
-	if s.index.RecordingID != "" {
+	if s.index.Mode != "events" && s.index.RecordingID != "" && len(s.index.Reports) == 0 { // 恢复已冻结的全时段时不能重新生成原包时间。
 		s.index.ReportedAt = time.Now().UnixMilli()
 		s.index.Reports, result = buildReports(s.index, s.index.ReportedAt)
 		if result != nil {
@@ -564,9 +589,12 @@ func (s *Store) Finish(reason string) (result error) {
 	data, _ := json.Marshal(s.index)
 	size := s.index.Bytes + uint64(len(data))
 	slog.Info("recording clip committed", "recording_id", s.index.ID, "start_utc_us", s.index.StartUTCUS, "end_utc_us", s.index.EndUTCUS, "bytes", s.index.Bytes, "reason", reason, "detections", len(s.index.Marks))
-	s.history = append(s.history, closedClip{s.index.RecordingID, s.index.ID, s.index.StartUTCUS, size})
+	s.history = append(s.history, closedClip{describeEventPart(s.index), s.index.RecordingID, s.index.ID, s.index.StartUTCUS, size})
 	s.used += size
 	s.sortHistory()
+	if s.index.Mode == "events" && s.index.RecordingID == s.eventID {
+		s.eventEnd = s.index.EndUTCUS // 下一个物理文件要复核与前一文件的时间关系。
+	}
 	return nil
 }
 
@@ -611,8 +639,16 @@ func (s *Store) ensureSpace(additional uint64) error {
 		// 候选集合只由已验证索引建立，并已按 UTC 从早到晚排序。
 		// 不扫描用户目录猜测可删文件，也不按扩展名批量删除全部 mp4。
 		oldest := s.history[0]
-		// 删除事务先使索引退出查询，再删除媒体；崩溃后可按墓碑继续。
-		if err = s.dir.Rename(oldest.id+".idx", oldest.id+".deleting", false); err != nil {
+		// 两种模式共用实际录像时间排序。活动事件内已完成的最旧文件也可释放视频，
+		// 只暂存其已校验的索引，供整个窗口结束时上报完整检测和真实剩余覆盖。
+		retiring := oldest.event != nil && oldest.logical == s.eventID
+		var metadataBytes uint64
+		if retiring {
+			metadataBytes, err = s.retireEventPart(oldest)
+		} else {
+			err = s.dir.Rename(oldest.id+".idx", oldest.id+".deleting", false)
+		}
+		if err != nil {
 			return fmt.Errorf("mark oldest recording for deletion: %w", err)
 		}
 		// 墓碑目录项先持久化再删媒体，查询者从此不再列出该片。
@@ -620,15 +656,21 @@ func (s *Store) ensureSpace(additional uint64) error {
 		if err = s.dir.Sync(); err != nil {
 			return err
 		}
-		if err = s.removeTombstone(oldest.id); err != nil {
+		if retiring {
+			err = s.removeRetiredMedia(oldest.id)
+		} else {
+			err = s.removeTombstone(oldest.id)
+		}
+		if err != nil {
 			return err
 		}
 		slog.Info("oldest recording recycled", "recording_id", oldest.id)
 		// 实际删除事务完成才更新内存计费，失败时保留旧摘要并终止本次尝试。
 		// 下次启动从磁盘事务重建历史，不能依赖故障前的内存继续运行。
-		s.catalog.forgetPath(s.dir.Identity(), oldest.logical)
+		s.catalog.forgetPath(s.dir.Identity(), oldest.logical, oldest.id)
+		s.history[0] = closedClip{} // 释放旧摘要引用，内存占用随可见历史缩减。
 		s.history = s.history[1:]
-		s.used -= oldest.bytes
+		s.used -= oldest.bytes - metadataBytes
 	}
 }
 
@@ -671,7 +713,11 @@ func (s *Store) Close() error {
 	// 关闭失败保留首个错误，不能用后续成功掩盖先前的 I/O 问题。
 	var err error
 	if !s.failed {
-		err = s.Finish("stop")
+		if s.eventID != "" {
+			err = s.EndEvent("stop")
+		} else {
+			err = s.Finish("stop")
+		}
 	}
 	if s.file != nil {
 		if e := s.file.Close(); err == nil {
@@ -712,6 +758,15 @@ func (s *Store) recover() error {
 	// 恢复在排他锁内执行，其他录像写入器不能同时移动这些名称。
 	// 先收集有界索引名称，避免修改目录流时漏掉已经提交的文件。
 	// 读取完整分片表后仅保留清理摘要，启动内存不随媒体总大小增长。
+	// 恢复先完成受管物理文件的截尾与改名，随后才汇总中断的逻辑事件。
+	active, trigger, err := readActiveTrigger(s.dir)
+	if err != nil {
+		return err
+	}
+	s.eventID, s.trigger = active, trigger
+	if err = s.recoverRetired(); err != nil {
+		return err
+	}
 	names := make([]string, 0)
 	if err := s.dir.Names(func(name string) error {
 		if err := s.recoveryCanceled(); err != nil {
@@ -963,11 +1018,11 @@ func (s *Store) recover() error {
 		// 恢复不常驻保存整卡 GOP，媒体总量不会直接决定 Go 堆大小。
 		data, _ := json.Marshal(index)
 		size := uint64(stat.Size()) + uint64(len(data))
-		s.history = append(s.history, closedClip{index.RecordingID, id, index.StartUTCUS, size})
+		s.history = append(s.history, closedClip{describeEventPart(index), index.RecordingID, id, index.StartUTCUS, size})
 		s.used += size
 	}
 	s.sortHistory()
-	return nil
+	return s.endEvent(s.options.recoveryContext, "recovered")
 }
 
 // verifyCommitted 只读取已声明且有界的初始化与分片范围。
@@ -1180,6 +1235,9 @@ func (s *Store) BeginGOP(init []byte, start uint64, utc int64) (result error) {
 	}()
 	if s.failed {
 		return errors.New("recording writer requires recovery")
+	}
+	if s.options.Mode == "events" && s.eventID == "" {
+		return errors.New("recording event has not started")
 	}
 	if s.rotationDue(start) {
 		if err := s.Finish("split"); err != nil {
