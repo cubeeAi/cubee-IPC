@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
@@ -155,8 +156,13 @@ func openPlayback(ctx context.Context, dir directory, id string, at, end time.Ti
 
 // openPlayback 从当前挂载的目录表定位，首次遇到未登记的历史卡时建立完整快照。
 func (c *Catalog) openPlayback(ctx context.Context, dir directory, id string, at, end time.Time) (reader *PlaybackReader, result error) {
+	stage := "lookup_id"
 	defer func() {
 		if result != nil {
+			// 超时时记录精确的文件准备阶段，避免把枚举和目标分片读取归到同一种磁盘故障。
+			if ctx.Err() != nil {
+				slog.Warn("recording open was interrupted", "stage", stage, "recording_id", id)
+			}
 			_ = dir.Close()
 		}
 	}()
@@ -185,6 +191,7 @@ func (c *Catalog) openPlayback(ctx context.Context, dir directory, id string, at
 	if !known || path.conflict {
 		// 没有写者（例如只读历史卡）时首次扫描所有正式索引，并核对重复身份。
 		// 只发布完整快照；取消、坏索引、扫描与写者竞争时都不覆盖写者的更新。
+		stage = "scan_directory"
 		paths, err := scanPlaybackPaths(ctx, dir)
 		if err != nil {
 			return nil, err
@@ -258,6 +265,7 @@ func (c *Catalog) openPlayback(ctx context.Context, dir directory, id string, at
 		reader.member, physical = member, path.parts[member].id // 真正的 GOP 序号在读取所选文件后确定。
 		last = path.parts[len(path.parts)-1].end                // 逻辑尾界可以位于当前所选文件之后。
 	}
+	stage = "read_index"
 	index, err := reader.readSegment(physical) // 重新解码正式索引，不能信任仅来自目录的录制身份。
 	if err != nil {
 		return nil, err
@@ -298,12 +306,14 @@ func (c *Catalog) openPlayback(ctx context.Context, dir directory, id string, at
 	if part < 0 {
 		return nil, &PlaybackError{"RANGE_UNAVAILABLE"}
 	}
-	reader.end = end                                         // 后续换文件也遵守这次请求的播放窗口。
+	reader.end = end // 后续换文件也遵守这次请求的播放窗口。
+	stage = "read_initialization"
 	if err = reader.selectSegment(index, part); err != nil { // 每个物理段的初始化轨道都从该段的持久内容恢复。
 		return nil, err
 	}
 	reader.info = PlaybackInfo{RecordingID: id, EndAt: end, Position: time.UnixMicro(index.StartUTCUS + int64(index.Fragments[part].StartUS)).UTC(), HasAudio: index.Audio}
 	reader.info.Range = reader.coverage(part) // 发送首帧前先算出可连续播放的真实区间。
+	stage = "read_target_gop"
 	if err = reader.load(ctx); err != nil {
 		return nil, err
 	}

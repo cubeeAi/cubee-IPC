@@ -103,3 +103,67 @@ func TestPlaybackArchiveHitWhileWriterRestarts(t *testing.T) {
 		t.Fatalf("archive recovery frame: %v", err)
 	}
 }
+
+// TestIndexedArchiveSkipsActiveDirectory 验证当前录像正常写入时，旧 ID 不需要打开当前目录，
+// 同时已有旧索引可直接读取，不等待仅用于冷扫描的名额。
+func TestIndexedArchiveSkipsActiveDirectory(t *testing.T) {
+	path, index, start := playbackFixture(t)
+	archive := &PlaybackSource{
+		open:        func() (directory, error) { return newTestDirectory(t, path), nil },
+		catalog:     new(Catalog),
+		archiveScan: make(chan struct{}, 1),
+	}
+	if err := archive.Warm(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	archive.archiveScan <- struct{}{} // 模拟其他读取正在占用冷扫描入口。
+	defer func() { <-archive.archiveScan }()
+	current := &PlaybackSource{
+		open: func() (directory, error) {
+			t.Fatal("indexed archive lookup opened the active directory")
+			return nil, os.ErrNotExist
+		},
+		catalog: new(Catalog),
+	}
+	current.catalog.replacePlayback(t.TempDir(), make(playbackPaths))
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	reader, err := current.OpenWithArchive(ctx, index.RecordingID, start.Add(time.Second), time.Time{}, archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	first, err := reader.Next(ctx)
+	if err != nil || first.Frame.Flags&media.FlagKeyframe == 0 || !first.At.Equal(start.Add(time.Second)) {
+		t.Fatalf("archive seek frame: at=%s err=%v", first.At, err)
+	}
+}
+
+// TestOpenWithArchiveKeepsCurrentMatch 验证当前目录已登记的 ID 仍按自己的索引回放。
+func TestOpenWithArchiveKeepsCurrentMatch(t *testing.T) {
+	path, index, start := playbackFixture(t)
+	current := &PlaybackSource{
+		open:    func() (directory, error) { return newTestDirectory(t, path), nil },
+		catalog: new(Catalog),
+	}
+	if err := current.Warm(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// 即使两份内存索引都有相同 ID，当前目录仍应优先，不能打开旧目录。
+	archive := &PlaybackSource{
+		open: func() (directory, error) {
+			t.Fatal("current recording unnecessarily opened the archive")
+			return nil, os.ErrNotExist
+		},
+		catalog: current.catalog,
+	}
+	reader, err := current.OpenWithArchive(t.Context(), index.RecordingID, start, time.Time{}, archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if reader.Info().RecordingID != index.RecordingID {
+		t.Fatal("unexpected recording identity")
+	}
+}

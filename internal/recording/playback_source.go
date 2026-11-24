@@ -4,6 +4,7 @@ package recording
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	"github.com/cubeeAi/cubee-IPC/internal/storage"
@@ -57,16 +58,15 @@ func (c *Catalog) PlaybackSource(options storage.Options) *PlaybackSource {
 	return &PlaybackSource{catalog: c, open: func() (directory, error) { return storage.OpenDirectory(options) }}
 }
 
-// Open 对每次请求重新经过挂载核对，目录所有权随后交给读取器或在错误时释放。
-// 读者由会话工作者独占；跨会话共享的目录表有独立互斥边界。
-func (s *PlaybackSource) Open(ctx context.Context, id string, at, end time.Time) (*PlaybackReader, error) {
-	return s.openReader(ctx, id, at, end, nil)
-}
-
 // OpenWithArchive 在同一张卡的当前目录和旧目录间按业务 ID 寻址。
-// 当前目录的已知条目优先，旧目录的已知条目可以跳过当前目录整表冷扫描。
+// 当前目录没有登记该 ID 时先尝试已登记的旧录像，避免访问无关的当前目录。
 func (s *PlaybackSource) OpenWithArchive(ctx context.Context, id string, at, end time.Time, archive *PlaybackSource) (*PlaybackReader, error) {
-	reader, err := s.openReader(ctx, id, at, end, archive)
+	if archive != nil && !s.catalog.knowsPlaybackID(id) {
+		if reader, err := archive.openIndexed(ctx, id, at, end); reader != nil || err != nil {
+			return reader, err
+		}
+	}
+	reader, err := s.Open(ctx, id, at, end)
 	if err != nil && archive != nil {
 		switch PlaybackCode(err) {
 		case "RECORDING_NOT_FOUND", "STORAGE_NOT_READY":
@@ -79,24 +79,27 @@ func (s *PlaybackSource) OpenWithArchive(ctx context.Context, id string, at, end
 	return reader, err
 }
 
-// openReader 固定本次请求的目录。只有当前目录可能冷扫描时才先试用旧目录索引。
-func (s *PlaybackSource) openReader(ctx context.Context, id string, at, end time.Time, archive *PlaybackSource) (*PlaybackReader, error) {
+// Open 重新核对实际挂载，独占目录句柄由成功读取器接管，失败时立即释放。
+func (s *PlaybackSource) Open(ctx context.Context, id string, at, end time.Time) (*PlaybackReader, error) {
 	dir, err := s.open() // 每次定位重新绑定挂载，缓存不能复活上一张卡。
+	if ctx.Err() != nil {
+		if err == nil {
+			_ = dir.Close()
+		}
+		slog.Warn("recording open was interrupted", "stage", "open_directory", "archive", s.archiveScan != nil, "recording_id", id)
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		return nil, &PlaybackError{"STORAGE_NOT_READY"}
 	}
 	if s.catalog == nil { // 独立测试来源也按相同规则缓存成功发现的历史。
 		s.catalog = new(Catalog)
 	}
-	if archive != nil && s.catalog.needsPlaybackScan(dir.Identity(), id) {
-		reader, err := archive.openIndexed(ctx, id, at, end)
-		if reader != nil || err != nil {
-			_ = dir.Close()
-			return reader, err
-		}
-	}
 	if s.archiveScan != nil {
 		if err := s.warmArchive(ctx, dir); err != nil {
+			if ctx.Err() != nil {
+				slog.Warn("recording open was interrupted", "stage", "prepare_archive_index", "recording_id", id)
+			}
 			_ = dir.Close()
 			return nil, err
 		}
