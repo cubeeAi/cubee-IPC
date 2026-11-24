@@ -12,6 +12,7 @@
 #include "cubee_device_control.h"
 #include "cubee_osd_assets.h"
 #include "ss_mpi_region.h"
+#include "ss_mpi_venc.h"
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -208,9 +209,18 @@ static int cubee_region_show(struct cubee_osd_state *s, unsigned id)
         attr.is_show = TD_TRUE;
         attr.type = OT_RGN_OVERLAY;
         // 时间原点 20,20 包含四像素字模保护区，实际文字锚点仍是 SVG 的 24,48。
-        // 品牌原点取裁剪框左上角，不能把整个 720p SVG 当成一张 Region 位图。
-        attr.attr.overlay_chn.point.x = id ? 1108 : 20;
-        attr.attr.overlay_chn.point.y = id ? 654 : 20;
+        // 品牌沿用源裁剪框的右、下边距，按真实 VENC 尺寸定位。
+        attr.attr.overlay_chn.point.x = 20;
+        attr.attr.overlay_chn.point.y = 20;
+        if (id) {
+            ot_venc_chn_attr video = {0};
+            if (ss_mpi_venc_get_chn_attr(0, &video) != TD_SUCCESS ||
+                video.venc_attr.pic_width < width + 36 || video.venc_attr.pic_height < height + 18) {
+                return -EIO;
+            }
+            attr.attr.overlay_chn.point.x = (td_s32)(video.venc_attr.pic_width - width - 36);
+            attr.attr.overlay_chn.point.y = (td_s32)(video.venc_attr.pic_height - height - 18);
+        }
         attr.attr.overlay_chn.layer = id;
         attr.attr.overlay_chn.bg_alpha = 255;
         attr.attr.overlay_chn.fg_alpha = 255;

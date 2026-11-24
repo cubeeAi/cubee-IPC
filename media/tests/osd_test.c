@@ -10,6 +10,7 @@
 #include "device_osd.h"
 #include "cubee_device_control.h"
 #include "ss_mpi_region.h"
+#include "ss_mpi_venc.h"
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
@@ -21,6 +22,8 @@ static int cubee_test_created[2], cubee_test_attached[2], cubee_test_uploads[2],
 static unsigned char cubee_test_pixels[2][448 * 36 / 2];
 static ot_rgn_attr cubee_test_attrs[2];
 static ot_rgn_chn_attr cubee_test_positions[2];
+// 生产代码查询实际编码尺寸，测试依次提供两个板级输出档位。
+static unsigned cubee_test_video_width = 1280, cubee_test_video_height = 720;
 // cubee_test_fail_kind 为五种 SDK 阶段；错误只触发一次，后续回滚可再次调用。
 static int cubee_test_fail_kind, cubee_test_fail_id;
 
@@ -86,6 +89,15 @@ int ss_mpi_rgn_set_bmp(unsigned id, const ot_bmp *bmp)
     return 0;
 }
 
+// ss_mpi_venc_get_chn_attr 为水印位置查询提供测试选定的 VENC0 输出尺寸。
+int ss_mpi_venc_get_chn_attr(int channel, ot_venc_chn_attr *attr)
+{
+    assert(channel == 0 && attr);
+    attr->venc_attr.pic_width = cubee_test_video_width;
+    attr->venc_attr.pic_height = cubee_test_video_height;
+    return TD_SUCCESS;
+}
+
 // ss_mpi_rgn_attach_to_chn 检查同一个 VENC0、偶数坐标和透明度。
 // 先上传再绑定是首次成像约束，静态 logo 后续不需要重复上传。
 int ss_mpi_rgn_attach_to_chn(unsigned id, const ot_mpp_chn *channel, const ot_rgn_chn_attr *attr)
@@ -93,8 +105,9 @@ int ss_mpi_rgn_attach_to_chn(unsigned id, const ot_mpp_chn *channel, const ot_rg
     assert(id < 2 && cubee_test_created[id] && !cubee_test_attached[id] && cubee_test_uploads[id]);
     assert(channel->mod_id == OT_ID_VENC && channel->dev_id == 0 && channel->chn_id == 0);
     assert(attr->is_show && attr->type == OT_RGN_OVERLAY);
-    assert(attr->attr.overlay_chn.point.x == (id ? 1108 : 20));
-    assert(attr->attr.overlay_chn.point.y == (id ? 654 : 20));
+    // 品牌锚点距右边 172 px、底边 66 px，时间锚点不随编码分辨率移动。
+    assert(attr->attr.overlay_chn.point.x == (id ? (int)cubee_test_video_width - 172 : 20));
+    assert(attr->attr.overlay_chn.point.y == (id ? (int)cubee_test_video_height - 66 : 20));
     assert(attr->attr.overlay_chn.fg_alpha == 255 && attr->attr.overlay_chn.bg_alpha == 255);
     assert(attr->attr.overlay_chn.layer == id);
     if (cubee_test_failure(3, id)) return -1;
@@ -264,6 +277,16 @@ int main(int argc, char **argv)
             assert(!cubee_test_created[0] && !cubee_test_created[1] && !cubee_test_attached[0] && !cubee_test_attached[1]);
         }
     }
+    // 4M 输出的品牌仍贴右下角，不能沿用 720p 的固定坐标。
+    state = NULL;
+    cubee_test_video_width = 2560;
+    cubee_test_video_height = 1440;
+    assert(cubee_test_apply(&state, 2, time) == 0);
+    assert(cubee_test_attached[0] && cubee_test_attached[1]);
+    cubee_osd_release(state);
+    cubee_test_video_width = 1280;
+    cubee_test_video_height = 720;
+
     // 外部已持有句柄零时，失败实例不能在 release 时销毁它。
     state = NULL;
     // 在执行器之外预占句柄，模拟另一个所有者仍在使用该 Region。

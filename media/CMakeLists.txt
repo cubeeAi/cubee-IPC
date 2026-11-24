@@ -60,8 +60,8 @@ if(CUBEE_MEDIA_BACKEND STREQUAL "hi3516")
     add_dependencies(cubee_media_backend cubee-osd-assets)
     target_include_directories(cubee_media_backend PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/osd")
     target_include_directories(cubee_media_backend PRIVATE ${CUBEE_MPP_ROOT}/out/include ${CUBEE_MPP_ROOT}/mpp/sample/common)
-    # 传感器宏只影响本板后端。
-    target_compile_definitions(cubee_media_backend PRIVATE _GNU_SOURCE SENSOR0_TYPE=SC4336P_MIPI_2M_30FPS_10BIT SENSOR1_TYPE=SC4336P_MIPI_2M_30FPS_10BIT SC4336P_MIPI_2M_30FPS_10BIT_SELECT=1)
+    # SDK 用编译开关为同一个 SC4336P 驱动注册 1080p 和 1440p 采集模式。
+    target_compile_definitions(cubee_media_backend PRIVATE _GNU_SOURCE SENSOR0_TYPE=SC4336P_MIPI_2M_30FPS_10BIT SENSOR1_TYPE=SC4336P_MIPI_2M_30FPS_10BIT SC4336P_MIPI_2M_30FPS_10BIT_SELECT=1 SC4336P_MIPI_4M_30FPS_10BIT_SELECT=1)
     # 标准 Opus 从已校验源码构建，不使用 SDK 私有音频封装。
     # 缺少静态依赖立即拒绝配置，不偷偷退回无音频产物。
     set(CUBEE_OPUS_PREFIX "" CACHE PATH "Pinned libopus install prefix")

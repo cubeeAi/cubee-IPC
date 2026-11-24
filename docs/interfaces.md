@@ -71,7 +71,7 @@ control_state_file 为私有原子日志，保留最多 128 条命令结果、64
 
 ACK 既有保留预算仍为 24 小时；过期未确认 ACK 不被覆盖，仍按原故障策略处理。重启保留 ACCEPTED/最终 ACK 顺序，结束旧观看并拒绝复活，不保存 Token。配置缺少真实媒体执行器时保持基础控制明确拒绝的行为。修复的主机/交叉编译见 [命令日志修复记录](command-journal-verification-20261116.md)，后续已获授权上线 0.1.1 并继续挂测，实板及手机结果见 [部署记录](command-journal-deployment-20261116.md)。
 
-首个媒体配置固定 1280x720@15 H.264 Baseline，main/sub 暂使用同一实际配置，不宣称双码流。正式 SDK 只转封装预编码 Annex B，未解码/重编码；当前 OnRemoteOpus 和 PublishOpus 明确未实现。完整播放及资源结论见 [联调记录](live-bringup-20261116.md)。
+板级媒体配置默认输出 1280×720、30 fps 的 H.264 Baseline，保留原 15 fps 配置兼容。Hi3516CV610 + SC4336P 可选择 `media-1440p.conf` 试跑原生 2560×1440、30 fps，H.264 CBR 设为 4000 kbps。main/sub 使用同一路编码，TF 录像和直播同步使用所选分辨率与帧率。正式 SDK 只转封装预编码 Annex B，未解码/重编码；当前 OnRemoteOpus 和 PublishOpus 明确未实现。完整播放及资源结论见 [联调记录](live-bringup-20261116.md)。
 
 ## 应用版本及启动信息
 
@@ -114,7 +114,7 @@ writeProperty(microphoneEnabled) 接通独立全局许可。false 取消采集�
 
 Process.Acquire(ctx, Viewer/Recorder) 为固定角色取得一次本地采集引用；每角色容量为一，返回 Lease 及只读完整 AU 队列。Lease.Release(ctx) 摘除自己的队列，仅最后一个引用停止媒体进程；清理使用独立预算。Process.Stop(ctx) 用于全局关闭和故障，撤销所有旧引用，旧引用不能影响后来启动的进程。Start/Subscribe/Stop 保留用于独占诊断，不应与正式共享引用混用。
 
-Viewer 最多一帧，Recorder 最多八帧，每帧最多 512 KiB；Recorder 同时按已排队载荷限制为 2 MiB，并由录像工作者拒绝超过 500 ms 的陈旧输入。共享载荷由 Go 持有并且只能读取。队列溢出时清空本角色旧帧、等待含 SPS/PPS 的新 IDR，关键帧请求有既有限速。完整 AU 读取期限为两秒，失败取消当前源并清空队列；不让失效采集无限保留旧帧。没有在分发路径执行磁盘、网络或用户回调。
+Viewer 最多一帧，Recorder 最多十六帧，每帧最多 512 KiB；Recorder 同时按已排队载荷限制为 2 MiB，并由录像工作者拒绝超过 500 ms 的陈旧输入。共享载荷由 Go 持有并且只能读取。队列溢出时清空本角色旧帧、等待含 SPS/PPS 的新 IDR，关键帧请求有既有限速。完整 AU 读取期限为两秒，失败取消当前源并清空队列；不让失效采集无限保留旧帧。没有在分发路径执行磁盘、网络或用户回调。
 
 独立 cubee-storage-probe 只读验证显式块设备、独立挂载点、录像子目录、身份和容量；失败不创建或改写任何目录。其快照不代替录像器逐次写入保护。以上接口已随 0.3.0 部署，全时视频写入、循环覆盖及本地查询/定位实板通过；没有增加 MQTT 或客户端远程回放能力。录像控制和音频许可仍需依据正式合同实施。
 

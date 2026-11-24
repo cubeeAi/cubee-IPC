@@ -47,6 +47,8 @@ type Options struct {
 	OnDisconnected func()
 	// H264Profile 来自真实 SPS，禁止用静态猜测替代。
 	H264Profile string
+	// VideoWidth/VideoHeight 来自采集首帧，用于轨道声明和后续尺寸核对。
+	VideoWidth, VideoHeight uint16
 }
 
 // Client 拥有一次观看的认证入房、预编码发布与关闭。
@@ -120,6 +122,13 @@ func New(options Options) (Client, error) {
 		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
 			return nil, errors.New("invalid H264 profile-level-id")
 		}
+	}
+	// 旧调用未传尺寸时继续使用 720p，正常观看传入当前采集格式。
+	if options.VideoWidth == 0 && options.VideoHeight == 0 {
+		options.VideoWidth, options.VideoHeight = 1280, 720
+	}
+	if !media.SupportedCameraSize(options.VideoWidth, options.VideoHeight) {
+		return nil, errors.New("unsupported live H264 size")
 	}
 	// SDK 日志全进程只配置一次。
 	// 应用保留自己的受控阶段日志。
@@ -292,7 +301,7 @@ func (c *client) Join(ctx context.Context, credentials cubee.SessionCredentials)
 	c.mu.Unlock()
 	// 轨道声明固定真实输出尺寸。
 	// 不通过修改 SDP 声称另一套编码能力。
-	_, err = room.LocalParticipant.PublishTrack(track, &lksdk.TrackPublicationOptions{Name: "ipc-camera", Source: livekit.TrackSource_CAMERA, VideoWidth: 1280, VideoHeight: 720})
+	_, err = room.LocalParticipant.PublishTrack(track, &lksdk.TrackPublicationOptions{Name: "ipc-camera", Source: livekit.TrackSource_CAMERA, VideoWidth: int(c.options.VideoWidth), VideoHeight: int(c.options.VideoHeight)})
 	if err != nil {
 		c.Close()
 		return errors.New("H264 track publication failed")
@@ -357,7 +366,7 @@ func (c *client) PublishH264(ctx context.Context, frame media.Frame) error {
 	// 发布边界再次校验完整 access unit。
 	// 不接受任意 NAL 或 RTP 读取片段。
 	key, _, err := media.InspectH264(frame.Payload)
-	if err != nil || frame.Kind != media.H264 || frame.Width != 1280 || frame.Height != 720 || frame.DurationUS == 0 {
+	if err != nil || frame.Kind != media.H264 || frame.Width != c.options.VideoWidth || frame.Height != c.options.VideoHeight || frame.DurationUS == 0 {
 		return errors.New("invalid complete H264 sample")
 	}
 	c.mu.Lock()

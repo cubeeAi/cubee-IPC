@@ -22,7 +22,7 @@
     "video_codec": "H264",
     "width": 1280,
     "height": 720,
-    "fps": 15,
+    "fps": 30,
     "audio_codec": "Opus",
     "capture_sample_rate": 16000
   }

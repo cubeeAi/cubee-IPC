@@ -1,7 +1,7 @@
 // Hi3516CV610 + SC4336P 的真实采集与 H.264 硬编码后端。
 // 只接受已核对的 MPP V1.0.2.0 B051，不能跨 SDK 假定 ABI 兼容。
 // 采集线程独占取流和 SDK 缓冲释放，控制线程只提交原子 IDR 标记。
-// 输出固定 720p15，每次回调传递一个完整 Annex B access unit。
+// 输出由板级配置选择，每次回调传递一个完整 Annex B access unit。
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <poll.h>
@@ -23,6 +23,27 @@
 // 编码通道采用按帧输出，单次取流须以 is_frame_end 结束。
 #define CUBEE_AU_CAPACITY (512U * 1024U)
 #define CUBEE_PACK_LIMIT 64U
+
+// 固定采集与输出组合随板型验证，禁止用任意文本尺寸配置 SDK。
+struct cubee_video_profile {
+    const char *sensor_setting;
+    const char *video_setting;
+    sample_sns_type sensor;
+    unsigned capture_width, capture_height;
+    unsigned width, height, fps;
+    // 码率单位为 kbps，GOP 以输出帧数计。
+    unsigned bitrate, gop;
+};
+
+// 高分辨率维持原采集尺寸。1.5 秒 GOP 给录像 1 MiB 分片上限留余量。
+static const struct cubee_video_profile cubee_video_profiles[] = {
+    {"sensor_mode=1080p30", "video=1280x720@15-h264", SC4336P_MIPI_2M_30FPS_10BIT,
+     1920, 1080, 1280, 720, 15, 1200, 30},
+    {"sensor_mode=1080p30", "video=1280x720@30-h264", SC4336P_MIPI_2M_30FPS_10BIT,
+     1920, 1080, 1280, 720, 30, 1200, 57},
+    {"sensor_mode=1440p30", "video=2560x1440@30-h264", SC4336P_MIPI_4M_30FPS_10BIT,
+     2560, 1440, 2560, 1440, 30, 4000, 45},
+};
 
 // cubee_hi3516 保存本实例持有的 SDK 资源和采集线程状态。
 // 各初始化标记仅在对应步骤成功后置位，供失败路径逆序回收。
@@ -47,6 +68,8 @@ struct cubee_hi3516 {
     int stream_fd;
     // lock_fd 的文件锁阻止其他实例同时占用相同 MPP 通道。
     int lock_fd;
+    // video 指向校验后的静态配置，采集线程启动后始终借用同一项。
+    const struct cubee_video_profile *video;
     // access_unit 为自有拼接缓冲，释放厂商流后仍可安全回调。
     unsigned char *access_unit;
     // packs 固定容量，SDK 写入前先检查返回 pack 数量。
@@ -79,13 +102,15 @@ static int cubee_device_dispatch(void *opaque,unsigned operation,const unsigned 
 
 // cubee_board_config 有界解析当前板型的三个固定配置项。
 // 最多读取 4 KiB，拒绝内嵌零字节、未知行与重复字段。
-// 只有板型、sensor 模式和视频输出三者全部匹配才允许打开 SDK。
-static int cubee_board_config(const char *path)
+// 三项齐全且采集与输出配对时设置 profile，其余情况返回负错误码。
+static int cubee_board_config(const char *path, const struct cubee_video_profile **profile)
 {
     char data[4097], *save = NULL, *line;
     // 三个必需字段用独立位跟踪。
     // 重复字段即使值相同也拒绝。
     unsigned seen = 0;
+    const char *sensor_setting = NULL;
+    const struct cubee_video_profile *selected = NULL;
     FILE *file = fopen(path, "rb");
     if (!file) { return -errno; }
     // 固定缓冲额外检查一个字节，区分达到上限与文件真正超限。
@@ -103,8 +128,16 @@ static int cubee_board_config(const char *path)
         if (length && line[length-1] == '\r') { line[--length] = 0; }
         if (!length || line[0] == '#') { continue; }
         if (!strcmp(line, "board=itop-hi3516cv610-sc4336p")) { bit = 1; }
-        if (!strcmp(line, "sensor_mode=1080p30")) { bit = 2; }
-        if (!strcmp(line, "video=1280x720@15-h264")) { bit = 4; }
+        if (!strncmp(line, "sensor_mode=", sizeof("sensor_mode=") - 1)) {
+            bit = 2;
+            sensor_setting = line;
+        }
+        for (size_t i = 0; bit == 0 && i < sizeof(cubee_video_profiles) / sizeof(cubee_video_profiles[0]); i++) {
+            if (!strcmp(line, cubee_video_profiles[i].video_setting)) {
+                bit = 4;
+                selected = &cubee_video_profiles[i];
+            }
+        }
         // 未知项不能被忽略。
         // 配置与本后端不匹配时应明确失败。
         if (!bit || (seen & bit)) { return -EINVAL; }
@@ -112,7 +145,9 @@ static int cubee_board_config(const char *path)
     }
     // 三项齐全才代表板级配置通过。
     // 不把缺省参数补成硬件事实。
-    return seen == 7 ? 0 : -EINVAL;
+    if (seen != 7 || strcmp(sensor_setting, selected->sensor_setting)) { return -EINVAL; }
+    *profile = selected;
+    return 0;
 }
 
 // cubee_sdk_error 记录 SDK 阶段与原始错误码，并映射为 -EIO。
@@ -272,10 +307,11 @@ static void *cubee_capture(void *opaque)
         frame.kind = CUBEE_FRAME_H264;
         frame.flags = (flags & 1) ? CUBEE_FRAME_FLAG_KEYFRAME : 0;
         // PTS 来自编码器采集链路。
-        // 输出时长按当前 15 fps 模式显式填写。
+        // 帧时长使用 VPSS 和 VENC 的同一输出帧率，采集 PTS 仍来自编码器。
         frame.timestamp_us = pts;
-        frame.duration_us = 1000000U/15U;
-        frame.width = 1280; frame.height = 720;
+        frame.duration_us = 1000000U / s->video->fps;
+        frame.width = s->video->width;
+        frame.height = s->video->height;
         // 回调借用自有缓冲到返回。
         // 下一轮采集会覆盖这段内容。
         frame.payload = s->access_unit; frame.payload_size = used;
@@ -338,7 +374,8 @@ int cubee_media_backend_open(const struct cubee_media_options *options, struct c
     if (!options || !backend || !options->board_config_path || !options->socket_path) { return -EINVAL; }
     // 输出接口先清空，失败时不留半套可用操作。
     memset(backend, 0, sizeof(*backend));
-    int result = cubee_board_config(options->board_config_path);
+    const struct cubee_video_profile *video;
+    int result = cubee_board_config(options->board_config_path, &video);
     if (result) { return result; }
     ot_mpp_version version = {0};
     td_s32 rc = ss_mpi_sys_get_version(&version);
@@ -348,6 +385,7 @@ int cubee_media_backend_open(const struct cubee_media_options *options, struct c
     struct cubee_hi3516 *s = calloc(1, sizeof(*s));
     if (!s) { return -ENOMEM; }
     s->stream_fd = -1; s->lock_fd = -1;
+    s->video = video;
     // 所有原子状态在创建线程前初始化。
     atomic_init(&s->running, 0); atomic_init(&s->want_idr, 0);
     // 锁文件禁止跟随符号链接且不等待已有所有者。
@@ -356,58 +394,85 @@ int cubee_media_backend_open(const struct cubee_media_options *options, struct c
     if (s->lock_fd < 0 || flock(s->lock_fd, LOCK_EX | LOCK_NB) != 0) { cubee_destroy(s); return -EBUSY; }
     s->access_unit = malloc(CUBEE_AU_CAPACITY);
     if (!s->access_unit) { cubee_destroy(s); return -ENOMEM; }
-    // 分别核算原始 Bayer、1080p YUV 和 720p 输出的实际缓冲块。
-    // 块大小由本 SDK 工具计算，不能把理论像素数当成可用 MMZ 预算。
+    // 1440p 用 VI/VPSS 在线路径省掉 Bayer 中转池，给录像检测留出 MMZ。
+    // 720p 仍使用原离线分配。VB 块大小均由同版 SDK 的对齐规则计算。
+    int online = video->sensor == SC4336P_MIPI_4M_30FPS_10BIT;
     ot_vb_cfg vb = {0};
     vb.max_pool_cnt = 16;
-    ot_pic_buf_attr raw = {0}, yuv = {0};
-    raw.width = 1920; raw.height = 1080; raw.pixel_format = OT_PIXEL_FORMAT_RGB_BAYER_16BPP;
-    raw.bit_width = OT_DATA_BIT_WIDTH_16; raw.compress_mode = OT_COMPRESS_MODE_NONE;
-    yuv.width = 1920; yuv.height = 1080; yuv.pixel_format = OT_PIXEL_FORMAT_YVU_SEMIPLANAR_420;
+    ot_pic_buf_attr yuv = {0};
+    yuv.width = video->capture_width; yuv.height = video->capture_height;
+    yuv.pixel_format = OT_PIXEL_FORMAT_YVU_SEMIPLANAR_420;
     yuv.bit_width = OT_DATA_BIT_WIDTH_8; yuv.compress_mode = OT_COMPRESS_MODE_NONE;
-    // 输入 Bayer 与中间 YUV 各用独立池预算。
-    vb.common_pool[0].blk_size = ot_common_get_pic_buf_size(&raw); vb.common_pool[0].blk_cnt = 3;
-    vb.common_pool[1].blk_size = ot_common_get_pic_buf_size(&yuv); vb.common_pool[1].blk_cnt = 4;
-    // 缩放输出另设 720p 池，不能按 Flash 容量估算。
-    yuv.width = 1280; yuv.height = 720;
-    vb.common_pool[2].blk_size = ot_common_get_pic_buf_size(&yuv); vb.common_pool[2].blk_cnt = 4;
+    if (online) {
+        vb.common_pool[0].blk_size = ot_common_get_pic_buf_size(&yuv);
+        vb.common_pool[0].blk_cnt = 4;
+        // 检测和封面优先借用小块，避免短时抓图占用 4M 编码输入块。
+        yuv.width = 640;
+        yuv.height = 640;
+        vb.common_pool[1].blk_size = ot_common_get_pic_buf_size(&yuv);
+        vb.common_pool[1].blk_cnt = 3;
+    } else {
+        ot_pic_buf_attr raw = {0};
+        raw.width = video->capture_width; raw.height = video->capture_height;
+        raw.pixel_format = OT_PIXEL_FORMAT_RGB_BAYER_16BPP;
+        raw.bit_width = OT_DATA_BIT_WIDTH_16; raw.compress_mode = OT_COMPRESS_MODE_NONE;
+        vb.common_pool[0].blk_size = ot_common_get_pic_buf_size(&raw);
+        vb.common_pool[0].blk_cnt = 3;
+        vb.common_pool[1].blk_size = ot_common_get_pic_buf_size(&yuv);
+        vb.common_pool[1].blk_cnt = 4;
+        yuv.width = video->width;
+        yuv.height = video->height;
+        vb.common_pool[2].blk_size = ot_common_get_pic_buf_size(&yuv);
+        vb.common_pool[2].blk_cnt = 4;
+    }
 #define CUBEE_CALL(stage, call) do { rc = (call); if (rc != TD_SUCCESS) { result = cubee_sdk_error(stage, rc); goto fail; } } while (0)
     /* Do not call the sample's unconditional SYS/VB reset: an existing owner
      * must cause set_cfg/init to fail instead of being silently dismantled. */
     CUBEE_CALL("vb_set_cfg", ss_mpi_vb_set_cfg(&vb));
     CUBEE_CALL("vb_init", ss_mpi_vb_init()); s->vb = 1;
     CUBEE_CALL("sys_init", ss_mpi_sys_init()); s->sys = 1;
-    CUBEE_CALL("vi_vpss_mode", sample_comm_vi_set_vi_vpss_mode(OT_VI_OFFLINE_VPSS_OFFLINE, OT_VI_AIISP_MODE_DEFAULT));
-    sample_comm_vi_get_default_vi_cfg(SC4336P_MIPI_2M_30FPS_10BIT, &s->vi);
+    ot_vi_vpss_mode_type mode = online ? OT_VI_ONLINE_VPSS_ONLINE : OT_VI_OFFLINE_VPSS_OFFLINE;
+    CUBEE_CALL("vi_vpss_mode", sample_comm_vi_set_vi_vpss_mode(mode, OT_VI_AIISP_MODE_DEFAULT));
+    sample_comm_vi_get_default_vi_cfg(video->sensor, &s->vi);
     CUBEE_CALL("vi_start", sample_comm_vi_start_vi(&s->vi)); s->vi_started = 1;
-    // VI 使用板级 SC4336P 模式，VPSS 将 1080p30 缩放并降到 720p15。
+    // VI 按板级模式以 30 fps 采集，VPSS 输出配置给出的尺寸和帧率。
     // depth 为零，输出直接绑定编码通道，不建立额外用户帧队列。
     ot_vpss_grp_attr group = {0};
-    group.max_width = 1920; group.max_height = 1080;
+    group.max_width = video->capture_width; group.max_height = video->capture_height;
     group.pixel_format = OT_PIXEL_FORMAT_YVU_SEMIPLANAR_420;
     group.dynamic_range = OT_DYNAMIC_RANGE_SDR8;
     group.dei_mode = OT_VPSS_DEI_MODE_OFF;
     group.frame_rate.src_frame_rate = -1; group.frame_rate.dst_frame_rate = -1;
     CUBEE_CALL("vpss_create", ss_mpi_vpss_create_grp(0, &group)); s->vpss = 1;
     ot_vpss_chn_attr channel = {0};
-    channel.width = 1280; channel.height = 720; channel.depth = 0;
+    channel.width = video->width; channel.height = video->height; channel.depth = 0;
     channel.chn_mode = OT_VPSS_CHN_MODE_USER; channel.video_format = OT_VIDEO_FORMAT_LINEAR;
     channel.dynamic_range = OT_DYNAMIC_RANGE_SDR8; channel.pixel_format = OT_PIXEL_FORMAT_YVU_SEMIPLANAR_420;
-    channel.compress_mode = OT_COMPRESS_MODE_NONE; channel.frame_rate.src_frame_rate = 30; channel.frame_rate.dst_frame_rate = 15;
+    channel.compress_mode = OT_COMPRESS_MODE_NONE;
+    channel.frame_rate.src_frame_rate = 30;
+    channel.frame_rate.dst_frame_rate = (td_s32)video->fps;
     CUBEE_CALL("vpss_chn_attr", ss_mpi_vpss_set_chn_attr(0, 0, &channel));
     CUBEE_CALL("vpss_enable", ss_mpi_vpss_enable_chn(0, 0));
     CUBEE_CALL("vpss_start", ss_mpi_vpss_start_grp(0)); s->vpss_started = 1;
     // H.264 使用 Baseline、CBR 与普通 P 帧 GOP。
-    // is_by_frame 保证取流单位按帧，编码缓冲固定为 1 MiB。
+    // is_by_frame 保证取流单位按帧，编码缓冲满足 SDK 的普通模式尺寸下限。
     // 这些参数只适用于本板适配，不改动上游共享默认值。
     ot_venc_chn_attr encoder = {0};
-    encoder.venc_attr.type = OT_PT_H264; encoder.venc_attr.max_pic_width = 1280; encoder.venc_attr.max_pic_height = 720;
-    encoder.venc_attr.pic_width = 1280; encoder.venc_attr.pic_height = 720;
-    encoder.venc_attr.buf_size = 1024 * 1024; encoder.venc_attr.profile = 0; encoder.venc_attr.is_by_frame = TD_TRUE;
+    encoder.venc_attr.type = OT_PT_H264;
+    encoder.venc_attr.max_pic_width = video->width; encoder.venc_attr.max_pic_height = video->height;
+    encoder.venc_attr.pic_width = video->width; encoder.venc_attr.pic_height = video->height;
+    // 普通 H.264 模式至少需要最大编码宽×高的 3/4，720p 沿用原 1 MiB。
+    unsigned stream_buffer = video->width * video->height * 3U / 4U;
+    encoder.venc_attr.buf_size = stream_buffer > 1024U * 1024U ? stream_buffer : 1024U * 1024U;
+    encoder.venc_attr.profile = 0; encoder.venc_attr.is_by_frame = TD_TRUE;
     encoder.venc_attr.h264_attr.frame_buf_ratio = SAMPLE_FRAME_BUF_RATIO_DEFAULT;
     encoder.rc_attr.rc_mode = OT_VENC_RC_MODE_H264_CBR;
-    encoder.rc_attr.h264_cbr.gop = 30; encoder.rc_attr.h264_cbr.stats_time = 1;
-    encoder.rc_attr.h264_cbr.src_frame_rate = 15; encoder.rc_attr.h264_cbr.dst_frame_rate = 15; encoder.rc_attr.h264_cbr.bit_rate = 1200;
+    // GOP 长度与码率随已核对的板型档位传入，并受录像分片容量约束。
+    encoder.rc_attr.h264_cbr.gop = video->gop;
+    encoder.rc_attr.h264_cbr.stats_time = 1;
+    encoder.rc_attr.h264_cbr.src_frame_rate = video->fps;
+    encoder.rc_attr.h264_cbr.dst_frame_rate = video->fps;
+    encoder.rc_attr.h264_cbr.bit_rate = video->bitrate;
     encoder.gop_attr.gop_mode = OT_VENC_GOP_MODE_NORMAL_P; encoder.gop_attr.normal_p.ip_qp_delta = 2;
     CUBEE_CALL("venc_create", ss_mpi_venc_create_chn(0, &encoder)); s->venc = 1;
     ot_venc_start_param start = {.recv_pic_num = -1};

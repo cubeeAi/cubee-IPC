@@ -239,7 +239,7 @@ static int cubee_detector_open(struct cubee_detector *s, int objects)
     a.dynamic_range = OT_DYNAMIC_RANGE_SDR8; // 输入转换只处理 8 位 SDR 亮度和色度。
     a.pixel_format = OT_PIXEL_FORMAT_YVU_SEMIPLANAR_420; // NV21 的色度顺序与转换循环一致。
     a.compress_mode = OT_COMPRESS_MODE_NONE; // 像素转换只解释线性 NV21 平面。
-    // 组输入是 30 fps，由硬件输出控制到 3 fps；VENC 的 15 fps 配置保持独立。
+    // 组输入是 30 fps，由硬件输出控制到 3 fps；检测采样频率独立于主码流帧率。
     a.frame_rate.src_frame_rate = 30;
     a.frame_rate.dst_frame_rate = 3; // 以设备采集节拍限频，不用用户态睡眠模拟帧率。
     if (ss_mpi_vpss_set_chn_attr(0, 2, &a) || ss_mpi_vpss_enable_chn(0, 2))

@@ -34,7 +34,6 @@ func (l *liveCoordinator) sendRecordingReports(ctx context.Context, client mqtt.
 	cursor := ""
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
-loop:
 	for {
 		select {
 		case <-ctx.Done():
@@ -45,31 +44,32 @@ loop:
 		batch, next, err := l.catalog.ScanReports(scan, options.Storage, cursor)
 		cancel()
 		if err != nil {
-			// 缺卡和介质错误不会导致不断创建并行扫描，也不停止录像控制。
-			// 日志不打印索引原文或媒体载荷。
-			continue
+			// 扫描失败时保留当前游标，已落盘的封面仍可独立补报。
+			batch = nil
 		}
+	reports:
 		for _, item := range batch {
 			for part := item.Part; part < len(item.Packets); part++ {
 				send, cancel := context.WithTimeout(ctx, 5*time.Second)
 				err = client.Publish(send, mqtt.Message{Topic: l.topics.Event, Payload: item.Packets[part], QoS: 1})
 				cancel()
 				if err != nil {
-					if ctx.Err() != nil {
-						return
-					}
-					continue loop
+					break reports
 				}
 				if err = recording.MarkReportSent(options.Storage, item.FileID, part+1); err != nil {
 					slog.Warn("recording report progress not committed")
-					continue loop
+					break reports
 				}
 			}
 		}
 		// 当前页全部报告处理完才推进游标；失败不能越过未确认分包。
-		// 封面允许与索引乱序到达，但本工作者仍先补发已冻结索引。
-		// 这是本地调度顺序，后端必须继续按原 recordingId 做幂等关联。
-		cursor = next
+		if err == nil {
+			cursor = next
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		// 沿用同一发送者的在途额度。封面允许与索引乱序到达，按 recordingId 关联。
 		l.sendCovers(ctx, client)
 	}
 }

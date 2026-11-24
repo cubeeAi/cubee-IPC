@@ -161,3 +161,8 @@ func writeAll(w io.Writer, data []byte) error {
 	}
 	return nil
 }
+
+// SupportedCameraSize 核对本板实际支持的 H.264 输出尺寸。
+func SupportedCameraSize(width, height uint16) bool {
+	return width == 1280 && height == 720 || width == 2560 && height == 1440
+}

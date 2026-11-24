@@ -23,9 +23,9 @@ const (
 	Recorder
 )
 
-// 录像以 15 fps 运行，八槽覆盖已有的 500 ms 消费时限。
+// 按 30 fps 为录像保留约 500 ms 的排队余量，消费时限独立校验。
 // 队列还独立限制载荷总量，遇到大 IDR 时不能按八个最大 AU 分配内存。
-const recorderQueueFrames = 8
+const recorderQueueFrames = 16
 const recorderQueueBytes = 2 * 1024 * 1024
 
 // frameSubscriber 的所有字段都在 Process.mu 内访问。

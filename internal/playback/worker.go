@@ -101,6 +101,23 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 	}
 	prepare, cancelPrepare := context.WithDeadline(ctx, o.deadline)
 	defer cancelPrepare()
+	// 只记录已接纳请求的逻辑身份和最慢的准备阶段，避免写出原始请求或媒体内容。
+	started := time.Now()
+	stage := "open_recording"
+	defer func() {
+		if stage == "" || result.err == nil {
+			return
+		}
+		code := result.code
+		if errors.Is(prepare.Err(), context.DeadlineExceeded) || !time.Now().Before(o.deadline) {
+			code = "PREPARE_TIMEOUT"
+		}
+		if code != "" {
+			c.log().Warn("playback preparation failed", "generation", o.gen, "stage", stage,
+				"elapsed_ms", time.Since(started).Milliseconds(), "code", code,
+				"recording_id", o.target.id, "position_at", o.target.at, "audio", o.target.audio)
+		}
+	}()
 	var err error
 	// Open 失败时部分资源仍由工厂释放，错误结果不能取得 Reader 所有权。
 	// 尤其 (*PlaybackReader)(nil) 装入接口后不等于 nil，不能交给 defer Close。
@@ -125,6 +142,7 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 		result.code, result.err = "NO_AUDIO_TRACK", errors.New("recording has no audio track")
 		return
 	}
+	stage = "read_first_frame"
 	first, err := reader.Next(prepare)
 	if err != nil {
 		result.err, result.code = err, recording.PlaybackCode(err)
@@ -157,10 +175,12 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 	var audioSID string
 	if o.target.audio {
 		// 编码器的生命周期覆盖整个代次，准备期限仍约束发布；失去许可或拖动会取消两者。
+		stage = "decode_audio"
 		if err = audio.add(ctx, first.Audio); err != nil {
 			result.err, result.code = err, "MEDIA_CORRUPT"
 			return
 		}
+		stage = "publish_audio"
 		audioSID, err = c.options.Transport.StartAudio(prepare, o.gen)
 		if err != nil {
 			result.err, result.code = err, "INTERNAL_ERROR"
@@ -170,6 +190,7 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 			return
 		}
 	}
+	stage = "publish_video"
 	sid, err := c.options.Transport.Start(prepare, o.gen, first.Frame)
 	if err != nil {
 		result.err, result.code = err, "PREPARE_TIMEOUT"
@@ -184,6 +205,7 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 		result.err = err
 		return
 	}
+	stage = ""
 	c.notify(ctx, workerEvent{op: o, ready: true, info: info, sid: sid, audioSID: audioSID})
 	// 仅停止准备定时器，持续发送仍受当前操作和观看生命周期约束。
 	// 新暂停或拖动通过操作 cancel 收口，不复用已经结束的准备上下文。

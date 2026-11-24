@@ -181,7 +181,8 @@ func (l *liveCoordinator) runWatch(client mqtt.Client, w *liveWatch) {
 	// 阶段只用于诊断，不作为授权依据。
 	// 实际凭据仍来自可信 req/resp。
 	phase = "credentials"
-	slog.Info("real camera ready", "h264_profile", l.camera.Profile())
+	format := l.camera.VideoFormat()
+	slog.Info("real camera ready", "h264_profile", format.Profile, "width", format.Width, "height", format.Height)
 	// 平台拒绝或取凭据超时都会结束本观看。
 	// 不回退到设备自行签 Token。
 	credentials, err := l.requestCredentials(prepare, client, w.session)
@@ -201,7 +202,7 @@ func (l *liveCoordinator) runWatch(client mqtt.Client, w *liveWatch) {
 	transport, err = rtc.New(rtc.Options{Audio: &rtc.AudioOptions{Context: w.ctx, DeviceID: l.id, Open: l.sharedAudio.Open, OnController: func(control *audio.Controller) error {
 		audioControl = control
 		return l.attachAudio(control)
-	}}, H264Profile: l.camera.Profile(), OnKeyframeRequest: func() error { l.camera.RequestKeyframe(); return nil }, OnViewers: func(count int) {
+	}}, H264Profile: format.Profile, VideoWidth: format.Width, VideoHeight: format.Height, OnKeyframeRequest: func() error { l.camera.RequestKeyframe(); return nil }, OnViewers: func(count int) {
 		select {
 		case viewers <- count:
 		default:
