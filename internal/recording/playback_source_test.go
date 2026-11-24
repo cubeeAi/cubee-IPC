@@ -167,3 +167,39 @@ func TestOpenWithArchiveKeepsCurrentMatch(t *testing.T) {
 		t.Fatal("unexpected recording identity")
 	}
 }
+
+// TestArchiveKeepsIndexAfterDirectoryReopen 验证重新打开旧路径时仍用同一挂载索引，
+// 声明新的挂载身份后则必须重新查验目录。
+func TestArchiveKeepsIndexAfterDirectoryReopen(t *testing.T) {
+	path, index, start := playbackFixture(t)
+	location := "21:45825:/mnt/test-card/cubee/recordings"
+	archive := &PlaybackSource{
+		open: func() (directory, error) {
+			return archiveDirectory{directory: newTestDirectory(t, path), location: location}, nil
+		},
+		catalog:     new(Catalog),
+		archiveScan: make(chan struct{}, 1),
+	}
+	if err := archive.Warm(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 缓存命中时应照常打开并校验文件，但目录枚举在这个替身上会失败。
+	archive.open = func() (directory, error) {
+		dir := noPlaybackEnumeration{newTestDirectory(t, path)}
+		return archiveDirectory{directory: dir, location: location}, nil
+	}
+	reader, err := archive.Open(t.Context(), index.RecordingID, start.Add(time.Second), time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	location = "22:45825:/mnt/test-card/cubee/recordings"
+	reader, err = archive.Open(t.Context(), index.RecordingID, start, time.Time{})
+	if err == nil {
+		reader.Close()
+		t.Fatal("archive on remounted card was served from previous snapshot")
+	}
+}

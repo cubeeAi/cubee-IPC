@@ -25,10 +25,27 @@ func NewPlaybackSource(options storage.Options) *PlaybackSource {
 // NewArchivePlaybackSource 为旧目录使用独立的本地索引，避免覆盖活动写入目录的快照。
 // 本入口只读取固定目录，换卡时由目录身份区分新旧快照。
 func NewArchivePlaybackSource(options storage.Options) *PlaybackSource {
-	s := NewPlaybackSource(options)
-	s.archiveScan = make(chan struct{}, 1)
-	return s
+	return &PlaybackSource{
+		catalog:     new(Catalog),
+		archiveScan: make(chan struct{}, 1),
+		open: func() (directory, error) {
+			dir, err := storage.OpenDirectory(options)
+			if err != nil {
+				return nil, err
+			}
+			return archiveDirectory{directory: dir, location: dir.LocationIdentity()}, nil
+		},
+	}
 }
+
+// archiveDirectory 用固定路径的挂载身份复用旧索引，其余读写边界由真实目录保持。
+type archiveDirectory struct {
+	directory
+	location string // 固定路径上的已验证挂载身份，不受 FAT inode 回收影响。
+}
+
+// Identity 只替换索引缓存键。FAT 回收可变 inode 不会触发整目录重扫。
+func (d archiveDirectory) Identity() string { return d.location }
 
 // Warm 预热只读录像索引。真实挂载仍在每次回放打开时重新核对。
 func (s *PlaybackSource) Warm(ctx context.Context) error {

@@ -83,3 +83,22 @@ func TestLeafAndAncestorSymlinks(t *testing.T) {
 		t.Fatal("directory followed symlink")
 	}
 }
+
+// TestLocationIdentityIgnoresFATInode 验证只读目录缓存区分真实换卡和路径变化。
+func TestLocationIdentityIgnoresFATInode(t *testing.T) {
+	location := Options{RecordingRoot: "/mnt/test-card/cubee/recordings"}
+	before := Directory{mountID: "21", device: 45825, identity: "21:45825:235055538", options: location}
+	after := Directory{mountID: "21", device: 45825, identity: "21:45825:235097495", options: location}
+	if before.Identity() == after.Identity() || before.LocationIdentity() != after.LocationIdentity() {
+		t.Fatal("FAT inode reassignment invalidated fixed directory location")
+	}
+	after.mountID = "22"
+	if before.LocationIdentity() == after.LocationIdentity() {
+		t.Fatal("remount reused previous archive location")
+	}
+	after.mountID = before.mountID
+	after.options.RecordingRoot = "/mnt/test-card/current"
+	if before.LocationIdentity() == after.LocationIdentity() {
+		t.Fatal("unrelated directory reused archive location")
+	}
+}
