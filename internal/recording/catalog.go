@@ -170,17 +170,6 @@ func (paths playbackPaths) lookup(id string) (playbackPath, bool) {
 	return entry, ok
 }
 
-// knowsPlaybackID 只读取已登记的身份提示。真正打开时仍需复核目录代际和落盘索引。
-func (c *Catalog) knowsPlaybackID(id string) bool {
-	if c == nil {
-		return false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	_, known := c.paths[id]
-	return known
-}
-
 // replacePlayback 用完整的新快照替换前一挂载代际；恢复失败的半份历史永不发布。
 func (c *Catalog) replacePlayback(generation string, paths playbackPaths) {
 	c.mu.Lock()

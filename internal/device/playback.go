@@ -345,7 +345,7 @@ func (l *liveCoordinator) runPlayback(client mqtt.Client, w *liveWatch) {
 	}
 	control, err = playback.New(playback.Options{OpenAudio: openAudio, DeviceID: l.id, SessionID: w.session, ViewerIdentity: credentials.ViewerIdentity, StorageID: credentials.StorageID, Channel: *credentials.Channel, ActiveUntil: until, AudioAllowed: *credentials.AudioAllowed, Transport: transport,
 		Open: func(ctx context.Context, id string, at, end time.Time) (playback.Reader, error) {
-			reader, err := readSource.OpenWithArchive(ctx, id, at, end, l.archivePlayback)
+			reader, err := readSource.Open(ctx, id, at, end)
 			if err != nil {
 				// 失败只返回真正的 nil 接口，不把类型化空指针伪装成可清理资源。
 				return nil, err

@@ -66,33 +66,6 @@ func playbackFixture(t *testing.T) (string, Index, time.Time) {
 	return path, index, start
 }
 
-// TestArchivePlaybackWarmReusesSnapshot 验证旧录像的索引可预热且出错后仍能复核目录。
-func TestArchivePlaybackWarmReusesSnapshot(t *testing.T) {
-	path, index, start := playbackFixture(t)
-	source := &PlaybackSource{
-		open:        func() (directory, error) { return newTestDirectory(t, path), nil },
-		catalog:     new(Catalog),
-		archiveScan: make(chan struct{}, 1),
-	}
-	if err := source.Warm(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	revision := source.catalog.revision
-	reader, err := source.Open(t.Context(), index.RecordingID, start, time.Time{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = reader.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = source.Open(t.Context(), "rec-0123456789abcdef0123456789abcdef", start, time.Time{}); PlaybackCode(err) != "RECORDING_NOT_FOUND" {
-		t.Fatalf("unknown archive ID: %v", err)
-	}
-	if source.catalog.revision != revision {
-		t.Fatal("archive lookup rebuilt a valid index snapshot")
-	}
-}
-
 // TestPlaybackLogicalSeekAndRemoval 验证业务 ID、IDR 起点、样本数与删除失效。
 // 暂停后再打开必须重查媒体，不能使用先前保留的 FD 播放已经覆盖的录像。
 // 目标在第二 GOP 中间，实际起点必须回到该 GOP 的同步样本。

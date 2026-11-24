@@ -90,12 +90,6 @@ func OpenDirectory(options Options) (*Directory, error) {
 // Identity 返回已固定目录的身份，业务读取仍逐次执行挂载复核。
 func (d *Directory) Identity() string { return d.identity }
 
-// LocationIdentity 标识当前介质挂载上的固定路径，供只读历史目录缓存寻址。
-// FAT 目录 inode 在内核回收后可变化。读取文件仍必须通过同一描述符复核挂载、索引和媒体。
-func (d *Directory) LocationIdentity() string {
-	return fmt.Sprintf("%s:%d:%s", d.mountID, d.device, d.options.RecordingRoot)
-}
-
 // descriptorMountID 从 fdinfo 读取描述符实际所属挂载。
 // 不根据 /dev 路径推断，设备号复用也不能复用旧目录对象。
 func descriptorMountID(fd int) (string, error) {

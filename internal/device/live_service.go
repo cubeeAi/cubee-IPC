@@ -15,7 +15,6 @@ import (
 	"github.com/cubeeAi/cubee-IPC/internal/audio"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -119,8 +118,6 @@ type liveCoordinator struct {
 	recordingConfig config.RecordingConfig
 	// recordingRoot 始终指向显式 TF 根，不按上传响应改写。
 	recordingRoot string
-	// archivePlayback 指向同张 TF 上原有的 cubee/recordings，只用于历史回放。
-	archivePlayback *recording.PlaybackSource
 	// propertyChanging 在主循环串行化硬件属性，避免摄像头和音轨交叉切换。
 	propertyChanging bool
 	// propertyCancel 取消执行意图，done 才能证明后台已完成回收。
@@ -221,14 +218,6 @@ func newLiveCoordinator(ctx context.Context, cfg config.Config) (*liveCoordinato
 	live.recordingRoot = cfg.Storage.RecordingRoot
 	if cfg.Recording != nil {
 		live.recordingConfig = *cfg.Recording
-	}
-	if options, err := live.recordingConfig.Options(live.recordingRoot); err == nil {
-		old := options.Storage
-		legacyRoot := filepath.Join(old.MountPoint, "cubee", "recordings")
-		if legacyRoot != old.RecordingRoot {
-			old.RecordingRoot = legacyRoot
-			live.archivePlayback = recording.NewArchivePlaybackSource(old)
-		}
 	}
 	live.properties, err = loadProperties(live.propertiesPath, cfg)
 	if err != nil {

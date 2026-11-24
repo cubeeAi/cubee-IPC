@@ -744,11 +744,6 @@ func (c *Catalog) WarmPlayback(ctx context.Context, options storage.Options) err
 		return err
 	}
 	defer dir.Close() // 预热不持有长期 TF 目录句柄。
-	return c.warmPlayback(ctx, dir)
-}
-
-// warmPlayback 在调用者已固定的目录上建立缓存，目录寿命仍由调用者持有。
-func (c *Catalog) warmPlayback(ctx context.Context, dir directory) error {
 	generation := dir.Identity()
 	c.mu.Lock()
 	revision := c.revision

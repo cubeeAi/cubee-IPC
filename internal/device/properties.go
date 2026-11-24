@@ -213,8 +213,7 @@ func (l *liveCoordinator) observeStorage(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	warmed := false        // 卡离线或写者接管后清除，避免空闲时重复打开目录探测。
-	archiveWarmed := false // 旧目录即使在新录像写入时也可独立预热。
+	warmed := false // 卡离线或写者接管后清除，避免空闲时重复打开目录探测。
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -237,12 +236,6 @@ func (l *liveCoordinator) observeStorage(ctx context.Context) {
 		case l.events <- liveEvent{kind: "storage", storage: []storageProperty{value}}:
 		case <-ctx.Done():
 			return
-		}
-		if value.State != "ready" {
-			archiveWarmed = false
-		} else if !archiveWarmed && l.archivePlayback != nil {
-			err := l.archivePlayback.Warm(ctx)
-			archiveWarmed = err == nil || errors.Is(err, os.ErrNotExist)
 		}
 		// 停录的历史卡没有 Store 恢复流程，利用已有观察者在会话开始前建立寻址表。
 		// 已登记代际只核对挂载，换卡时才解析历史；观察者与根上下文一起退出。
