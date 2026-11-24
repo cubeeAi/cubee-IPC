@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/cubeeAi/cubee-IPC/internal/media"
 )
 
 // noPlaybackEnumeration 只在测试中禁止再次扫描目录。
@@ -62,5 +64,42 @@ func TestPlaybackSourceReusesIdentityWithoutKeepingMedia(t *testing.T) {
 	}
 	if _, err = source.Open(ctx, index.RecordingID, start, time.Time{}); PlaybackCode(err) != "RECORDING_NOT_FOUND" {
 		t.Fatalf("cached identity revived deleted recording: %v", err)
+	}
+}
+
+// TestPlaybackArchiveHitWhileWriterRestarts 验证当前写者释放索引管理权后，
+// 已索引的旧录像仍可直接读到 IDR，无需等当前目录重新扫描。
+func TestPlaybackArchiveHitWhileWriterRestarts(t *testing.T) {
+	path, index, start := playbackFixture(t)
+	archive := &PlaybackSource{
+		open:        func() (directory, error) { return newTestDirectory(t, path), nil },
+		catalog:     new(Catalog),
+		archiveScan: make(chan struct{}, 1),
+	}
+	if err := archive.Warm(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	activePath := t.TempDir()
+	current := &PlaybackSource{
+		open:    func() (directory, error) { return noPlaybackEnumeration{newTestDirectory(t, activePath)}, nil },
+		catalog: new(Catalog),
+	}
+	dir := newTestDirectory(t, activePath)
+	generation := dir.Identity()
+	if err := dir.Close(); err != nil {
+		t.Fatal(err)
+	}
+	current.catalog.replacePlayback(generation, make(playbackPaths))
+	current.catalog.releaseWriter(generation)
+
+	// 重启期间当前目录冷扫描会使此用例失败，旧目录命中必须在冷扫描之前完成。
+	reader, err := current.OpenWithArchive(t.Context(), index.RecordingID, start, time.Time{}, archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	first, err := reader.Next(t.Context())
+	if err != nil || first.Frame.Flags&media.FlagKeyframe == 0 {
+		t.Fatalf("archive recovery frame: %v", err)
 	}
 }

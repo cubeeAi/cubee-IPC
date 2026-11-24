@@ -170,6 +170,17 @@ func (paths playbackPaths) lookup(id string) (playbackPath, bool) {
 	return entry, ok
 }
 
+// needsPlaybackScan 判断是否缺少可直接寻址的当前目录结果。只有完整恢复的写者可确认缺项。
+func (c *Catalog) needsPlaybackScan(generation, id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if generation != c.generation {
+		return true
+	}
+	_, known := c.paths[id]
+	return !known && c.writer != generation
+}
+
 // replacePlayback 用完整的新快照替换前一挂载代际；恢复失败的半份历史永不发布。
 func (c *Catalog) replacePlayback(generation string, paths playbackPaths) {
 	c.mu.Lock()
