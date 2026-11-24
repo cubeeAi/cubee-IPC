@@ -509,7 +509,7 @@ func (r *PlaybackReader) load(ctx context.Context) error {
 		return &PlaybackError{"MEDIA_CORRUPT"}
 	}
 	expected := 1
-	if r.index.Audio {
+	if r.index.Audio && !fragment.VideoOnly {
 		expected = 2
 	}
 	if len(parts[0].Tracks) != expected || parts[0].Tracks[0].ID != 1 || parts[0].Tracks[0].BaseTime != fragment.StartUS {
@@ -533,7 +533,9 @@ func (r *PlaybackReader) load(ctx context.Context) error {
 	if duration != fragment.EndUS-fragment.StartUS {
 		return &PlaybackError{"MEDIA_CORRUPT"}
 	}
-	if r.index.Audio {
+	// 缺音频的分片没有可发送样本，之后从真实 tfdt 恢复。
+	r.audio = nil
+	if expected == 2 {
 		track := parts[0].Tracks[1]
 		// 写入器用整除得到 tfdt，首采样允许不到一个 tick 的取整误差。
 		// 同时检查视频边界和每包长度，异常值不能参与时间换算或进入解码器。
@@ -732,6 +734,11 @@ func (c *Catalog) WarmPlayback(ctx context.Context, options storage.Options) err
 		return err
 	}
 	defer dir.Close() // 预热不持有长期 TF 目录句柄。
+	return c.warmPlayback(ctx, dir)
+}
+
+// warmPlayback 在调用者已固定的目录上建立缓存，目录寿命仍由调用者持有。
+func (c *Catalog) warmPlayback(ctx context.Context, dir directory) error {
 	generation := dir.Identity()
 	c.mu.Lock()
 	revision := c.revision

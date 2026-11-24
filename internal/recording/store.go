@@ -450,8 +450,8 @@ func (s *Store) writeAV(init []byte, start uint64, utc int64, samples []*fmp4.Sa
 	// 麦克风总许可改变必须先结束文件，再以新初始化建下一段。
 	// 视频轨时基一百万，音频轨时基一万六；两者都从实际采集 PTS 求相对值。
 	// 各轨 tfdt 不是 GOP 序号，不能把视频微秒直接写到音频 tick。
-	if s.options.Audio {
-		if len(audio) == 0 || len(audio) > 40 || firstAudio < s.index.CaptureStartUS {
+	if len(audio) > 0 {
+		if !s.index.Audio || len(audio) > 40 || firstAudio < s.index.CaptureStartUS {
 			return errors.New("invalid recording AAC track boundary")
 		}
 		var audioBytes uint64
@@ -462,7 +462,7 @@ func (s *Store) writeAV(init []byte, start uint64, utc int64, samples []*fmp4.Sa
 			audioBytes += uint64(len(sample.Payload))
 		}
 		// 每组覆盖限制到一包的边界余量，允许整包跨越视频切点。
-		// 不允许缺整段音频后仍提交看起来完整的双轨分片。
+		// 没有完整音频时由索引标明本分片只包含视频，仍保留文件原有音轨布局。
 		// 载荷总量独立限额，再与有界视频容器一起计入实际追加字节。
 		audioEnd := firstAudio + uint64(len(audio))*64000
 		if firstAudio < start || firstAudio > start+64000 || audioEnd < start+duration || audioEnd > start+duration+64000 {
@@ -491,7 +491,7 @@ func (s *Store) writeAV(init []byte, start uint64, utc int64, samples []*fmp4.Sa
 	// 内存进度还需下一次 checkpoint，尚不等于查询可见事实。
 	validateAt := time.Now()
 	sum := sha256.Sum256(data)
-	s.index.Fragments = append(s.index.Fragments, Fragment{Offset: s.index.Bytes, Length: uint32(len(data)), StartUS: relative, EndUS: relative + duration, SHA256: hex.EncodeToString(sum[:]), Samples: uint32(len(samples))})
+	s.index.Fragments = append(s.index.Fragments, Fragment{Offset: s.index.Bytes, Length: uint32(len(data)), StartUS: relative, EndUS: relative + duration, SHA256: hex.EncodeToString(sum[:]), Samples: uint32(len(samples)), VideoOnly: s.index.Audio && len(audio) == 0})
 	s.index.Bytes += uint64(len(data))
 	s.index.EndUTCUS = s.index.StartUTCUS + int64(relative+duration)
 	s.detector.collect(&s.index, false)
@@ -1094,10 +1094,14 @@ func verifyCommittedContext(ctx context.Context, file *os.File, index Index) err
 			return errors.New("recording fragment checksum mismatch")
 		}
 		var parts fmp4.Parts
-		if err := parts.Unmarshal(data); err != nil || len(parts) != 1 || parts[0].SequenceNumber != uint32(number+1) || len(parts[0].Tracks) != expectedTracks || parts[0].Tracks[0].ID != 1 || parts[0].Tracks[0].BaseTime != fragment.StartUS {
+		tracks := expectedTracks
+		if fragment.VideoOnly {
+			tracks = 1 // 索引明确声明该分片只有视频，初始化仍须核对 AAC 轨。
+		}
+		if err := parts.Unmarshal(data); err != nil || len(parts) != 1 || parts[0].SequenceNumber != uint32(number+1) || len(parts[0].Tracks) != tracks || parts[0].Tracks[0].ID != 1 || parts[0].Tracks[0].BaseTime != fragment.StartUS {
 			return errors.New("recording fragment container mismatch")
 		}
-		if index.Audio {
+		if tracks == 2 {
 			track := parts[0].Tracks[1]
 			lower := fragment.StartUS * 16000 / 1000000
 			upper := fragment.EndUS * 16000 / 1000000

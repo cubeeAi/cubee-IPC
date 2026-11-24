@@ -41,6 +41,8 @@ type Fragment struct {
 	SHA256 string `json:"sha256"`
 	// 样本数用于恢复时核对 trun，不能仅凭 box 长度认定片段完整。
 	Samples uint32 `json:"samples"`
+	// VideoOnly 标记已声明 AAC 轨的文件中未追加新音频包的分片。
+	VideoOnly bool `json:"videoOnly,omitempty"`
 }
 
 // Index 是一个文件的有界原子快照，媒体先同步，索引后发布。
@@ -133,7 +135,7 @@ func (index Index) Validate(id string) error {
 	// 先验证全部偏移与长度，再让恢复器分配某个片段的读取缓冲。
 	var previousStart uint64
 	for n, part := range index.Fragments {
-		if part.Offset != offset || part.Length == 0 || part.Length > MaxGOPBytes+65536 || part.EndUS <= part.StartUS || part.EndUS > MaxIndexDurationUS || !digest(part.SHA256) || part.Samples == 0 || part.Samples > MaxGOPFrames {
+		if part.Offset != offset || part.Length == 0 || part.Length > MaxGOPBytes+65536 || part.EndUS <= part.StartUS || part.EndUS > MaxIndexDurationUS || !digest(part.SHA256) || part.Samples == 0 || part.Samples > MaxGOPFrames || part.VideoOnly && !index.Audio {
 			return errors.New("invalid recording fragment")
 		}
 		if n == 0 && part.StartUS != 0 || n > 0 && part.StartUS <= previousStart {

@@ -6,7 +6,7 @@
 // 带 CRC 的标准头与不带 CRC 的标准头分别剥除。
 // 只有公开 ADTS 头可以去除，未知厂商封装必须拒绝。
 // 时间戳来自 AI 首样本采集时刻，不使用上传或写盘时间。
-// 相邻 AAC 帧必须保持采样连续，断裂不能以静音伪造补齐。
+// 同一音频分片只包含连续 AAC；断裂之后从真实时间戳重新收集。
 // 音频缓冲同时限制帧数与时间，慢卡不能无界滞留载荷。
 // 每个 AAC 原始包由录像工作者持有独立副本。
 // 样本首时间决定归属的 GOP，单个包不能重复追加到两组。
@@ -21,7 +21,7 @@ package recording
 
 import (
 	"errors"
-	"fmt"
+	"log/slog"
 
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4"
 	"github.com/cubeeAi/cubee-IPC/internal/media"
@@ -40,8 +40,8 @@ type audioSample struct {
 // 帧 Kind 和 Duration 还要与本期固定 AAC 参数一致。
 // 包长度校验早于裁剪 ADTS 头。
 // 多 raw data block 的包不符合当前每帧 1024 点约定。
-// 时间倒退与采样断裂都使本次尝试失败。
-// 缓冲满不能丢一条后假装参考连续。
+// 采样断裂重置待封装音频，当前视频 GOP 仍继续。
+// 缓冲满只舍弃最早的音频，剩余样本仍须按真实时钟核对覆盖。
 // 新 payload 副本只属于录像工作者。
 // 失败不会追加半个音频样本。
 // 本函数不申请硬件通道或重新编码音频。
@@ -61,13 +61,16 @@ func (e *Engine) PushAudio(frame media.AudioFrame) error {
 		return errors.New("invalid AAC ADTS frame length")
 	}
 	// 1024/16000 秒正好是 64000 微秒，不需要累计浮点时间。
-	// 同一代必须连续，丢包、时间倒退或重贴旧帧都会在这里失败。
-	// 不拿视频帧率推算音频时间，也不把标准 Opus 包送入 AAC 轨。
+	// tfdt 只能声明这一段连续样本的起点。切断旧缓存，避免把丢失时间折叠进新声音。
 	if e.audioLast != 0 && frame.TimestampUS != e.audioLast+64000 {
-		return fmt.Errorf("recording audio timestamp gap or clock mismatch: previous_us=%d current_us=%d", e.audioLast, frame.TimestampUS)
+		slog.Warn("recording AAC timestamp discontinuity", "previous_us", e.audioLast, "current_us", frame.TimestampUS)
+		clear(e.audioSamples)
+		e.audioSamples = e.audioSamples[:0]
 	}
-	if len(e.audioSamples) >= 64 {
-		return errors.New("recording audio buffer exceeded")
+	if len(e.audioSamples) == 64 {
+		// 视频长期等待可解码 IDR 时只保留最近有界的音频。
+		copy(e.audioSamples, e.audioSamples[1:])
+		e.audioSamples = e.audioSamples[:63]
 	}
 	e.audioLast = frame.TimestampUS
 	e.audioSamples = append(e.audioSamples, audioSample{frame.TimestampUS, append([]byte(nil), p[header:]...)})
@@ -88,9 +91,9 @@ func (e *Engine) AudioReadyUntil(pts uint64) bool {
 // 每个原始 AAC 样本最多归属一次输出。
 // 音频 tfdt 需要第一个真实采样的时间。
 // 消费后清除底层切片中已不用的引用。
-// 没有实际样本不能以空音轨宣称覆盖成立。
-// 调用者负责将错误收口到当前录像尝试。
-func (e *Engine) audioGOP(start, end uint64) ([]*fmp4.Sample, uint64, error) {
+// 没有合适的连续音频时提交只含视频的分片，保持视频覆盖真实可用。
+// 已被上一分片写入的 AAC 包即使跨过本 GOP 也不会重复写入。
+func (e *Engine) audioGOP(start, end uint64) ([]*fmp4.Sample, uint64) {
 	var samples []*fmp4.Sample
 	var first uint64
 	// keep 复用本工作者的有限切片，只把尚未到归属区间的帧留给下一组。
@@ -116,8 +119,8 @@ func (e *Engine) audioGOP(start, end uint64) ([]*fmp4.Sample, uint64, error) {
 		e.audioSamples[i] = audioSample{}
 	}
 	e.audioSamples = keep
-	if len(samples) == 0 {
-		return nil, 0, errors.New("missing AAC samples for video GOP")
+	if len(samples) == 0 || first > start+64000 || first+uint64(len(samples))*64000 < end {
+		return nil, 0
 	}
-	return samples, first, nil
+	return samples, first
 }

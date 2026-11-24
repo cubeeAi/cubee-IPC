@@ -17,6 +17,9 @@
 package recording
 
 import (
+	"context"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -38,7 +41,7 @@ func testAAC(pts uint64) media.AudioFrame {
 }
 
 // TestAACValidationAndAVRecovery 验证多轨初始化和持久恢复仍核对每条轨道。
-// 关闭前覆盖完整 GOP，防止把缺失尾音当作完整提交。
+// 双轨分片在重新读取时仍须覆盖真实 GOP。
 func TestAACValidationAndAVRecovery(t *testing.T) {
 	path := t.TempDir()
 	options := testOptions()
@@ -83,8 +86,8 @@ func TestAACValidationAndAVRecovery(t *testing.T) {
 	if err = other.PushAudio(testAAC(1000000)); err != nil {
 		t.Fatal(err)
 	}
-	if other.PushAudio(testAAC(1200000)) == nil {
-		t.Fatal("AAC discontinuity accepted")
+	if err = other.PushAudio(testAAC(1200000)); err != nil || len(other.audioSamples) != 1 || other.audioSamples[0].pts != 1200000 {
+		t.Fatalf("AAC did not resume from the real sample after the gap: %v", err)
 	}
 	malformed := testAAC(1064000)
 	malformed.Payload[2] = 0
@@ -104,7 +107,7 @@ func readIndexFile(path string) (Index, error) {
 }
 
 // TestAACAtVideoBoundaries 让一个包从关键帧前十微秒开始，覆盖相邻两个 GOP。
-// 视频先于麦克风就绪；首个有效 IDR 之前不创建假覆盖，后续分片的 AAC 时钟必须首尾相接。
+// 麦克风就绪前保持视频覆盖，之后分片的 AAC 时钟须首尾相接。
 func TestAACAtVideoBoundaries(t *testing.T) {
 	options := testOptions()
 	options.Audio = true
@@ -134,7 +137,7 @@ func TestAACAtVideoBoundaries(t *testing.T) {
 		t.Fatalf("expected one recording, got %v: %v", entries, err)
 	}
 	index, err := readIndexFile(entries[0])
-	if err != nil || index.CaptureStartUS != start || len(index.Fragments) != 3 {
+	if err != nil || index.CaptureStartUS != 1000000 || len(index.Fragments) != 4 || !index.Fragments[0].VideoOnly {
 		t.Fatalf("unexpected recording boundaries: %+v, %v", index, err)
 	}
 	file, err := os.Open(filepath.Join(path, index.ID+".mp4"))
@@ -147,7 +150,7 @@ func TestAACAtVideoBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 读回已经封装的 trun 和 tfdt；只有逐轨检查才能发现边界处漏了一个包。
-	nextTick := (firstAudio - start) * 16000 / 1000000
+	nextTick := (firstAudio - index.CaptureStartUS) * 16000 / 1000000
 	for i, fragment := range index.Fragments {
 		if i > 0 && fragment.StartUS != index.Fragments[i-1].EndUS {
 			t.Fatal("gap between continuous video fragments", fragment)
@@ -160,7 +163,13 @@ func TestAACAtVideoBoundaries(t *testing.T) {
 		if err := parts.Unmarshal(data); err != nil {
 			t.Fatal(err)
 		}
-		if len(parts) != 1 || len(parts[0].Tracks) != 2 {
+		if i == 0 {
+			if len(parts) != 1 || len(parts[0].Tracks) != 1 {
+				t.Fatal("video before microphone readiness must not contain synthetic AAC")
+			}
+			continue
+		}
+		if fragment.VideoOnly || len(parts) != 1 || len(parts[0].Tracks) != 2 {
 			t.Fatal("missing recorded audio or video")
 		}
 		audio := parts[0].Tracks[1]
@@ -168,5 +177,117 @@ func TestAACAtVideoBoundaries(t *testing.T) {
 			t.Fatalf("fragment %d: audio starts at %d, expected %d", i, audio.BaseTime, nextTick)
 		}
 		nextTick += uint64(len(audio.Samples)) * 1024
+	}
+}
+
+// TestAACShortGOPAndGapDoNotInterruptVideo 覆盖跨 GOP 的 AAC、真实丢包及继续回放。
+func TestAACShortGOPAndGapDoNotInterruptVideo(t *testing.T) {
+	path := t.TempDir()
+	options := testOptions()
+	options.Audio = true
+	engine := NewEngine(openTestStore(t, path, options), nil)
+	start := time.Now().Truncate(time.Millisecond)
+	for i, pts := range []uint64{1000000, 1033333, 1066667, 1100000, 1133333} {
+		if i == 0 || i == 4 {
+			aacPTS := uint64(1000000)
+			if i == 4 {
+				aacPTS = 1128000 // 跳过中间一个 64 ms 包，恢复点仍用真实 PTS。
+			}
+			if err := engine.PushAudio(testAAC(aacPTS)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		frame := engineFrame(start, pts, uint64(i+1), true)
+		frame.DurationUS = 33333
+		if err := engine.Push(frame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := engine.Close(); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := filepath.Glob(filepath.Join(path, "*.idx"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("recording split at an AAC boundary: %v, %v", entries, err)
+	}
+	index, err := readIndexFile(entries[0])
+	if err != nil || len(index.Fragments) != 5 || !index.Fragments[1].VideoOnly || !index.Fragments[2].VideoOnly {
+		t.Fatalf("unexpected audio and video fragment boundaries: %v", err)
+	}
+	reader, err := openPlayback(t.Context(), newTestDirectory(t, path), index.RecordingID, time.UnixMicro(index.StartUTCUS), time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	var frames int
+	var audioOffsets []time.Duration
+	for {
+		frame, err := reader.Next(t.Context())
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames++
+		for _, sample := range frame.Audio {
+			audioOffsets = append(audioOffsets, sample.At.Sub(time.UnixMicro(index.StartUTCUS)))
+		}
+	}
+	if frames != 5 || len(audioOffsets) != 2 || audioOffsets[0] != 0 || audioOffsets[1] != 128*time.Millisecond {
+		t.Fatalf("lost video or altered audio timing: %d frames, AAC offsets %v", frames, audioOffsets)
+	}
+}
+
+// TestRecordingAudioSurvivesStart 验证启动请求结束后，共享采集引用仍然有效。
+// 通过 Unix socket 返回本地协议 ACK，覆盖音频引用寿命和控制请求各自的上下文。
+func TestRecordingAudioSurvivesStart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audio.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	// 模拟媒体服务查询能力、开启和关闭采集的应答，不操作真实声卡。
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			frame, err := media.ReadFrame(conn, 65540)
+			if err != nil || frame.Kind != media.AudioControl || len(frame.Payload) != 12 {
+				return
+			}
+			reply := make([]byte, 16)
+			copy(reply[:10], frame.Payload[:10])
+			reply[10] = 15
+			if err := media.WriteFrame(conn, media.Frame{Kind: media.AudioStatus, Payload: reply}); err != nil {
+				return
+			}
+		}
+	}()
+
+	life, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	hub := media.NewSharedAudio(life, func(ctx context.Context) (*media.Audio, error) {
+		return media.DialAudio(ctx, path)
+	})
+	runner := new(Runner)
+	job := new(recordJob)
+	audio, err := runner.openRecordingAudio(life, job, hub.Open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer audio.Close()
+	if job.audio != audio {
+		t.Fatal("audio reference not assigned to recording job")
+	}
+	select {
+	case <-audio.Done():
+		t.Fatal("successful start canceled the recording audio reference")
+	default:
 	}
 }

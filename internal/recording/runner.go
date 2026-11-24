@@ -383,31 +383,33 @@ func (r *Runner) once(job *recordJob) error {
 	}
 	job.lease = lease
 	r.mu.Unlock()
-	// 无声录像保留 nil 事件通道；只有当前录音引用的故障能结束双轨尝试。
+	// 启停 AAC 都可能等待共享器，单独执行并收口，避免占用视频写入线程。
+	audioContext, cancelAudio := context.WithCancel(job.ctx)
+	defer cancelAudio()
 	var recordEvents <-chan media.AudioEvent
 	var audio *media.Audio
-	if r.options.Audio {
-		if r.options.OpenAudio == nil {
-			_ = lease.Release(job.ctx)
-			return errors.Join(errors.New("recording audio executor missing"), store.Close())
-		}
-		audio, err = r.options.OpenAudio(job.ctx)
-		if err == nil {
-			audio.Invalidate("record", 1)
-			err = audio.Set(job.ctx, "record", true, 1)
-		}
-		if err != nil {
-			if audio != nil {
-				audio.Close()
-			}
-			cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			return errors.Join(err, lease.Release(cleanup), store.Close())
-		}
+	var audioOperation <-chan recordingAudioResult
+	var retryAudioAt time.Time
+	const retryAudioInterval = 5 * time.Second
+	dropAudio := func(cause error) {
 		r.mu.Lock()
-		recordEvents = audio.Events()
-		job.audio = audio
+		job.audio = nil
 		r.mu.Unlock()
+		closing := audio
+		done := make(chan recordingAudioResult, 1)
+		audioOperation = done
+		go func() {
+			closing.Close()
+			done <- recordingAudioResult{}
+		}()
+		audio, recordEvents = nil, nil
+		retryAudioAt = time.Now().Add(retryAudioInterval)
+		if job.ctx.Err() == nil {
+			slog.Warn("recording AAC source interrupted", "error", cause)
+		}
+	}
+	if options.Audio && options.OpenAudio == nil {
+		slog.Warn("recording AAC executor unavailable")
 	}
 	// 分析线程与本次真实录像引用同寿命。关闭时只等待配置，不触碰 VPSS。
 	detector := newTimeline(options.Detection)
@@ -443,14 +445,21 @@ loop:
 		case <-job.ctx.Done():
 			runErr = job.ctx.Err()
 			break loop
+		case result := <-audioOperation:
+			audioOperation = nil
+			if result.err != nil && job.ctx.Err() == nil {
+				retryAudioAt = time.Now().Add(retryAudioInterval)
+				slog.Warn("recording AAC source not ready", "error", result.err)
+			}
+			if result.audio != nil {
+				audio = result.audio
+				recordEvents = audio.Events()
+			}
 		case event, ok := <-recordEvents:
 			if !ok {
-				runErr = errors.New("recording audio source closed")
-				break loop
-			}
-			if event.Direction == "record" && event.Generation == 1 && event.Code != 0 {
-				runErr = fmt.Errorf("recording audio capture failed: code %d", event.Code)
-				break loop
+				dropAudio(errors.New("recording audio source closed"))
+			} else if event.Direction == "record" && event.Generation == 1 && event.Code != 0 {
+				dropAudio(fmt.Errorf("recording audio capture failed: code %d", event.Code))
 			}
 		case frame, ok := <-lease.Frames:
 			if !ok {
@@ -458,47 +467,24 @@ loop:
 				break loop
 			}
 			received := time.Now()
+			key := frame.Flags&media.FlagKeyframe != 0
+			if audio == nil && audioOperation == nil && options.Audio && options.OpenAudio != nil && key && !received.Before(retryAudioAt) {
+				done := make(chan recordingAudioResult, 1)
+				audioOperation = done
+				go func() {
+					source, err := r.openRecordingAudio(audioContext, job, options.OpenAudio)
+					done <- recordingAudioResult{source, err}
+				}()
+			}
 			if audio != nil {
-				// 关键帧到达时，至多等待 150ms 补齐上一 GOP 的真实音频。
-				// 使用有界等待，不用静音样本掩盖掉帧或时钟不一致。
-				until := time.NewTimer(150 * time.Millisecond)
-			collectAudio:
-				for {
-					select {
-					case sample, ok := <-audio.AACFrames():
-						if !ok {
-							err = errors.New("recording audio source closed")
-							break collectAudio
-						}
-						if err = engine.PushAudio(sample); err != nil {
-							break collectAudio
-						}
-					default:
-						if (frame.Flags&media.FlagKeyframe == 0 && !engine.eventEnding(frame.TimestampUS)) || len(engine.samples) == 0 || engine.AudioReadyUntil(frame.TimestampUS) {
-							break collectAudio
-						}
-						select {
-						case sample, ok := <-audio.AACFrames():
-							if !ok {
-								err = errors.New("recording audio source closed")
-							} else {
-								err = engine.PushAudio(sample)
-							}
-						case <-until.C:
-							err = errors.New("recording audio boundary timed out")
-						case <-job.ctx.Done():
-							err = job.ctx.Err()
-						}
-						if err != nil {
-							break collectAudio
-						}
-					}
+				wait := len(engine.samples) != 0 && (key || engine.eventEnding(frame.TimestampUS))
+				if audioErr := collectRecordingAudio(job.ctx, engine, audio.AACFrames(), frame.TimestampUS, wait); audioErr != nil {
+					dropAudio(audioErr)
 				}
-				until.Stop()
-				if err != nil {
-					runErr = err
-					break loop
-				}
+			}
+			if err = job.ctx.Err(); err != nil {
+				runErr = err
+				break loop
 			}
 			pushStarted := time.Now()
 			if err = engine.Push(frame); err != nil {
@@ -507,7 +493,7 @@ loop:
 			}
 			// 唯一消费者仍未取下一帧，队深是阻塞结束时实际已入队的 AU 数量。
 			// 只在慢处理且积压半队以上时记录，避免逐帧日志干扰采集。
-			// 待命不创建占位文件。目录已恢复、可解码音视频和已启用检测的首个有效观察共同确认就绪。
+			// 待命不创建占位文件。目录已恢复、可解码视频和已启用检测的首个有效观察共同确认就绪。
 			if checkStandby && !engine.waiting && detector.armed() {
 				job.readyOnce.Do(func() { job.ready <- nil })
 				checkStandby = false
@@ -518,20 +504,27 @@ loop:
 			}
 		}
 	}
+	cancelAudio()
 	r.mu.Lock()
 	if job.lease == lease {
 		job.lease = nil
 		job.audio = nil
 	}
 	r.mu.Unlock()
-	if audio != nil {
-		audio.Close()
-	}
 	cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	stopDetection()
 	<-session.done
 	releaseErr := lease.Release(cleanup)
 	cancel()
+	// 视频引用先归还。上一代音频启动或停止完全结束后才允许下次尝试。
+	if audioOperation != nil {
+		if result := <-audioOperation; result.audio != nil {
+			result.audio.Close()
+		}
+	}
+	if audio != nil {
+		audio.Close()
+	}
 	// 此后只涉及 TF 文件，不能再次获取硬件或提交网络控制请求。
 	// 清理结果由 done 发布给关闭请求；正常取消也不能掩盖实际关闭错误。
 	r.mu.Lock()
@@ -560,6 +553,75 @@ loop:
 	r.mu.Unlock()
 	slog.Info("recording resources released", "dropped_input_frames", engine.Dropped)
 	return errors.Join(runErr, releaseErr, closeErr)
+}
+
+// recordingAudioResult 交付单次启动或停止的结果，录像工作者负责接管返回的引用。
+type recordingAudioResult struct {
+	audio *media.Audio
+	err   error
+}
+
+// openRecordingAudio 让音频引用跟随录像任务，只给启用采集的控制请求设时限。
+func (r *Runner) openRecordingAudio(life context.Context, job *recordJob, open func(context.Context) (*media.Audio, error)) (*media.Audio, error) {
+	audio, err := open(life)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(life, 2*time.Second)
+	defer cancel()
+	audio.Invalidate("record", 1)
+	err = audio.Set(ctx, "record", true, 1)
+	if err == nil {
+		// Stop 先取消 job，再取出音频引用。不能发布已进入收口的重连结果。
+		r.mu.Lock()
+		err = life.Err()
+		if err == nil {
+			job.audio = audio
+		}
+		r.mu.Unlock()
+	}
+	if err != nil {
+		audio.Close()
+		return nil, err
+	}
+	return audio, nil
+}
+
+// collectRecordingAudio 吸收已到达的 AAC，GOP 结束时最多等待 150ms。
+// 音频未覆盖时由 Engine 保存视频，后续仍按各包的真实 PTS 接收音频。
+func collectRecordingAudio(ctx context.Context, engine *Engine, frames <-chan media.AudioFrame, to uint64, wait bool) error {
+	var deadline <-chan time.Time
+	if wait {
+		timer := time.NewTimer(150 * time.Millisecond)
+		defer timer.Stop()
+		deadline = timer.C
+	}
+	for {
+		var sample media.AudioFrame
+		var ok bool
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case sample, ok = <-frames:
+		default:
+			if !wait || engine.AudioReadyUntil(to) {
+				return nil
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-deadline:
+				return nil
+			case sample, ok = <-frames:
+			}
+		}
+		if !ok {
+			return errors.New("recording audio source closed")
+		}
+		if err := engine.PushAudio(sample); err != nil {
+			return err
+		}
+	}
 }
 
 // StartReady 等待全时模式首次提交，或事件模式的介质、采集和检测待命条件。

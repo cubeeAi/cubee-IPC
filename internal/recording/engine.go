@@ -107,10 +107,7 @@ func (e *Engine) flush() error {
 		for _, sample := range e.samples {
 			end += uint64(sample.Duration)
 		}
-		audio, firstAudio, err = e.audioGOP(e.firstPTS, end)
-		if err != nil {
-			return err
-		}
+		audio, firstAudio = e.audioGOP(e.firstPTS, end)
 	}
 	if e.event == nil {
 		err = e.store.writeAV(e.init, e.firstPTS, utc, e.samples, audio, firstAudio)
@@ -244,15 +241,6 @@ func (e *Engine) Push(frame media.Frame) error {
 	// 正常首帧就是 IDR 时可以直接向下建立参数与时间映射。
 	if e.waiting && !key {
 		return nil
-	}
-	if e.waiting && e.store.options.Audio {
-		// 视频可先于 AAC 就绪。只从音频能覆盖的 IDR 开始，旧视频不补静音。
-		// 第一个 AAC 包可以晚于 IDR 不足一包，容器保留它相对画面的真实偏移。
-		if len(e.audioSamples) == 0 || (e.audioSamples[0].pts > frame.TimestampUS &&
-			e.audioSamples[0].pts-frame.TimestampUS >= 64000) {
-			e.waitForKey()
-			return nil
-		}
 	}
 	// Annex B 到 AVCC 转换必须在完整 AU 上执行，保持原帧的全部切片。
 	// 库解析结果暂时借用输入；正式样本封装会建立本工作者持有的字节。
@@ -396,7 +384,7 @@ func (e *Engine) Close() error {
 
 // Finish 提交最后有效参考链并结束文件，但不释放目录与排他锁。
 // 只有正常配置交接调用此方法，失败后仍须 Close 释放存储。
-// 音频没有覆盖尾部时舍弃未提交 GOP，不能补造静音扩大实际覆盖。
+// 音频没有覆盖尾部时，最后的有效视频参考链仍独立提交。
 func (e *Engine) Finish(reason string) error {
 	if err := e.finishSamples(); err != nil {
 		return err
@@ -407,21 +395,7 @@ func (e *Engine) Finish(reason string) error {
 // finishSamples 只由唯一录像工作者调用，不能与 Push 并发。
 // 独立提取尾部收口使正常停止和配置交接采用同一音视频完整性规则。
 func (e *Engine) finishSamples() error {
-	// 缺音轨尾部可能直接丢弃暂存 GOP，仍须在释放或转交 Store 之前 join。
-	if err := e.waitRotation(); err != nil {
-		return err
-	}
-	if e.store.options.Audio && len(e.samples) > 0 {
-		end := e.firstPTS
-		for _, sample := range e.samples {
-			end += uint64(sample.Duration)
-		}
-		if !e.AudioReadyUntil(end) {
-			e.samples = nil
-			e.bytes = 0
-		}
-	}
-
+	// flush 先收回轮转任务。音频不足时仍持久化已经取得的真实视频。
 	// 只有本工作者调用 Close；媒体引用在 Runner 中先释放以尽快撤销采集。
 	// flush 失败后 Store 的失败标志禁止再次发布未经索引的尾部。
 	// 磁盘错误与句柄关闭错误一同上交，不用后一个成功覆盖前一个失败。
