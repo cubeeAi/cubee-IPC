@@ -259,9 +259,9 @@ func TestModesAreExclusiveAndStaleInputWaitsForKey(t *testing.T) {
 	store := openTestStore(t, path, testOptions())
 	requests := 0
 	engine := NewEngine(store, func() { requests++ })
-	// 接收打点比当前时间早一秒，超过半秒新鲜度预算。
+	// 接收打点超过采集队列的消费时限。
 	// 即使内容是合法 IDR，也不能把陈旧队列当作此刻实时采集。
-	frame := engineFrame(time.Now().Add(-time.Second), 1000000, 1, true)
+	frame := engineFrame(time.Now().Add(-media.RecorderMaxQueueAge-time.Second), 1000000, 1, true)
 	if err := engine.Push(frame); err != nil {
 		t.Fatal(err)
 	}

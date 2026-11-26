@@ -37,6 +37,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/cubeeAi/cubee-IPC/internal/cubee"
 	"github.com/cubeeAi/cubee-IPC/internal/mqtt"
 	"github.com/cubeeAi/cubee-IPC/internal/recording"
@@ -404,25 +405,10 @@ func (l *liveCoordinator) extendedProperty(ctx context.Context, client mqtt.Clie
 			stop()
 		}
 		if result != nil && recordingApplied {
-			// 文件发布失败时先停止未持久的新策略，不再次等待候选首片。
-			// 原对象仍保存旧参数；只有新写入器彻底退出才允许恢复旧启动意图。
-			cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
-			current := l.recording.Load()
-			var rollback error
-			if current != nil {
-				rollback = current.SetAllowed(cleanup, false)
-			}
-			stop()
-			// 旧对象使用不可变参数，恢复不读取尚未提交的新属性副本。
-			// 先退出当前候选再换原子指针，避免任一时刻出现两个磁盘写入器。
-			// 停止未完成时保留当前槽位，下一请求也必须等待同一清理。
-			if rollback == nil {
-				l.recording.Store(previousRecorder)
-				if previousRecordingAllowed && l.root.Err() == nil {
-					rollback = previousRecorder.SetAllowed(l.root, true)
-				}
-			}
-			result = errors.Join(result, rollback)
+			result = errors.Join(result, l.rollbackRecording(previousRecorder, l.recording.Load(), previousRecordingAllowed))
+		}
+		if result != nil && name == "recordingSettings" {
+			slog.Warn("recording settings change failed", "request_id", e.RequestID, "mode", next.Recording.Mode, "error", result)
 		}
 		if result != nil && displayChange {
 			// 原模式包含是否显示品牌，回滚不能仅恢复一段时间文本。
@@ -513,7 +499,7 @@ func (l *liveCoordinator) applyRecording(ctx context.Context, settings recording
 	if previous != nil {
 		carried, err = previous.Pause(ctx)
 		if err != nil {
-			return err
+			return errors.Join(fmt.Errorf("pause previous recording: %w", err), l.rollbackRecording(previous, nil, wasAllowed))
 		}
 	}
 	// 无需马上开启时释放目录锁，不让停用或摄像头关闭持有闲置介质。
@@ -524,7 +510,7 @@ func (l *liveCoordinator) applyRecording(ctx context.Context, settings recording
 	if !settings.Enabled || !cameraAllowed {
 		if carried != nil {
 			if err = carried.Close(); err != nil {
-				return err
+				return errors.Join(fmt.Errorf("release previous recording store: %w", err), l.rollbackRecording(previous, nil, wasAllowed))
 			}
 			carried = nil
 		}
@@ -543,25 +529,38 @@ func (l *liveCoordinator) applyRecording(ctx context.Context, settings recording
 		err = candidate.StartReady(ctx)
 	}
 	if err != nil {
-		// 异常候选可能尚在内核收口，继续占唯一槽位，后续请求只能等待它。
-		// 已取消的 StartReady 不保留启动意图，不能后台复活未确认配置。
-		if candidate != nil {
-			stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			stopErr := candidate.SetAllowed(stop, false)
-			cancel()
-			if !candidate.Idle() {
-				l.recording.Store(candidate)
-				return errors.Join(err, stopErr)
-			}
-			err = errors.Join(err, stopErr)
-		}
-		// 新策略未成功时恢复旧持久意图，绝不留下两个并行写入器。
-		// 隐私关闭与根退出优先，不能借回滚再次开启已撤销许可。
-		if wasAllowed && l.root.Err() == nil {
-			_ = previous.SetAllowed(l.root, true)
-		}
-		return err
+		return errors.Join(fmt.Errorf("prepare recording mode %s: %w", settings.Mode, err),
+			l.rollbackRecording(previous, candidate, wasAllowed))
 	}
 	l.recording.Store(candidate)
 	return nil
+}
+
+// rollbackRecording 恢复上一个已确认的录像意图。候选先取消，再移交已验证的存储；
+// 若内核 I/O 尚未返回，旧工作者只登记启动，在候选完成前不会取得采集或 TF 写锁。
+func (l *liveCoordinator) rollbackRecording(previous, candidate *recording.Runner, wasAllowed bool) error {
+	var result error
+	resume := wasAllowed && l.root.Err() == nil
+	if candidate != nil && candidate != previous {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		carried, err := candidate.Pause(cleanup)
+		cancel()
+		result = err
+		if !resume && carried != nil {
+			result = errors.Join(result, carried.Close())
+			carried = nil
+		}
+		if previous != nil {
+			result = errors.Join(result, previous.RestoreAfter(candidate, carried))
+		} else if !candidate.Idle() {
+			// 安装前没有旧写入器时，保留仍持有资源的候选供后续收口。
+			l.recording.Store(candidate)
+			return result
+		}
+	}
+	l.recording.Store(previous)
+	if resume {
+		result = errors.Join(result, previous.SetAllowed(l.root, true))
+	}
+	return result
 }

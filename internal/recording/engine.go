@@ -9,13 +9,13 @@
 package recording
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"log/slog"
 	"time"
 
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
+	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h265"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/mpeg4audio"
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4"
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/mp4/codecs"
@@ -38,7 +38,8 @@ type Engine struct {
 	// requestKeyframe 交回媒体管理器合并投递，录像器不直接调用 SDK。
 	requestKeyframe func()
 	// init 和参数集是本工作者持有的副本，不能借用输入 AU 的易失切片。
-	init, sps, pps []byte
+	init  []byte
+	video videoParameters
 	// samples 仅缓存当前 GOP；flush 返回后立即释放对载荷的引用。
 	samples []*fmp4.Sample
 	// bytes 计算当前压缩样本总量，封装头另由写入缓冲独立限额。
@@ -124,19 +125,19 @@ func (e *Engine) flush() error {
 }
 
 // Push 校验输入并在 IDR、丢帧和时钟变化处明确切断参考链。
-// 仅支持当前已验收的 H.264 Baseline，无 B 帧时 DTS=PTS。
+// 板端 H.264 Baseline 和 H.265 Main 使用普通 P 帧 GOP，DTS=PTS。
 // ObservedAt 来自媒体接收者，用于有界队列时限和 UTC 锚点。
 func (e *Engine) Push(frame media.Frame) error {
 	// 输入来自媒体管理器的完整帧协议，仍复核类型、时长及最大 AU。
 	// 此入口不接受任意 NAL 或 socket 读取块，也不接受音频封装。
 	// 失败直接结束本次录像尝试，不能把不明内容追加到现有容器。
-	if frame.Kind != media.H264 || frame.DurationUS == 0 || frame.DurationUS > 1000000 || len(frame.Payload) > 512*1024 {
+	if frame.DurationUS == 0 || frame.DurationUS > 1000000 || len(frame.Payload) > 512*1024 {
 		return errors.New("invalid recording video metadata")
 	}
 	// 关键帧标记必须与实际 IDR 和参数集相符，不能盲信外部标志。
-	// 对 H.264 的检查不解码图像，只确认录制所需的协议结构。
-	key, _, err := media.InspectH264(frame.Payload)
-	if err != nil || key != (frame.Flags&media.FlagKeyframe != 0) {
+	// 只检查录制所需的封装和恢复边界，原始视频字节进入容器。
+	key, _, err := media.InspectVideo(frame)
+	if err != nil {
 		return errors.New("invalid recording access unit")
 	}
 	// 生产路径在完整读入 AU 时打点，保留 Go 单调时钟用于排队时限。
@@ -146,10 +147,10 @@ func (e *Engine) Push(frame media.Frame) error {
 		observed = time.Now()
 	}
 	// 慢卡之后不补写无限陈旧的排队内容；恢复请求与队列均有界。
-	// 最多接受半秒排队延迟，避免 IO 恢复后把陈旧媒体伪装成实时录制。
+	// 与采集队列共用延迟上限；回填预录时仍可提交保留了原始时间戳的积压帧。
 	// 已有连续参考链可正常收口；陈旧的新输入不进入样本缓冲。
 	// 保存头部后立即去掉 Payload，不能额外滞留一个最大 AU。
-	if time.Since(observed) > 500*time.Millisecond {
+	if time.Since(observed) > media.RecorderMaxQueueAge {
 		if err = e.flush(); err != nil {
 			return err
 		}
@@ -184,10 +185,12 @@ func (e *Engine) Push(frame media.Frame) error {
 		difference := observed.UnixMicro() - (e.anchorUTC + int64(frame.TimestampUS-e.anchorPTS))
 		clockChanged = difference > 2000000 || difference < -2000000
 	}
+	// 编码切换和采集中断共用一个收口点，避免同时发生时重复结束窗口。
+	codecChanged := e.video.kind != 0 && e.video.kind != frame.Kind
 	// 结束旧文件先于等待新恢复点，因此时间轴可显示采集中断留下的空白。
 	// 已有 GOP 是丢失发生之前的连续前缀，可以独立提交。
 	// 错误返回后不再消费下一帧，由上层关闭文件并有限退避。
-	if gap || clockChanged {
+	if gap || clockChanged || codecChanged {
 		// 只记录帧头与接收时限，区分源 PTS 跳变和订阅丢帧；不打印任何媒体载荷。
 		// 健康情况下不逐帧输出，异常日志由既有轮转器限制总量。
 		// PTS 差只在未回退时求值，避免无符号减法掩盖真实回退。
@@ -195,15 +198,18 @@ func (e *Engine) Push(frame media.Frame) error {
 		if frame.TimestampUS >= e.last.TimestampUS {
 			ptsDelta = frame.TimestampUS - e.last.TimestampUS
 		}
-		slog.Warn("recording input discontinuity", "previous_sequence", e.last.Sequence, "sequence", frame.Sequence, "pts_delta_us", ptsDelta, "pts_regressed", frame.TimestampUS < e.last.TimestampUS, "input_age_ms", time.Since(observed).Milliseconds(), "clock_changed", clockChanged, "queue_full_at_us", frame.RecorderOverflowAtUS, "queue_full_sequence", frame.RecorderOverflowSequence)
+		slog.Warn("recording input discontinuity", "previous_sequence", e.last.Sequence, "sequence", frame.Sequence, "pts_delta_us", ptsDelta, "pts_regressed", frame.TimestampUS < e.last.TimestampUS, "input_age_ms", time.Since(observed).Milliseconds(), "clock_changed", clockChanged, "video_codec_changed", codecChanged, "queue_full_at_us", frame.RecorderOverflowAtUS, "queue_full_sequence", frame.RecorderOverflowSequence)
 		if err = e.flush(); err != nil {
 			return err
 		}
 		reason := "input_gap"
-		if clockChanged {
+		switch {
+		case codecChanged:
+			reason = "video_codec_change"
+		case clockChanged:
 			reason = "clock_change"
 		}
-		if e.event != nil && !clockChanged && frame.TimestampUS > e.last.TimestampUS {
+		if e.event != nil && !codecChanged && !clockChanged && frame.TimestampUS > e.last.TimestampUS {
 			// 同一采集时钟内的丢帧只结束物理段；窗口仍有效时继续同一业务身份。
 			err = e.cutMedia(reason)
 		} else {
@@ -213,6 +219,10 @@ func (e *Engine) Push(frame media.Frame) error {
 			return err
 		}
 		e.waitForKey()
+		// 新编码的首帧可能是增量 AU。清掉旧初始化后只等待本编码的 IDR。
+		if codecChanged {
+			e.video, e.init = videoParameters{}, nil
+		}
 		// 只有真实生产者 PTS 回退才重置检测代际，普通 UTC 校准不会改变 NPU 的时基。
 		if frame.TimestampUS < e.last.TimestampUS {
 			e.store.detector.resetClock()
@@ -248,46 +258,21 @@ func (e *Engine) Push(frame media.Frame) error {
 	if err = nalus.Unmarshal(frame.Payload); err != nil {
 		return err
 	}
-	// 每次 IDR 先提交旧 GOP，随后检查参数集是否需要另起文件。
-	// 文件内部不允许悄悄更换解码配置，否则 avcC 与媒体将不一致。
+	params, filtered := splitVideoSample(frame.Kind, nalus)
+	// IDR 先提交旧 GOP。参数集变化须另起物理文件，不能继续使用旧 avcC 或 hvcC。
 	if key {
 		if err = e.flush(); err != nil {
 			return err
 		}
-		var sps, pps []byte
-		for _, nalu := range nalus {
-			switch nalu[0] & 31 {
-			case 7:
-				sps = nalu
-			case 8:
-				pps = nalu
-			}
-		}
-		// 当前板端验收为 Baseline；拒绝 Main/High 避免误用 DTS=PTS。
-		// SPS/PPS 必须随关键帧提供，不能在新代际借用旧源参数冒充完整恢复点。
-		if len(sps) < 4 || sps[1] != 66 || len(pps) < 2 {
-			return errors.New("recording requires supported Baseline SPS/PPS")
-		}
-		// 参数集副本只在变化时替换，写入 ftyp/moov 的上限固定为 64 KiB。
-		// 第三方封装器仅处理容器，真实编码数据来自唯一 C 服务。
-		if !bytes.Equal(sps, e.sps) || !bytes.Equal(pps, e.pps) {
+		if !params.equal(e.video) {
 			if len(e.init) > 0 {
 				if err = e.cutMedia("codec_change"); err != nil {
 					return err
 				}
 			}
-			e.sps = append([]byte(nil), sps...)
-			e.pps = append([]byte(nil), pps...)
-			init := fmp4.Init{Tracks: []*fmp4.InitTrack{{ID: 1, TimeScale: 1000000, Codec: &codecs.H264{SPS: e.sps, PPS: e.pps}}}}
-			if e.store.options.Audio {
-				init.Tracks = append(init.Tracks, &fmp4.InitTrack{ID: 2, TimeScale: 16000,
-					Codec: &codecs.MPEG4Audio{Config: mpeg4audio.AudioSpecificConfig{Type: 2, SampleRate: 16000, ChannelConfig: 1}}})
+			if err = e.initializeVideo(params); err != nil {
+				return err
 			}
-			buffer := &boundedBuffer{limit: 65536}
-			if err = init.Marshal(buffer); err != nil {
-				return fmt.Errorf("encode recording initialization: %w", err)
-			}
-			e.init = buffer.data
 		}
 		e.waiting = false
 		if !e.anchored {
@@ -310,17 +295,6 @@ func (e *Engine) Push(frame media.Frame) error {
 			return err
 		}
 	}
-	// 参数集进入 avcC，媒体样本仅保留编码数据及必要 SEI。
-	// AVCC 只是封装转换，不是视频重编码。
-	// SPS/PPS 位于 avcC，AUD 不参与样本；SEI 和视频切片保留原顺序。
-	// 每个 NAL 改成长度前缀，内容字节不重编码或修改。
-	filtered := make(h264.AVCC, 0, len(nalus))
-	for _, nalu := range nalus {
-		kind := nalu[0] & 31
-		if kind != 7 && kind != 8 && kind != 9 {
-			filtered = append(filtered, nalu)
-		}
-	}
 	payload, err := filtered.Marshal()
 	if err != nil {
 		return err
@@ -340,6 +314,35 @@ func (e *Engine) Push(frame media.Frame) error {
 	}
 	e.samples = append(e.samples, &fmp4.Sample{Duration: frame.DurationUS, IsNonSyncSample: !key, Payload: payload})
 	e.bytes += len(payload)
+	return nil
+}
+
+// initializeVideo 为新的恢复配置生成不可变初始化段。
+// SDK 使用无 B 帧模式。额外限制 HEVC 为单层 8-bit Main，避免写出不支持的初始化。
+func (e *Engine) initializeVideo(p videoParameters) error {
+	if p.kind == media.H264 && p.sps[1] != 66 {
+		return errors.New("recording requires H264 Baseline")
+	}
+	if p.kind == media.H265 {
+		var sps h265.SPS
+		if err := sps.Unmarshal(p.sps); err != nil || sps.ProfileTierLevel.GeneralProfileIdc != 1 ||
+			sps.BitDepthLumaMinus8 != 0 || sps.BitDepthChromaMinus8 != 0 || sps.ChromaFormatIdc != 1 {
+			return errors.New("recording requires H265 Main 8-bit 4:2:0")
+		}
+	}
+	init := fmp4.Init{Tracks: []*fmp4.InitTrack{{ID: 1, TimeScale: 1000000, Codec: p.mp4Codec()}}}
+	if e.store.options.Audio {
+		init.Tracks = append(init.Tracks, &fmp4.InitTrack{ID: 2, TimeScale: 16000,
+			Codec: &codecs.MPEG4Audio{Config: mpeg4audio.AudioSpecificConfig{Type: 2, SampleRate: 16000, ChannelConfig: 1}}})
+	}
+	buffer := &boundedBuffer{limit: 65536}
+	if err := init.Marshal(buffer); err != nil {
+		return fmt.Errorf("encode recording initialization: %w", err)
+	}
+	p.vps = append([]byte(nil), p.vps...)
+	p.sps = append([]byte(nil), p.sps...)
+	p.pps = append([]byte(nil), p.pps...)
+	e.video, e.init = p, buffer.data
 	return nil
 }
 

@@ -68,6 +68,7 @@ type selection struct {
 // completed 防止首帧成功后又返回失败的重复最终 ACK。
 // timedOut 防止超时取消之后的迟到 ready 反转失败结果。
 type operation struct {
+	acceptedAt          time.Time // 控制循环接纳时的单调时钟，供准备工作者计算排队耗时。
 	req                 request
 	gen                 uint64
 	target              selection
@@ -501,7 +502,7 @@ func (c *Controller) handle(body []byte) {
 	// 最新目标覆盖的是尚未运行的意图，没有需要抢关的文件资源。
 	// 旧请求仍须得到最终结果，否则客户端会把被取代误当网络超时。
 	oldPending := c.pending
-	o := &operation{req: r, gen: c.state.Generation, target: target, kind: r.Type, done: make(chan struct{}), deadline: now.Add(5 * time.Second)}
+	o := &operation{req: r, gen: c.state.Generation, target: target, kind: r.Type, done: make(chan struct{}), acceptedAt: now, deadline: now.Add(5 * time.Second)}
 	c.desired = target
 	c.state.Phase, c.state.ErrorCode, c.state.Reason = "preparing", "", ""
 	c.state.VideoTrackSID, c.state.AudioTrackSID, c.state.NextAvailableAt = nil, nil, nil

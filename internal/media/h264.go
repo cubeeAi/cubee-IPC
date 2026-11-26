@@ -17,40 +17,16 @@ func InspectH264(data []byte) (key bool, profile string, err error) {
 	if len(data) == 0 || len(data) > 512*1024 {
 		return false, "", errors.New("invalid H264 access unit size")
 	}
-	// 兼容三字节和四字节 Annex B 起始码。
-	// 四字节形式优先识别，避免把前导零算进前一个 NAL。
-	prefix := func(at int) int {
-		if at+4 <= len(data) && bytes.Equal(data[at:at+4], []byte{0, 0, 0, 1}) {
-			return 4
-		}
-		if at+3 <= len(data) && bytes.Equal(data[at:at+3], []byte{0, 0, 1}) {
-			return 3
-		}
-		return 0
-	}
-	// 不在任意数据中搜索起点后冒充完整帧。
-	if prefix(0) == 0 {
-		return false, "", errors.New("H264 access unit is not Annex B")
-	}
 	// 每次调用只统计本 access unit 的恢复参数。
 	// 不借用旧帧中的 SPS/PPS，把独立恢复能力作为关键帧边界。
 	var sps, pps, vcl bool
 	// 每轮只在已验证的 NAL 边界推进。
 	for pos := 0; pos < len(data); {
-		n := prefix(pos)
-		// 末尾只有起始码也不是有效 NAL。
-		if n == 0 || pos+n >= len(data) {
+		nal, next := nextAnnexBNAL(data, pos)
+		if len(nal) == 0 {
 			return false, "", errors.New("invalid Annex B NAL boundary")
 		}
-		start := pos + n
-		// 至少保留 NAL 头，再寻找下一起始码。
-		end := start + 1
-		for end < len(data) && prefix(end) == 0 {
-			end++
-		}
-		// NAL 头的低五位是类型，最高位 forbidden_zero_bit 必须为零。
-		// 拒绝聚合和分片 RTP 类型，输入应为 Annex B 而非 RTP 封装。
-		nal := data[start:end]
+		// 拒绝聚合和分片 RTP 类型，输入应为 Annex B。
 		// 类型仅取低五位，不把参考级别混入类型。
 		kind := nal[0] & 31
 		if nal[0]&128 != 0 || kind == 0 || kind >= 24 {
@@ -80,7 +56,7 @@ func InspectH264(data []byte) (key bool, profile string, err error) {
 			pps = true
 		}
 		// 完整消费当前 NAL 后再推进，不能按读取块分帧。
-		pos = end
+		pos = next
 	}
 	// 单独的参数集不构成可发布的视频帧。
 	// 缺少本帧 SPS/PPS 的 IDR 不满足丢帧后恢复要求。
@@ -90,4 +66,28 @@ func InspectH264(data []byte) (key bool, profile string, err error) {
 	// profile 可在无 SPS 的增量帧中为空。
 	// 调用者应从首个可恢复关键帧获取它。
 	return key, profile, nil
+}
+
+// nextAnnexBNAL 从当前起始码取得借用的 NAL 和下一边界。
+// 每次只搜索三字节后缀，检查前导零以兼容四字节起始码。
+func nextAnnexBNAL(data []byte, pos int) ([]byte, int) {
+	prefix := 0
+	switch {
+	case pos+4 <= len(data) && bytes.Equal(data[pos:pos+4], []byte{0, 0, 0, 1}):
+		prefix = 4
+	case pos+3 <= len(data) && bytes.Equal(data[pos:pos+3], []byte{0, 0, 1}):
+		prefix = 3
+	}
+	if prefix == 0 || pos+prefix >= len(data) {
+		return nil, len(data)
+	}
+	start := pos + prefix
+	end := len(data)
+	if next := bytes.Index(data[start+1:], []byte{0, 0, 1}); next >= 0 {
+		end = start + 1 + next
+		if next > 0 && data[end-1] == 0 {
+			end--
+		}
+	}
+	return data[start:end], end
 }

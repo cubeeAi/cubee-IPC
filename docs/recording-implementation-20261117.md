@@ -25,6 +25,8 @@ UTC 语义明确为 `producer_pts_to_receive_utc`：在完整 AU 接收时建立
 
 查询不连接平台、不启动摄像头、不读取 device-secret。时间必须含显式时区，范围左闭右开。列表返回稳定 ID、模式、UTC 起止、已提交 Bytes、Complete，单页 1～128 条；`nextCursor` 通过 `--recording-after` 继续查询。
 
+本地列表和时间定位都适用于全时与事件录像的物理段。查询先按文件名中的 UTC 起点和单段时长上限筛选，再读取候选的正式索引。列表确认有下一条有效录像后即可结束本页；定位只检查实际覆盖目标 GOP 的媒体。查询只校验本次读到的文件，需要核对整卡时仍由存储恢复流程检查历史索引。
+
 ```sh
 cubee-ipc --config /path/device.json --recording-list \
   --recording-from 2026-11-17T00:00:00+08:00 \

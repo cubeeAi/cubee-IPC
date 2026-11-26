@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cubeeAi/cubee-IPC/internal/cubee"
+	"github.com/cubeeAi/cubee-IPC/internal/media"
 	"github.com/cubeeAi/cubee-IPC/internal/mqtt"
 )
 
@@ -112,9 +113,9 @@ func TestLiveBusyReplayAndMatchingStop(t *testing.T) {
 	l := testLive(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	l.watch = &liveWatch{session: "one", stream: "sub", ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	l.watch = &liveWatch{session: "one", codec: media.CodecH264, ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	f := &liveCaptureClient{}
-	e := liveCommand("second", "startLive", `{"sessionId":"two","streamType":"sub"}`)
+	e := liveCommand("second", "startLive", `{"sessionId":"two","supportedVideoCodecs":["h264"]}`)
 	// 重复提交另一观看的同一命令。
 	// 两次 BUSY 必须拥有同一确认字节。
 	for i := 0; i < 2; i++ {
@@ -216,4 +217,48 @@ func TestLiveRestartNeverResumesCompletedViewing(t *testing.T) {
 	if !ack.OK || ack.Code != "DONE" {
 		t.Fatal("restart rewrote completed command history")
 	}
+}
+
+// TestLiveCodecSelectionAndSameSessionReplay 核对新建会能力及持久回执的边界。
+// 现有会话已经选择 H.265，同 session 的其它 reqId 只共享准备结果。
+func TestLiveCodecSelectionAndSameSessionReplay(t *testing.T) {
+	for _, test := range []struct {
+		payload string
+		codec   media.VideoCodec
+	}{
+		{"", media.CodecH264},
+		{"[]", media.CodecH264},
+		{`["h264"]`, media.CodecH264},
+		{`["h264","h265"]`, media.CodecH265},
+		{`["h265","h264"]`, media.CodecH265},
+		{`["h265"]`, media.CodecH265},
+		{`["h265","av1"]`, ""},
+		{`["h265",null]`, ""},
+		{`["h265","h264","h264"]`, ""},
+		{`"h265"`, ""},
+		{"null", ""},
+	} {
+		codec, ok := preferredVideoCodec(json.RawMessage(test.payload))
+		if codec != test.codec || ok != (test.codec != "") {
+			t.Fatalf("codec selection for %q: %q %t", test.payload, codec, ok)
+		}
+	}
+
+	l := testLive(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	l.watch = &liveWatch{session: "one", codec: media.CodecH265, ctx: ctx, cancel: cancel}
+	f := &liveCaptureClient{}
+	first := liveCommand("same", "startLive", `{"sessionId":"one","supportedVideoCodecs":["h264"]}`)
+	// 接单后原包重复只重发原 ACK。换载荷的新意图不能占用已有 reqId。
+	requireLiveCommand(t, l, f, first, "ACCEPTED")
+	original := f.sent[len(f.sent)-1].Payload
+	requireLiveCommand(t, l, f, first, "ACCEPTED")
+	if !bytes.Equal(original, f.sent[len(f.sent)-1].Payload) ||
+		l.watch.codec != media.CodecH265 || len(l.watch.starts) != 1 {
+		t.Fatal("retry changed the active codec or acquired another start")
+	}
+	requireLiveCommand(t, l, f, liveCommand("same", "startLive", `{"sessionId":"one","supportedVideoCodecs":["h265"]}`), "BAD_PAYLOAD")
+	requireLiveCommand(t, l, f, liveCommand("old", "startLive", `{"sessionId":"one","streamType":"sub"}`), "BAD_PAYLOAD")
+	requireLiveCommand(t, l, f, liveCommand("stop", "stopLive", `{"sessionId":"one","supportedVideoCodecs":[]}`), "BAD_PAYLOAD")
 }

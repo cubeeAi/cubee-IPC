@@ -12,7 +12,8 @@ import (
 type ProbeResult struct {
 	// 完整帧、关键帧与实际载荷字节分别累计。
 	Frames, Keyframes, Bytes int
-	// 编码参数来自真实采集 SPS。
+	// Codec 和 H.264 Profile 来自已校验的真实恢复帧。
+	Codec   VideoCodec
 	Profile string
 }
 
@@ -44,7 +45,8 @@ func Probe(ctx context.Context, executable, board, socket string) (result ProbeR
 		return result, err
 	}
 	// Start 已经等待可恢复的首个 IDR，通过后再读取实际编码 profile。
-	result.Profile = camera.Profile()
+	format := camera.VideoFormat()
+	result.Codec, result.Profile = format.Codec, format.Profile
 	frames, detach, err := camera.Subscribe()
 	if err != nil {
 		return result, err

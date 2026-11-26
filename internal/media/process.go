@@ -29,7 +29,7 @@ type ProcessOptions struct {
 
 // Process 管理唯一采集子进程以及完整帧的接收和控制写入。
 // Start 以可恢复关键帧作为就绪边界，而非进程创建成功。
-// 直播和录像各有一帧队列，分别在溢出后等待新 IDR。
+// 直播和录像各自使用有界队列，分别在溢出后等待新 IDR。
 type Process struct {
 	// root 约束子进程整个生命周期，不能使用临时准备上下文替代。
 	root    context.Context
@@ -79,9 +79,11 @@ func NewProcess(root context.Context, options ProcessOptions) (*Process, error) 
 // 返回 true 不保证后续不会发生子进程或流故障。
 func (p *Process) Running() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.active }
 
-// VideoFormat 保存首个有效 IDR 的尺寸和从 SPS 解析的 H.264 profile-level-id。
+// VideoFormat 保存首个有效 IDR 的编码、尺寸、时长及 H.264 profile-level-id。
 type VideoFormat struct {
 	Width, Height uint16
+	Codec         VideoCodec
+	DurationUS    uint32
 	Profile       string
 }
 
@@ -91,9 +93,6 @@ func (p *Process) VideoFormat() VideoFormat {
 	defer p.mu.Unlock()
 	return p.format
 }
-
-// Profile 返回当前采集的 SPS profile-level-id，供原有调用者使用。
-func (p *Process) Profile() string { return p.VideoFormat().Profile }
 
 // Errors 返回非阻塞故障通知通道。
 // 通道不承诺每次错误都单独排队，使用者应结合 Running 判断当前状态。
@@ -316,7 +315,7 @@ drainFailures:
 	}
 }
 
-// readFrames 是唯一媒体读取者，校验元数据及完整 H.264 内容。
+// readFrames 是唯一媒体读取者，校验元数据及完整视频 AU。
 // 尺寸、时长、单调时间戳和关键帧标志必须与实际媒体一致。
 // 首次 IDR 关闭 ready，随后向直播和录像各自的有界队列分发。
 // 连续两秒没有完整帧则终止本轮，避免失效源保留无时限的旧队列。
@@ -338,24 +337,18 @@ func (p *Process) readFrames(connection net.Conn, done <-chan struct{}, ready ch
 		if err == nil {
 			f, err = ReadFrame(connection, 512*1024)
 		}
-		if err == nil && (f.Kind != H264 || f.Flags & ^FlagKeyframe != 0 || !SupportedCameraSize(f.Width, f.Height) || f.DurationUS == 0 || f.DurationUS > 1000000 || last != 0 && f.TimestampUS <= last) {
+		if err == nil && (VideoCodecForKind(f.Kind) == "" || !SupportedCameraSize(f.Width, f.Height) || f.DurationUS == 0 || f.DurationUS > 1000000 || last != 0 && f.TimestampUS <= last) {
 			err = errors.New("invalid camera frame metadata")
 		}
 		// 同一次采集固定一个尺寸，直播轨道声明和录像初始化使用相同尺寸。
-		if err == nil && initialized && (f.Width != format.Width || f.Height != format.Height) {
-			err = errors.New("camera frame size changed within capture")
+		if err == nil && initialized && (f.Width != format.Width || f.Height != format.Height || VideoCodecForKind(f.Kind) != format.Codec) {
+			err = errors.New("camera video format changed within capture")
 		}
 		// 从实际 NAL 重新推导关键帧属性。
 		// 不能盲目信任厂商元数据。
-		key, profile, decodeErr := false, "", error(nil)
+		key, profile := false, ""
 		if err == nil {
-			key, profile, decodeErr = InspectH264(f.Payload)
-			err = decodeErr
-		}
-		// 标志和内容不一致就终止流。
-		// 错误 IDR 标记会破坏新订阅恢复。
-		if err == nil && key != (f.Flags&FlagKeyframe != 0) {
-			err = errors.New("camera keyframe flag mismatch")
+			key, profile, err = InspectVideo(f)
 		}
 		if err != nil {
 			select {
@@ -375,6 +368,9 @@ func (p *Process) readFrames(connection net.Conn, done <-chan struct{}, ready ch
 				cancel()
 			}
 			if !expected {
+				// 只记录失效的一帧边界，区分读取超时、断流与 PTS 校验失败。
+				slog.Warn("camera frame stream ended", "error", err, "sequence", sequence,
+					"last_pts_us", last, "frame_pts_us", f.TimestampUS)
 				select {
 				case p.failures <- errors.New("camera frame stream ended"):
 				default:
@@ -400,7 +396,7 @@ func (p *Process) readFrames(connection net.Conn, done <-chan struct{}, ready ch
 		// ready 只关闭一次，唤醒 Start。
 		if !initialized && key {
 			p.active = true
-			format = VideoFormat{Width: f.Width, Height: f.Height, Profile: profile}
+			format = VideoFormat{Width: f.Width, Height: f.Height, Codec: VideoCodecForKind(f.Kind), DurationUS: f.DurationUS, Profile: profile}
 			p.format = format
 			initialized = true
 			close(ready)

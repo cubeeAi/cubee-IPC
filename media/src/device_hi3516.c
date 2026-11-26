@@ -37,10 +37,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-// 抓图使用本进程 VPSS 组的通道 1 和独立 JPEG 编码通道 1。
+// 直播副路占用物理 VPSS 1 时，封面从主路的扩展通道缩小后取帧。
+// JPEG 始终使用独立 VENC 1，两个来源保留实际采集 PTS。
 // 主 H.264 通道、已有取流线程和所有观看引用保持自己的所有权。
 // 每个成功取得的帧/流都先释放，随后才能停止并销毁临时通道。
-static int cubee_snapshot(unsigned char *output, size_t capacity, size_t *written)
+static int cubee_snapshot(int extended, unsigned char *output, size_t capacity, size_t *written)
 {
     if (capacity < 65536) {
         return -EINVAL;
@@ -52,6 +53,7 @@ static int cubee_snapshot(unsigned char *output, size_t capacity, size_t *writte
     ot_video_frame_info frame = {0};
     ot_venc_pack packs[16];
     ot_venc_stream stream = {0};
+    int vpss = extended ? OT_VPSS_MAX_PHYS_CHN_NUM : 1;
     ot_vpss_chn_attr attr = {0};
     // 低分辨率只用于封面，主 VPSS 通道零的输出尺寸不改动。
     // depth 一使应用最多借用有限待取帧，不因网络慢积累 YUV。
@@ -67,10 +69,18 @@ static int cubee_snapshot(unsigned char *output, size_t capacity, size_t *writte
     attr.compress_mode = OT_COMPRESS_MODE_NONE;
     attr.frame_rate.src_frame_rate = 30;
     attr.frame_rate.dst_frame_rate = 15;
-    if (ss_mpi_vpss_set_chn_attr(0, 1, &attr) != TD_SUCCESS) {
+    // 扩展输出借用主通道尾部图像，经 VGS 缩放到相同封面尺寸。
+    ot_vpss_ext_chn_attr ext = {.bind_chn = 0, .src_type = OT_EXT_CHN_SRC_TYPE_TAIL,
+        .width = attr.width, .height = attr.height, .depth = attr.depth,
+        .video_format = attr.video_format, .dynamic_range = attr.dynamic_range,
+        .pixel_format = attr.pixel_format, .compress_mode = attr.compress_mode,
+        .frame_rate = attr.frame_rate};
+    td_s32 configured = extended ? ss_mpi_vpss_set_ext_chn_attr(0, vpss, &ext) :
+        ss_mpi_vpss_set_chn_attr(0, vpss, &attr);
+    if (configured != TD_SUCCESS) {
         goto cleanup;
     }
-    if (ss_mpi_vpss_enable_chn(0, 1) != TD_SUCCESS) {
+    if (ss_mpi_vpss_enable_chn(0, vpss) != TD_SUCCESS) {
         goto cleanup;
     }
     channel = 1;
@@ -103,7 +113,7 @@ static int cubee_snapshot(unsigned char *output, size_t capacity, size_t *writte
     // 任何一步失败直接结束本次抓图，不回退到旧图片或示例素材。
     started = 1;
     // 三次 SDK 等待各为 500ms，不允许网络调用延长帧的借用期。
-    if (ss_mpi_vpss_get_chn_frame(0, 1, &frame, 500) != TD_SUCCESS) {
+    if (ss_mpi_vpss_get_chn_frame(0, vpss, &frame, 500) != TD_SUCCESS) {
         goto cleanup;
     }
     have_frame = 1;
@@ -114,7 +124,7 @@ static int cubee_snapshot(unsigned char *output, size_t capacity, size_t *writte
     if (!pts || ss_mpi_venc_send_frame(1, &frame, 500) != TD_SUCCESS) {
         goto cleanup;
     }
-    if (ss_mpi_vpss_release_chn_frame(0, 1, &frame) != TD_SUCCESS) {
+    if (ss_mpi_vpss_release_chn_frame(0, vpss, &frame) != TD_SUCCESS) {
         goto cleanup;
     }
     have_frame = 0;
@@ -177,7 +187,7 @@ cleanup:
     if (have_stream && ss_mpi_venc_release_stream(1, &stream) != TD_SUCCESS) {
         result = -EIO;
     }
-    if (have_frame && ss_mpi_vpss_release_chn_frame(0, 1, &frame) != TD_SUCCESS) {
+    if (have_frame && ss_mpi_vpss_release_chn_frame(0, vpss, &frame) != TD_SUCCESS) {
         result = -EIO;
     }
     if (started && ss_mpi_venc_stop_chn(1) != TD_SUCCESS) {
@@ -186,7 +196,7 @@ cleanup:
     if (encoder && ss_mpi_venc_destroy_chn(1) != TD_SUCCESS) {
         result = -EIO;
     }
-    if (channel && ss_mpi_vpss_disable_chn(0, 1) != TD_SUCCESS) {
+    if (channel && ss_mpi_vpss_disable_chn(0, vpss) != TD_SUCCESS) {
         result = -EIO;
     }
     return result;
@@ -194,12 +204,12 @@ cleanup:
 
 // 控制状态只归本后端，未实现的红外硬件不以灰度图冒充夜视。
 // 抓图输出含真实 PTS 前缀，Go 必须剥除后才上传原始 JPEG。
-int cubee_device_apply(void **state, unsigned operation, const unsigned char *input, size_t length,
+int cubee_device_apply(void **state, int extended, unsigned operation, const unsigned char *input, size_t length,
                        unsigned char *output, size_t capacity, size_t *written)
 {
     *written = 0;
     if (operation == CUBEE_DEVICE_SNAPSHOT) {
-        return length ? -EINVAL : cubee_snapshot(output, capacity, written);
+        return length ? -EINVAL : cubee_snapshot(extended, output, capacity, written);
     }
     if (operation == CUBEE_DEVICE_NIGHT) {
         return -ENOTSUP;

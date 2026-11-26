@@ -16,6 +16,7 @@
 #include "cubee_media.h"
 #include "cubee_device_control.h"
 #include "detection_hi3516.h"
+#include "device_osd.h"
 #include "sample_comm.h"
 #include "ot_buffer.h"
 
@@ -33,16 +34,23 @@ struct cubee_video_profile {
     unsigned width, height, fps;
     // 码率单位为 kbps，GOP 以输出帧数计。
     unsigned bitrate, gop;
+    enum cubee_frame_kind kind;
 };
 
 // 高分辨率维持原采集尺寸。1.5 秒 GOP 给录像 1 MiB 分片上限留余量。
 static const struct cubee_video_profile cubee_video_profiles[] = {
     {"sensor_mode=1080p30", "video=1280x720@15-h264", SC4336P_MIPI_2M_30FPS_10BIT,
-     1920, 1080, 1280, 720, 15, 1200, 30},
+     1920, 1080, 1280, 720, 15, 1200, 30, CUBEE_FRAME_H264},
+    {"sensor_mode=1080p30", "video=1280x720@15-h265", SC4336P_MIPI_2M_30FPS_10BIT,
+     1920, 1080, 1280, 720, 15, 1200, 30, CUBEE_FRAME_H265},
     {"sensor_mode=1080p30", "video=1280x720@30-h264", SC4336P_MIPI_2M_30FPS_10BIT,
-     1920, 1080, 1280, 720, 30, 1200, 57},
+     1920, 1080, 1280, 720, 30, 1200, 57, CUBEE_FRAME_H264},
+    {"sensor_mode=1080p30", "video=1280x720@30-h265", SC4336P_MIPI_2M_30FPS_10BIT,
+     1920, 1080, 1280, 720, 30, 1200, 57, CUBEE_FRAME_H265},
     {"sensor_mode=1440p30", "video=2560x1440@30-h264", SC4336P_MIPI_4M_30FPS_10BIT,
-     2560, 1440, 2560, 1440, 30, 4000, 45},
+     2560, 1440, 2560, 1440, 30, 4000, 45, CUBEE_FRAME_H264},
+    {"sensor_mode=1440p30", "video=2560x1440@30-h265", SC4336P_MIPI_4M_30FPS_10BIT,
+     2560, 1440, 2560, 1440, 30, 4000, 45, CUBEE_FRAME_H265},
 };
 
 // cubee_hi3516 保存本实例持有的 SDK 资源和采集线程状态。
@@ -51,6 +59,17 @@ static const struct cubee_video_profile cubee_video_profiles[] = {
 struct cubee_hi3516 {
     // 设备控制状态在控制线程退出后，视频通道销毁前释放。
     void *device_control;
+    // live_mutex 只串行化副路生命周期、封面通道选择和 OSD；主路取流从不持有。
+    pthread_mutex_t live_mutex;
+    // 副路时间画布单独持有，属性请求成功后更新与主路一致的显示内容。
+    void *live_osd;
+    int live_active, live_fault;
+    // 缓存最近成功应用的显示命令，使副路首个 IDR 使用同样的水印。
+    // 影像属性控制报文在验证成功后复制到固定长度本地缓存。
+    // 连接切档后新 VENC 不借用已返回的控制 socket 输入。
+    unsigned display_op;
+    size_t display_length;
+    unsigned char display[32];
     // 只由设备控制线程取帧，退出清理先于销毁 VPSS 组。
     struct cubee_detector *detector;
 
@@ -97,7 +116,25 @@ static int cubee_device_dispatch(void *opaque,unsigned operation,const unsigned 
         }
         return cubee_detector_read(&s->detector, length ? input : NULL, output, capacity, written); // 空载荷以空指针选择最早的三类目标兼容布局。
     }
-    return cubee_device_apply(&s->device_control,operation,input,length,output,capacity,written);
+    int lock = pthread_mutex_lock(&s->live_mutex);
+    if (lock) return -lock;
+    // 活动期间抓图使用主路扩展输出，以便复用主图源而不抢占副路物理通道。
+    // 副路清理失败也先避开该物理通道，防止抓图覆写残留配置。
+    int rc = cubee_device_apply(&s->device_control, s->live_active || s->live_fault, operation,
+                                input, length, output, capacity, written);
+    // 仅保存主路已经接受的有效 OSD 包。
+    // 回调失败不把旧水印配置覆盖到下一路。
+    if (!rc && (operation == CUBEE_DEVICE_CLOCK || operation == CUBEE_DEVICE_OSD)) {
+        s->display_op = operation;
+        // 缓存的消息长度由设备控制入口和现有 OSD 验证共同约束。
+        s->display_length = length;
+        if (length) memcpy(s->display, input, length);
+        // 副路显示失败在媒体诊断记录，设备主属性结果沿用主路的实际执行结果。
+        if (s->live_active && cubee_osd_apply_channel(&s->live_osd, 2, operation, input, length))
+            fprintf(stderr, "cubee live OSD update failed\n");
+    }
+    pthread_mutex_unlock(&s->live_mutex);
+    return rc;
 }
 
 // cubee_board_config 有界解析当前板型的三个固定配置项。
@@ -203,14 +240,16 @@ static void cubee_destroy(void *opaque)
     if (s->lock_fd >= 0 && close(s->lock_fd) != 0) { perror("media lock close"); }
     // 硬件生产与回调已停后释放自有帧缓冲。
     // 上下文本身最后释放。
+    // 上层已经等待属性及副路线程退出，两者不会再取得此锁。
+    pthread_mutex_destroy(&s->live_mutex);
     free(s->access_unit);
     free(s);
 }
 
-// cubee_nal_flags 扫描 Annex B 起始码并汇总 IDR、SPS、PPS。
-// 位 1、2、4 分别表示三类 NAL，值 7 才满足完整关键帧恢复。
+// cubee_nal_flags 扫描 Annex B 起始码并汇总 IDR 与恢复参数集。
+// 低位依次标记 IDR、SPS、PPS 和 HEVC VPS。
 // 此函数用于输出标记，完整格式校验仍由 Go 消费层实施。
-static unsigned cubee_nal_flags(const unsigned char *data, size_t size)
+static unsigned cubee_nal_flags(const unsigned char *data, size_t size, enum cubee_frame_kind kind)
 {
     unsigned flags = 0;
     // 扫描只看边界与类型，不解析图像内容。
@@ -220,107 +259,148 @@ static unsigned cubee_nal_flags(const unsigned char *data, size_t size)
         if (data[i] == 0 && data[i+1] == 0 && data[i+2] == 1) { prefix = 3; }
         else if (i+4 < size && data[i] == 0 && data[i+1] == 0 && data[i+2] == 0 && data[i+3] == 1) { prefix = 4; }
         if (prefix && i+prefix < size) {
-            unsigned type = data[i+prefix] & 31U;
-            if (type == 5) { flags |= 1; }
-            if (type == 7) { flags |= 2; }
-            if (type == 8) { flags |= 4; }
+            if (kind == CUBEE_FRAME_H265 && i+prefix+1 < size) {
+                unsigned type = (data[i+prefix] >> 1) & 63U;
+                if (type == 19 || type == 20) { flags |= 1; }
+                if (type == 33) { flags |= 2; }
+                if (type == 34) { flags |= 4; }
+                if (type == 32) { flags |= 8; }
+            } else if (kind == CUBEE_FRAME_H264) {
+                unsigned type = data[i+prefix] & 31U;
+                if (type == 5) { flags |= 1; }
+                if (type == 7) { flags |= 2; }
+                if (type == 8) { flags |= 4; }
+            }
             i += prefix-1;
         }
     }
     return flags;
 }
 
-// cubee_capture 独占查询、获取和释放编码流。
-// 每轮 poll 有界等待，把一次按帧取流拼为自有 access unit。
-// SDK 流释放后才回调，避免上层处理延长厂商缓冲借用。
-// 拼接非法或交付失败时丢帧并请求 IDR，恢复前不发布增量帧。
+// cubee_venc_reader 只由对应取流线程访问，SDK 流归还后才交付自有 AU。
+// 主路与副路交给各自线程持有读取器，即使其中一路 socket 阻塞也不共享取流缓冲。
+// 成帧校验共用逻辑，避免旧主路与新副路对 SPS/PPS、长度或帧尾的判断不一致。
+// 每个来源启停时有独立参考链状态，请求一个编码器的 IDR 不影响另一个。
+struct cubee_venc_reader {
+    // 缓冲为 C 自有空间，Go 在 Unix 接收后持有一份新的 AU。
+    // 从厂商 API 取回的 pack 指针从不写入 Unix 帧或长久保留。
+    unsigned char *data;
+    // 调用者预分配固定 pack 表。SDK 报告的 pack 数可以变化，读取前后都校验。
+    ot_venc_pack *packs;
+    // 使用该读取线程取得的 VENC 通道和编排固定的帧率/尺寸。
+    // 禁止从外部报文选择已有其他业务通道。
+    int channel;
+    unsigned width, height, fps;
+    // 每个读取器仅处理其自有通道配置的编码。
+    enum cubee_frame_kind kind;
+    // 丢失参考后等待含实际 IDR 和全部恢复参数集的 AU。
+    int need_idr;
+};
+
+// cubee_read_au 在 fd 可读后取一个完整 AU；取流与释放必须在同一线程配对。
+// 返回 1 时帧借用 reader 的缓冲，0 表示本轮丢弃或无数据，负值表示不可继续。
+// 在对应 VENC 描述符报告可读后调用，最多等待 SDK 取流 100 ms。
+// 读取错误以返回值区分暂时无帧、可恢复掉帧及必须停止的流错误。
+// 实时线程不保存 SDK 引用等待磁盘或接收端。
+static int cubee_read_au(struct cubee_venc_reader *reader, struct cubee_frame *frame)
+{
+    // 这里重新查询真实 pack 数。
+    // 零 pack 是暂时无可交付数据，超过上界则不能继续安全接收。
+    ot_venc_chn_status status = {0};
+    td_s32 rc = ss_mpi_venc_query_status(reader->channel, &status);
+    // query/status 出错后本描述符不再产出可靠的完整媒体帧。
+    if (rc != TD_SUCCESS) return cubee_sdk_error("query_status", rc);
+    if (!status.cur_packs) return 0;
+    if (status.cur_packs > CUBEE_PACK_LIMIT) return -EOVERFLOW;
+    // 只允许 SDK 写调用者已预分配的 pack 表，数量以本次查询为容量边界。
+    ot_venc_stream stream = {.pack = reader->packs, .pack_cnt = status.cur_packs};
+    rc = ss_mpi_venc_get_stream(reader->channel, &stream, 100);
+    if (rc != TD_SUCCESS) {
+        cubee_sdk_error("get_stream", rc);
+        return 0;
+    }
+    // 一次最多合并一帧进预分配字节区。
+    // 每一步检查偏移及剩余空间后才复制，防止负长度被解释成大整数。
+    size_t used = 0;
+    // 校验 SDK 返回的实际数量、地址、偏移和容量，再复制到自有缓冲。
+    int invalid = stream.pack_cnt == 0 || stream.pack_cnt > CUBEE_PACK_LIMIT;
+    // 主副路各自使用对应 SDK 取流返回的首 pack PTS。
+    // 回放和网络时间不会写回硬件时间。
+    td_u64 pts = invalid ? 0 : reader->packs[0].pts;
+    for (td_u32 i = 0; !invalid && i < stream.pack_cnt; i++) {
+        ot_venc_pack *pack = &reader->packs[i];
+        if (!pack->addr || pack->offset > pack->len || pack->len - pack->offset > CUBEE_AU_CAPACITY - used) {
+            invalid = 1;
+            break;
+        }
+        // 复制合法的输出区间，不依赖厂商 pack 结构的连续布局。
+        size_t bytes = pack->len - pack->offset;
+        memcpy(reader->data + used, pack->addr + pack->offset, bytes);
+        used += bytes;
+    }
+    // 帧尾不完整时仍归还 SDK 流，随后重建参考链。
+    if (!invalid && !reader->packs[stream.pack_cnt - 1].is_frame_end) invalid = 1;
+    // 无论 pack 是否全部合法，SDK 流的归还责任仍在本读取器。
+    // 不能继续在归还失败的通道积累新的厂商缓冲。
+    rc = ss_mpi_venc_release_stream(reader->channel, &stream);
+    if (rc != TD_SUCCESS) return cubee_sdk_error("release_stream", rc);
+    // 校验成功后才扫描起始码及恢复参数，损坏帧不允许退出恢复等待。
+    unsigned flags = invalid ? 0 : cubee_nal_flags(reader->data, used, reader->kind);
+    unsigned recovery = reader->kind == CUBEE_FRAME_H265 ? 15U : 7U;
+    // 恢复等待需要新 IDR，而非简单跳过坏帧后继续 P 帧。
+    // 这里提示的通道就是损坏来源，不改变其他消费者的编码参考。
+    if (invalid || !used || ((flags & 1) && flags != recovery)) {
+        reader->need_idr = 1;
+        rc = ss_mpi_venc_request_idr(reader->channel, TD_TRUE);
+        if (rc != TD_SUCCESS) cubee_sdk_error("recover_idr", rc);
+        return 0;
+    }
+    // 等待时只有自带恢复参数的完整 IDR 可以重新建立参考链。
+    // 静态标志与实际数据再次由 Go 检查。
+    if (reader->need_idr && flags != recovery) return 0;
+    if (flags == recovery) reader->need_idr = 0;
+    // 采集时钟来自实际 VENC PTS，时长来自配置的输出帧率。
+    *frame = (struct cubee_frame){.kind = reader->kind,
+        .flags = (flags & 1) ? CUBEE_FRAME_FLAG_KEYFRAME : 0, .timestamp_us = pts,
+        .duration_us = 1000000U / reader->fps, .width = reader->width, .height = reader->height,
+        .payload = reader->data, .payload_size = used};
+    return 1;
+}
+
+// cubee_capture 只取主路，直播副路的启停不参与其线程或缓冲所有权。
+// 主路仅使用当前板级录像规格，中途不会按 RTC 请求改尺寸或码率。
+// 原有探测、录像、超高清直播都通过这个取流线程得到主路样本。
 static void *cubee_capture(void *opaque)
 {
     struct cubee_hi3516 *s = opaque;
     unsigned long frames = 0, drops = 0;
-    // 新流从可恢复 IDR 起步。
-    // 不能从编码器任意一个 P 帧交付。
-    int need_keyframe = 1;
+    // 每次启动主路重新建立参考链，旧 Go 客户端不能继承上次 SDK P 帧。
+    struct cubee_venc_reader reader = {s->access_unit, s->packs, 0,
+        s->video->width, s->video->height, s->video->fps, s->video->kind, 1};
     while (atomic_load(&s->running)) {
-        // 取出并清除请求，合并并发关键帧提示。
-        // 硬件调用始终留在采集线程。
+        // 合并来自 Go 的主路 IDR 请求，硬件调用留在取流线程。
         if (atomic_exchange(&s->want_idr, 0)) {
             td_s32 rc = ss_mpi_venc_request_idr(0, TD_TRUE);
-            if (rc != TD_SUCCESS) { cubee_sdk_error("request_idr", rc); }
+            if (rc != TD_SUCCESS) cubee_sdk_error("request_idr", rc);
         }
+        // 线程每百毫秒检查停止标志，既避免忙等也限制正常退出延迟。
         struct pollfd poller = {s->stream_fd, POLLIN, 0};
-        // 百毫秒轮询同时给停止标志检查机会。
-        // 没有数据不占用 CPU 忙等。
         int ready = poll(&poller, 1, 100);
-        if (ready < 0) { if (errno == EINTR) { continue; } break; }
-        if (!ready) { continue; }
-        if (!(poller.revents & POLLIN)) { break; }
-        // 只在描述符可读时查询编码包数，避免无数据忙轮询。
-        // 厂商报告超过 pack 容量时停止，不截取成伪造的完整帧。
-        ot_venc_chn_status status = {0};
-        td_s32 rc = ss_mpi_venc_query_status(0, &status);
-        if (rc != TD_SUCCESS) { cubee_sdk_error("query_status", rc); break; }
-        // 编码器尚无包就继续等待。
-        // 零包不组成空视频帧。
-        if (!status.cur_packs) { continue; }
-        if (status.cur_packs > CUBEE_PACK_LIMIT) { fprintf(stderr, "cubee media pack count exceeds capacity\n"); break; }
-        ot_venc_stream stream = {0};
-        // SDK 仅写入已分配的固定 pack 数组。
-        // 容量先经过状态返回值检查。
-        stream.pack = s->packs;
-        stream.pack_cnt = status.cur_packs;
-        rc = ss_mpi_venc_get_stream(0, &stream, 100);
-        if (rc != TD_SUCCESS) { cubee_sdk_error("get_stream", rc); continue; }
-        size_t used = 0;
-        // 实际取流数量仍要再次校验。
-        // 查询与获取之间不能假定数量绝不变化。
-        int invalid = stream.pack_cnt == 0 || stream.pack_cnt > CUBEE_PACK_LIMIT;
-        // 帧采集时间取自首个 pack 的 PTS。
-        // 拷贝时逐项校验地址、offset 和剩余容量，防止整数越界。
-        td_u64 pts = invalid ? 0 : s->packs[0].pts;
-        for (td_u32 i = 0; !invalid && i < stream.pack_cnt; i++) {
-            ot_venc_pack *pack = &s->packs[i];
-            if (!pack->addr || pack->offset > pack->len || pack->len-pack->offset > CUBEE_AU_CAPACITY-used) { invalid = 1; break; }
-            size_t bytes = pack->len-pack->offset;
-            memcpy(s->access_unit+used, pack->addr+pack->offset, bytes);
-            used += bytes;
-        }
-        // 最后 pack 必须标记帧尾。
-        // 不把截断的取流结果当完整 AU。
-        if (!invalid && !s->packs[stream.pack_cnt-1].is_frame_end) { invalid = 1; }
-        // 不论拼接是否有效，已经取得的 SDK 流都必须释放。
-        // 释放失败时停止采集，避免后续继续泄漏有限硬件缓冲。
-        rc = ss_mpi_venc_release_stream(0, &stream);
-        if (rc != TD_SUCCESS) { cubee_sdk_error("release_stream", rc); break; }
-        unsigned flags = invalid ? 0 : cubee_nal_flags(s->access_unit, used);
-        // 等待恢复时只放行含 IDR、SPS、PPS 的完整关键帧。
-        // 格式损坏触发新的 IDR 请求，普通丢弃不会伪造成功帧。
-        if (invalid || !used || (need_keyframe && flags != 7)) {
-            drops++;
-            if (invalid) { need_keyframe = 1; atomic_store(&s->want_idr, 1); }
-            continue;
-        }
-        // 确认本帧同时含 SPS、PPS 与 IDR 才退出恢复。
-        // 恢复参数不从旧帧缓存借用。
-        if (flags == 7) { need_keyframe = 0; }
-        struct cubee_frame frame = {0};
-        frame.kind = CUBEE_FRAME_H264;
-        frame.flags = (flags & 1) ? CUBEE_FRAME_FLAG_KEYFRAME : 0;
-        // PTS 来自编码器采集链路。
-        // 帧时长使用 VPSS 和 VENC 的同一输出帧率，采集 PTS 仍来自编码器。
-        frame.timestamp_us = pts;
-        frame.duration_us = 1000000U / s->video->fps;
-        frame.width = s->video->width;
-        frame.height = s->video->height;
-        // 回调借用自有缓冲到返回。
-        // 下一轮采集会覆盖这段内容。
-        frame.payload = s->access_unit; frame.payload_size = used;
+        if (ready < 0) { if (errno == EINTR) continue; break; }
+        if (!ready) continue;
+        if (!(poller.revents & POLLIN)) break;
+        struct cubee_frame frame;
+        // 主路收到 SDK 无法继续安全取流的错误就正常结束本线程。
+        // 临时取不到 AU 不移交伪造的零帧。
+        int result = cubee_read_au(&reader, &frame);
+        if (result < 0) break;
+        if (!result) { drops++; continue; }
         // 同步交付失败表示消费者没有接纳当前帧。
         // 后端重新等待关键帧，不把依赖丢失参考帧的增量帧继续向外送。
-        if (s->callback(&frame, s->user) != 0) { need_keyframe = 1; atomic_store(&s->want_idr, 1); drops++; }
+        if (s->callback(&frame, s->user) != 0) { reader.need_idr = 1; atomic_store(&s->want_idr, 1); drops++; }
         else {
             frames++;
-            if (frames == 1) { fprintf(stderr, "cubee media first AnnexB AU bytes=%zu pts_us=%llu idr_sps_pps=%u\n", used, (unsigned long long)pts, flags == 7); }
+            if (frames == 1) { fprintf(stderr, "cubee media first AnnexB AU bytes=%zu pts_us=%llu idr_sps_pps=%u\n", frame.payload_size, (unsigned long long)frame.timestamp_us, !!(frame.flags & CUBEE_FRAME_FLAG_KEYFRAME)); }
         }
     }
     fprintf(stderr, "cubee media capture stopped frames=%lu drops=%lu\n", frames, drops);
@@ -365,6 +445,269 @@ static int cubee_audio_unavailable(void *opaque, const struct cubee_frame *frame
     return -ENOSYS;
 }
 
+// cubee_encoder_attr 为两个 VENC 通道生成同一 SDK 的按帧编码属性。
+// H.264 Baseline 和 H.265 Main 使用各自的 CBR 联合体成员。
+// 普通 P 帧 GOP 保持 DTS 与 PTS 一致，码率单位为 kbps。
+static ot_venc_chn_attr cubee_encoder_attr(enum cubee_frame_kind kind, unsigned width, unsigned height,
+                                          unsigned fps, unsigned bitrate, unsigned gop)
+{
+    // is_by_frame 保证取流单位按帧。0 是两个编码在配套 SDK 中的基础 profile。
+    ot_venc_chn_attr encoder = {0};
+    encoder.venc_attr.type = kind == CUBEE_FRAME_H265 ? OT_PT_H265 : OT_PT_H264;
+    encoder.venc_attr.max_pic_width = width; encoder.venc_attr.max_pic_height = height;
+    encoder.venc_attr.pic_width = width; encoder.venc_attr.pic_height = height;
+    // 按配套 SDK 的普通编码模式取整码流缓冲，低档维持 1 MiB。
+    unsigned stream_buffer = OT_ALIGN_UP(width * height * 3U / 4U, 64U);
+    encoder.venc_attr.buf_size = stream_buffer > 1024U * 1024U ? stream_buffer : 1024U * 1024U;
+    encoder.venc_attr.profile = 0; encoder.venc_attr.is_by_frame = TD_TRUE;
+    // GOP 与 CBR 按板级规格设置，主路受录像分片容量约束。
+    if (kind == CUBEE_FRAME_H265) {
+        encoder.venc_attr.h265_attr.frame_buf_ratio = SAMPLE_FRAME_BUF_RATIO_DEFAULT;
+        encoder.rc_attr.rc_mode = OT_VENC_RC_MODE_H265_CBR;
+        encoder.rc_attr.h265_cbr = (ot_venc_h265_cbr){
+            .gop = gop, .stats_time = 1, .src_frame_rate = fps, .dst_frame_rate = fps, .bit_rate = bitrate};
+    } else {
+        encoder.venc_attr.h264_attr.frame_buf_ratio = SAMPLE_FRAME_BUF_RATIO_DEFAULT;
+        encoder.rc_attr.rc_mode = OT_VENC_RC_MODE_H264_CBR;
+        encoder.rc_attr.h264_cbr = (ot_venc_h264_cbr){
+            .gop = gop, .stats_time = 1, .src_frame_rate = fps, .dst_frame_rate = fps, .bit_rate = bitrate};
+    }
+    encoder.gop_attr.gop_mode = OT_VENC_GOP_MODE_NORMAL_P; encoder.gop_attr.normal_p.ip_qp_delta = 2;
+    return encoder;
+}
+
+// 1440p 主路的录像与超高清直播共用编码输出。一次超大 AU 会连续占用板端 SRTP 发送。
+// 选用 SDK 的超帧重编路径，将关键帧和增量帧的位预算分别设为 192 KiB、96 KiB。
+// 通道已创建且未开始取流，当前板级主路使用普通非卷绕模式。
+// 出现超帧时画质由硬编重新分配码字。若 SDK 拒绝策略，记录错误并保留原采集能力。
+static void cubee_shape_uhd_access_units(int channel)
+{
+    ot_venc_super_frame_strategy strategy = {0};
+    td_s32 rc = ss_mpi_venc_get_super_frame_strategy(channel, &strategy);
+    if (rc != TD_SUCCESS) {
+        (void)cubee_sdk_error("venc_super_frame_get", rc);
+        return;
+    }
+    strategy.super_frame_mode = OT_VENC_SUPER_FRAME_REENCODE;
+    strategy.reencode_priority = OT_VENC_REENCODE_FRAME_BITS_FIRST;
+    // SDK 阈值以 bit 计。超帧策略允许正常参考链继续通过。
+    strategy.i_frame_bits_threshold = 192U * 1024U * 8U;
+    strategy.p_frame_bits_threshold = 96U * 1024U * 8U;
+    rc = ss_mpi_venc_set_super_frame_strategy(channel, &strategy);
+    if (rc != TD_SUCCESS) {
+        (void)cubee_sdk_error("venc_super_frame_set", rc);
+        return;
+    }
+    fprintf(stderr, "cubee UHD super frame reencode i_bits=%u p_bits=%u\n",
+        strategy.i_frame_bits_threshold, strategy.p_frame_bits_threshold);
+}
+
+// VPSS0 为录像主路，VPSS2 供检测。直播独立使用 VENC2。
+// 与录像规格一致时从 VPSS0 扇出，其他档位用 VPSS1 独立缩放。
+// 封面使用 VENC1，副路运行期间继续走现有的扩展输出。
+enum { CUBEE_LIVE_VPSS = 1, CUBEE_LIVE_VENC = 2 };
+static const ot_mpp_chn cubee_primary_vpss = {OT_ID_VPSS, 0, 0};
+static const ot_mpp_chn cubee_live_vpss = {OT_ID_VPSS, 0, CUBEE_LIVE_VPSS};
+static const ot_mpp_chn cubee_live_venc = {OT_ID_VENC, 0, CUBEE_LIVE_VENC};
+
+// cubee_hi3516_live 按连接持有唯一副路。资源标志允许失败后按逆序回收。
+// 每次 C socket 接管时只申请一个输出实例。
+// 该状态只归副路 socket 工作者访问，不改变主路后端图。
+// 硬件标志保护逐步失败时的清理，对象未完整建立也能回收。
+struct cubee_hi3516_live {
+    // 父后端活到副路工作线程结束。
+    // 从它复用已有 VI/VPSS 组和设备显示配置，不重新初始化 SYS/VB。
+    struct cubee_hi3516 *owner;
+    // 绑定只拥有 source 到 VENC2 的边。共享 VPSS0 时不拥有它的配置或图像池。
+    const ot_mpp_chn *source;
+    struct cubee_venc_reader reader;
+    ot_venc_pack packs[CUBEE_PACK_LIMIT];
+    // 独立池里的块随副路生命周期创建和释放。
+    // 已经被绑定模块借出的块要在销毁 VENC/禁用 VPSS 后才能归还。
+    ot_vb_pool pool;
+    int fd;
+    int user_vb, attached, enabled, encoder, started, bound;
+};
+
+// cubee_live_release 在 live_mutex 内执行。清理失败锁存副路故障，防止重用残留通道。
+// 只释放这条连接已登记的 SDK 对象，录像 VENC 0 和 NPU 分析各自保有所有权。
+// 清理失手时记录实际 SDK 阶段并禁用后续副路，避免新连接接管不明状态。
+static void cubee_live_release(struct cubee_hi3516_live *l)
+{
+    struct cubee_hi3516 *s = l->owner;
+    // 副路区域应在视频编码器仍存在时先解绑。
+    // 主路 OSD 句柄属于独立的 state，不随副路释放。
+    cubee_osd_release(s->live_osd);
+    // 清理完成后撤销软件所有权，后续副路重新从最近确认的属性配置构建画布。
+    s->live_osd = NULL;
+#define CUBEE_LIVE_CLEAN(call) do { td_s32 rc_ = (call); if (rc_ != TD_SUCCESS) { \
+        cubee_sdk_error(#call, rc_); s->live_fault = 1; } } while (0)
+    // 先解绑并销毁编码器，返还 VB 后才销毁副路专用池。
+    // 先停止上游送帧，再停止下游接收并销毁编码器。
+    // 这也归还 VENC 已借用的专用池图像。
+    if (l->bound) CUBEE_LIVE_CLEAN(ss_mpi_sys_unbind(l->source, &cubee_live_venc));
+    if (l->started) CUBEE_LIVE_CLEAN(ss_mpi_venc_stop_chn(CUBEE_LIVE_VENC));
+    if (l->encoder) CUBEE_LIVE_CLEAN(ss_mpi_venc_destroy_chn(CUBEE_LIVE_VENC));
+    // 禁用输出后再切换 VB 来源。
+    // 物理 VPSS1 释放后，封面可以恢复使用原物理通道。
+    if (l->enabled) CUBEE_LIVE_CLEAN(ss_mpi_vpss_disable_chn(0, CUBEE_LIVE_VPSS));
+    if (l->attached) CUBEE_LIVE_CLEAN(ss_mpi_vpss_detach_chn_vb_pool(0, CUBEE_LIVE_VPSS));
+    // 恢复公共 VB 模式才可重新交给物理通道封面路径使用。
+    if (l->user_vb) CUBEE_LIVE_CLEAN(ss_mpi_vpss_set_chn_vb_src(0, CUBEE_LIVE_VPSS, OT_VB_SRC_COMMON));
+    // 池属于此副路。
+    // 归还失败时维持副路故障状态，让主录像继续优先使用自己的池。
+    if (l->pool != OT_VB_INVALID_POOL_ID) CUBEE_LIVE_CLEAN(ss_mpi_vb_destroy_pool(l->pool));
+#undef CUBEE_LIVE_CLEAN
+    s->live_active = 0;
+    // 已经退出取流与发帧阶段，外部没有借用此临时 AU 的未完成调用。
+    free(l->reader.data);
+    free(l);
+}
+
+// cubee_live_close 由副路服务独占调用，主路与录像不会等待副路网络。
+// 和属性线程串行清理输出和区域，避免封面在旧 VENC 还绑定时配置 VPSS1。
+// 该锁不被主录像取流回调取得。
+static void cubee_live_close(void *opaque)
+{
+    struct cubee_hi3516_live *l = opaque;
+    struct cubee_hi3516 *s = l->owner;
+    // 打开与回收使用相同的所有权门禁，下一条连接须等此路径返回。
+    pthread_mutex_lock(&s->live_mutex);
+    cubee_live_release(l);
+    pthread_mutex_unlock(&s->live_mutex);
+}
+
+// cubee_live_next 只在副路 fd 可读时取流，短轮询让本地取消及时生效。
+// 副路的短等待读取让外层及时检查本地连接状态，即使没有帧也不会永久占用套接字线程。
+static int cubee_live_next(void *opaque, struct cubee_frame *frame)
+{
+    struct cubee_hi3516_live *l = opaque;
+    // MPI 描述符随编码通道管理，由拥有通道的销毁步骤回收。
+    struct pollfd wait = {l->fd, POLLIN, 0};
+    int ready = poll(&wait, 1, 50);
+    if (ready < 0) return errno == EINTR ? 0 : -errno;
+    if (!ready) return 0;
+    if (!(wait.revents & POLLIN)) return -EIO;
+    // 用状态专属的取流器检查底层 pack 上限及 SPS/PPS。
+    return cubee_read_au(&l->reader, frame);
+}
+
+// cubee_live_idr 由副路服务在收到本地 PLI 提示时调用。
+// 一次失败只影响本路恢复提示，SDK 返回码在媒体诊断记录。
+// IDR 是否真的生成以读取的画面为准。
+static int cubee_live_idr(void *opaque)
+{
+    struct cubee_hi3516_live *l = opaque;
+    td_s32 rc = ss_mpi_venc_request_idr(l->reader.channel, TD_TRUE);
+    return rc == TD_SUCCESS ? 0 : cubee_sdk_error("live_request_idr", rc);
+}
+
+// cubee_open_live 为受控档位建立独立的 VENC，成功后才移交给 socket。
+// 同尺寸和帧率复用 VPSS0 输出，避免在 64 MiB MMZ 内再分配四块 4M 原图。
+// 需要缩放的档位才取得独立的 VPSS 输出及四块对应大小的 YUV 池。
+// 旧 720p 采集配置只允许标准档的另一种编码，尺寸和帧率来自主路规格。
+// 连接不能提供任意尺寸、GOP 或码率参数。
+static int cubee_open_live(void *opaque, enum cubee_live_quality quality,
+                           enum cubee_frame_kind kind, struct cubee_live_stream *stream)
+{
+    // 穷举受控规格，既防 SDK 属性越界，也使 Go 与 C 能核对实际输出。
+    static const struct { unsigned width, height, bitrate; } profiles[] = {
+        [CUBEE_LIVE_ECONOMY] = {640, 360, 700},
+        [CUBEE_LIVE_STANDARD] = {1280, 720, 2000},
+        [CUBEE_LIVE_HD] = {1920, 1080, 3500},
+        [CUBEE_LIVE_UHD] = {2560, 1440, 4000},
+    };
+    struct cubee_hi3516 *s = opaque;
+    if (quality < CUBEE_LIVE_ECONOMY || quality > CUBEE_LIVE_UHD ||
+        (kind != CUBEE_FRAME_H264 && kind != CUBEE_FRAME_H265)) return -EINVAL;
+    const int legacy = s->video->sensor != SC4336P_MIPI_4M_30FPS_10BIT;
+    if (legacy && quality != CUBEE_LIVE_STANDARD) return -ENOTSUP;
+    unsigned width = profiles[quality].width, height = profiles[quality].height;
+    unsigned fps = legacy ? s->video->fps : 30;
+    unsigned bitrate = legacy ? s->video->bitrate : profiles[quality].bitrate;
+    unsigned gop = legacy ? s->video->gop : 45;
+    int lock = pthread_mutex_lock(&s->live_mutex);
+    if (lock) return -lock;
+    int result = -EBUSY;
+    // 活跃状态或不完整清理状态均拒绝重复取得，避免错误复用同一个 SDK 通道号。
+    if (s->live_active || s->live_fault) goto unlock;
+    result = -ENOMEM;
+    // 零初始化便于失败清理，仅已取得的对象具有所有权标志。
+    struct cubee_hi3516_live *l = calloc(1, sizeof(*l));
+    if (!l) goto unlock;
+    l->owner = s;
+    l->pool = OT_VB_INVALID_POOL_ID;
+    const int share_input = width == s->video->width && height == s->video->height && fps == s->video->fps;
+    l->source = share_input ? &cubee_primary_vpss : &cubee_live_vpss;
+    // 在开放取流描述符前取得 C 侧的 AU 持有内存。
+    // 启动成功后的每帧处理无须按用户输入增大缓冲。
+    l->reader = (struct cubee_venc_reader){malloc(CUBEE_AU_CAPACITY), l->packs,
+        CUBEE_LIVE_VENC, width, height, fps, kind, 1};
+    if (!l->reader.data) goto fail;
+    td_s32 rc;
+#define CUBEE_LIVE_CALL(call) do { rc = (call); if (rc != TD_SUCCESS) { result = cubee_sdk_error(#call, rc); goto fail; } } while (0)
+    if (!share_input) {
+        // 图像池按 SDK 同版本 NV21 对齐规则计算。
+        // 每次只分配当前档位对应大小的帧块，不在 Linux 堆分配 YUV。
+        ot_pic_buf_attr pic = {.width = width, .height = height,
+            .pixel_format = OT_PIXEL_FORMAT_YVU_SEMIPLANAR_420, .bit_width = OT_DATA_BIT_WIDTH_8,
+            .compress_mode = OT_COMPRESS_MODE_NONE};
+        ot_vb_pool_cfg pool = {.blk_size = ot_common_get_pic_buf_size(&pic), .blk_cnt = 4};
+        l->pool = ss_mpi_vb_create_pool(&pool);
+        if (l->pool == OT_VB_INVALID_POOL_ID) goto fail;
+        // 从同一采集源取得独立输出。旧配置按原采集节拍降帧。
+        // 该输出直接绑定副路编码器，应用不额外保留用户态取帧队列。
+        ot_vpss_chn_attr vpss = {.width = width, .height = height, .chn_mode = OT_VPSS_CHN_MODE_USER,
+            .video_format = OT_VIDEO_FORMAT_LINEAR, .dynamic_range = OT_DYNAMIC_RANGE_SDR8,
+            .pixel_format = OT_PIXEL_FORMAT_YVU_SEMIPLANAR_420, .compress_mode = OT_COMPRESS_MODE_NONE,
+            .frame_rate = {.src_frame_rate = 30, .dst_frame_rate = (td_s32)fps}};
+        // 在启用前绑定专用池。
+        // 这样副路启动和失败都不会占用用于主路原图或检测输出的公共缓冲。
+        CUBEE_LIVE_CALL(ss_mpi_vpss_set_chn_attr(0, CUBEE_LIVE_VPSS, &vpss));
+        CUBEE_LIVE_CALL(ss_mpi_vpss_set_chn_vb_src(0, CUBEE_LIVE_VPSS, OT_VB_SRC_USER)); l->user_vb = 1;
+        // 用户池固定绑定在该输出上，保护主路的原图和检测小块。
+        CUBEE_LIVE_CALL(ss_mpi_vpss_attach_chn_vb_pool(0, CUBEE_LIVE_VPSS, l->pool)); l->attached = 1;
+        CUBEE_LIVE_CALL(ss_mpi_vpss_enable_chn(0, CUBEE_LIVE_VPSS)); l->enabled = 1;
+    }
+    // 录像和直播使用各自的 CBR 参数与取流描述符。
+    // 标准档旧配置使用原有节拍，超高清副路同样控制 RTP 发送尖峰。
+    ot_venc_chn_attr encoder = cubee_encoder_attr(kind, width, height, fps, bitrate, gop);
+    CUBEE_LIVE_CALL(ss_mpi_venc_create_chn(CUBEE_LIVE_VENC, &encoder)); l->encoder = 1;
+    if (quality == CUBEE_LIVE_UHD) cubee_shape_uhd_access_units(CUBEE_LIVE_VENC);
+    // 注册编码通道后才复用已验证的时间及品牌水印命令。
+    // 必须在首帧发送前处理 OSD，避免前几帧意外缺水印。
+    if (s->display_op && cubee_osd_apply_channel(&s->live_osd, CUBEE_LIVE_VENC,
+                                                s->display_op, s->display, s->display_length)) {
+        result = -EIO;
+        goto fail;
+    }
+    ot_venc_start_param start = {.recv_pic_num = -1};
+    // VENC 接收启动成功后才绑定 VPSS，避免初始化过程中丢失输入帧。
+    CUBEE_LIVE_CALL(ss_mpi_venc_start_chn(CUBEE_LIVE_VENC, &start)); l->started = 1;
+    // 添加到 VENC2 的独立绑定，不修改原有 VPSS0 到录像 VENC0 的绑定。
+    CUBEE_LIVE_CALL(ss_mpi_sys_bind(l->source, &cubee_live_venc)); l->bound = 1;
+    // 该 fd 仅用于短时等待，不在校验期间额外创建消费者线程。
+    l->fd = ss_mpi_venc_get_fd(CUBEE_LIVE_VENC);
+    // 句柄失败同样释放已经成功建立的 VENC 与 VPSS 绑定。
+    if (l->fd < 0) { result = cubee_sdk_error("live_venc_fd", l->fd); goto fail; }
+    // 尚无输入时 SDK 可能拒绝提示；首帧是否可解码以取流结果为准。
+    (void)cubee_live_idr(l);
+#undef CUBEE_LIVE_CALL
+    // 全部准备成功才把实例通过接口交给 socket 工作者。
+    // 失败时留空交付表，由本方法负责逐项撤回。
+    *stream = (struct cubee_live_stream){l, cubee_live_next, cubee_live_idr, cubee_live_close};
+    // 这一位同时控制属性线程的封面来源及副路显示更新。
+    // 必须在释放 live_mutex 前把 SDK 副路与属性状态一起提交。
+    s->live_active = 1;
+    pthread_mutex_unlock(&s->live_mutex);
+    return 0;
+fail:
+    cubee_live_release(l);
+unlock:
+    pthread_mutex_unlock(&s->live_mutex);
+    return result;
+}
+
 // cubee_media_backend_open 核对板级配置和 SDK 版本后获取真实资源。
 // 用非阻塞文件锁保护同一 MPP 管线的唯一所有权。
 // 按 VB、SYS、VI、VPSS、VENC 和绑定的顺序初始化。
@@ -384,6 +727,9 @@ int cubee_media_backend_open(const struct cubee_media_options *options, struct c
     if (!strstr(version.version, "HI3516CV610_MPP_V1.0.2.0 B051")) { return -ENOTSUP; }
     struct cubee_hi3516 *s = calloc(1, sizeof(*s));
     if (!s) { return -ENOMEM; }
+    // 创建锁早于取得任何 SDK 资源，失败可直接释放状态。
+    result = pthread_mutex_init(&s->live_mutex, NULL);
+    if (result) { free(s); return -result; }
     s->stream_fd = -1; s->lock_fd = -1;
     s->video = video;
     // 所有原子状态在创建线程前初始化。
@@ -454,27 +800,9 @@ int cubee_media_backend_open(const struct cubee_media_options *options, struct c
     CUBEE_CALL("vpss_chn_attr", ss_mpi_vpss_set_chn_attr(0, 0, &channel));
     CUBEE_CALL("vpss_enable", ss_mpi_vpss_enable_chn(0, 0));
     CUBEE_CALL("vpss_start", ss_mpi_vpss_start_grp(0)); s->vpss_started = 1;
-    // H.264 使用 Baseline、CBR 与普通 P 帧 GOP。
-    // is_by_frame 保证取流单位按帧，编码缓冲满足 SDK 的普通模式尺寸下限。
-    // 这些参数只适用于本板适配，不改动上游共享默认值。
-    ot_venc_chn_attr encoder = {0};
-    encoder.venc_attr.type = OT_PT_H264;
-    encoder.venc_attr.max_pic_width = video->width; encoder.venc_attr.max_pic_height = video->height;
-    encoder.venc_attr.pic_width = video->width; encoder.venc_attr.pic_height = video->height;
-    // 普通 H.264 模式至少需要最大编码宽×高的 3/4，720p 沿用原 1 MiB。
-    unsigned stream_buffer = video->width * video->height * 3U / 4U;
-    encoder.venc_attr.buf_size = stream_buffer > 1024U * 1024U ? stream_buffer : 1024U * 1024U;
-    encoder.venc_attr.profile = 0; encoder.venc_attr.is_by_frame = TD_TRUE;
-    encoder.venc_attr.h264_attr.frame_buf_ratio = SAMPLE_FRAME_BUF_RATIO_DEFAULT;
-    encoder.rc_attr.rc_mode = OT_VENC_RC_MODE_H264_CBR;
-    // GOP 长度与码率随已核对的板型档位传入，并受录像分片容量约束。
-    encoder.rc_attr.h264_cbr.gop = video->gop;
-    encoder.rc_attr.h264_cbr.stats_time = 1;
-    encoder.rc_attr.h264_cbr.src_frame_rate = video->fps;
-    encoder.rc_attr.h264_cbr.dst_frame_rate = video->fps;
-    encoder.rc_attr.h264_cbr.bit_rate = video->bitrate;
-    encoder.gop_attr.gop_mode = OT_VENC_GOP_MODE_NORMAL_P; encoder.gop_attr.normal_p.ip_qp_delta = 2;
+    ot_venc_chn_attr encoder = cubee_encoder_attr(video->kind, video->width, video->height, video->fps, video->bitrate, video->gop);
     CUBEE_CALL("venc_create", ss_mpi_venc_create_chn(0, &encoder)); s->venc = 1;
+    if (video->width == 2560 && video->height == 1440) cubee_shape_uhd_access_units(0);
     ot_venc_start_param start = {.recv_pic_num = -1};
     CUBEE_CALL("venc_start", ss_mpi_venc_start_chn(0, &start)); s->venc_started = 1;
     ot_mpp_chn vi = {OT_ID_VI, 0, 0}, vpss = {OT_ID_VPSS, 0, 0}, venc = {OT_ID_VENC, 0, 0};
@@ -487,6 +815,9 @@ int cubee_media_backend_open(const struct cubee_media_options *options, struct c
 #undef CUBEE_CALL
     // 所有资源取得成功后一次性交付接口，调用者负责停止和销毁。
     backend->control=cubee_device_dispatch;
+    // 可选副路接口只安装在真实 SDK 后端。
+    // 占位后端的空方法不会启动支持四档的服务。
+    backend->open_live = cubee_open_live;
     backend->context = s; backend->start = cubee_start; backend->stop = cubee_stop;
     backend->destroy = cubee_destroy; backend->request_keyframe = cubee_keyframe; backend->play_opus = cubee_audio_unavailable;
     return 0;

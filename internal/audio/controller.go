@@ -175,7 +175,7 @@ func (c *Controller) nextLocked(kind, ackOf string, payload any) ([]byte, error)
 		}
 		id = "ack-" + hex.EncodeToString(seed[:])
 	}
-	packet, err := json.Marshal(response{1, Topic, kind, id, ackOf, c.options.SessionID, c.options.DeviceID, "device", "viewer", c.sequence, float64(c.options.Now().UnixNano()) / 1e9, payload})
+	packet, err := json.Marshal(ControlResponse{1, Topic, kind, id, ackOf, c.options.SessionID, c.options.DeviceID, "device", "viewer", c.sequence, float64(c.options.Now().UnixNano()) / 1e9, payload})
 	if err != nil || len(packet) > MaxPacket {
 		return nil, errors.New("audio response exceeds protocol budget")
 	}

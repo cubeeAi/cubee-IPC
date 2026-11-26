@@ -193,3 +193,15 @@ func (c *Controller) bindingDiagnostic(r request) string {
 		return "binding_mismatch"
 	}
 }
+
+// PreparationOutcome 输出有限的诊断结果，取消与超时保持可区分。
+// 已经确认成功的动作即使随后换轨被取消，也保留成功准备的事实。
+func PreparationOutcome(ctx context.Context, code string, success bool) string {
+	if success {
+		return "completed"
+	}
+	if ctx.Err() == context.Canceled && code != "PREPARE_TIMEOUT" {
+		return "canceled"
+	}
+	return "failed"
+}

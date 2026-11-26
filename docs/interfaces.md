@@ -22,17 +22,42 @@ ACCEPTED 表示接单，DONE 表示实际执行完成，与 MQTT PUBACK 不同�
 
 服务端已经交付正式合同；本工程 MQTT TLS/getConfig 已实板验证，C 后端已实板取得真实 H.264；RTC 和按次观看状态机已有源码与主机验证，真实客户端播放已验收，含 0.1.1 主控切换后的手机复验。完整报文与 API 以服务端 [IPC 直播接入](https://github.com/cubeeAi/AiBot/blob/66ad964118c671d4c1d386d136755c88c8ba6f02/doc/接入/设备/IPC直播接入.md) 为准。
 
-1. 用户在 Cubee 客户端发起观看，平台分配独立 sessionId 并下发 startLive，含 sessionId 和 streamType。
+1. 用户在 Cubee 客户端发起观看，平台分配独立 `sessionId` 并下发 `startLive`，载荷含 `sessionId` 和可选 `supportedVideoCodecs`。
 2. 设备校验并预留容量后，对原命令回 ACCEPTED；准备中的观看也占容量，超额回 BUSY。
 3. 设备用新的设备请求 reqId 发送 startLiveSession，payload.sessionId 取自原命令，从受信任 resp 领取本次凭据。
-4. 入房、发布 camera 来源的 H.264 并完成首帧准备后，才对原 startLive 回 DONE；客户端收到真实视频帧才显示播放中。
-5. stopLive 只释放匹配 sessionId；writeProperty(cameraEnabled=false) 全局关闭全部观看。故障后释放旧观看，由平台重新授权新会话。
+4. 入房、发布所选编码的 camera 轨道并交付首个可恢复 IDR 后，才对原 startLive 回 DONE；客户端收到真实视频帧才显示播放中。
+5. `stopLive` 只释放匹配的 `sessionId`。关闭摄像头许可时会结束当前观看。
+
+`supportedVideoCodecs` 接受最多两个小写编码名 `h264`、`h265`。包含 `h265` 时选 H.265，省略、空数组或仅声明 `h264` 时选 H.264。同一会话首次接单确定编码，同一 `reqId` 的重投沿用原回执。如果客户端声明 H.265 后协商或解码失败，结束原会话，再以 `["h264"]` 和新的会话身份重建一次。设备协议按 [Issue #3](https://github.com/cubeeAi/cubee-IPC/issues/3) 更新，上游应同步使用新的建会载荷。
 
 每次观看有独立房间 ipc/{deviceId}/{sessionId} 和设备媒体连接。设备与客户端进入该次观看的同一房间；设备 identity 为 device:{deviceId}，观看者为 viewer:{userId}:{sessionId}。可以共享采集和编码资源，但各观看的停止、失败和回收边界独立。
 
 凭据含 sessionId、room、livekitUrl、token、identity、expiresAt，新入房有效期 120 秒，expiresAt 为 UTC ISO 8601。已连接会话不能只依赖 Token 到期回收。凭据不进入 ACK、遥测、持久状态或普通日志，设备不保存 LiveKit API Secret。
 
 手动 Token 仅用于隔离媒体库的辅助调试，正式联调采用平台预留及 req/resp 流程。视频、SDP、ICE 不经 MQTT 传输。桌面 Python demo 的 RGB 编码和默认 3 路容量不作为板端接口或资源结论。
+
+## 直播画质控制
+
+设备端按 [issue #2](https://github.com/cubeeAi/cubee-IPC/issues/2) 实现以下档位，组合负载和手机实际接收规格待实板验收。四档沿用已有画质控制和会话权限。回放按 TF 原录像编码发布，详见 [回放画质](playback.md#回放画质)。
+
+| quality | 档位 | 分辨率 | 目标帧率 | CBR 起测值 |
+| --- | --- | --- | --- | --- |
+| economy | 省流 | 640×360 | 30 fps | 700 kbps |
+| standard | 标准（默认） | 1280×720 | 30 fps | 2000 kbps |
+| hd | 高清 | 1920×1080 | 30 fps | 3500 kbps |
+| uhd | 超高清 | 2560×1440 | 30 fps | 4000 kbps |
+
+每次直播从标准档起播。`media-1440p.conf` 的 TF 主录像使用 2560×1440、30 fps H.265。H.265 超高清复用主路码流。H.264 超高清共享 1440p30 的 VPSS 原图输出，由独立 VENC 编码，避免重复分配 1440p 原图池。其他档位由独立 VPSS 输出缩放后交给同一副路 VENC。旧 720p 配置仅支持标准档，保留所配置的 15 或 30 fps。H.265 标准档复用录像主路，H.264 直播使用同规格副路。
+
+客户端沿用 WebRTC 实时控制协议的 `cubee.voice.control.v1`、可靠定向发送、1024 字节上限、viewer 身份和 v1 信封。客户端固定展示表中的四档，起播绑定设备的首条 camera 轨。选择档位时发送 `live.quality.set`，在 `payload.quality` 传档位名称。用实际会话和设备 ID 替换示例值，时间为当前 Unix 秒，`expiresAt = ts + 5`，同一次重试沿用原包。
+
+~~~json
+{"schemaVersion":1,"topic":"cubee.voice.control.v1","type":"live.quality.set","reqId":"quality-02","sessionId":"ls_example","deviceId":"ipc-example","source":"viewer","target":"device","seq":2,"ts":1794873600,"expiresAt":1794873605,"payload":{"quality":"hd"}}
+~~~
+
+设备以 `type=ack`、`ackOf` 关联请求，`payload.ok` 和 `payload.code` 给出业务结果。切档的 `COMPLETED` 表示同房间新轨道已交付首个 IDR，旧轨已撤销。客户端用设备身份和 ACK 中的 `payload.state.videoTrackSid` 匹配新轨道，用 `generation` 忽略迟到的旧状态。回执状态还包含实际生效的 `quality`、`width`、`height`、帧率 `fps` 和编码 `videoCodec`。
+
+非法参数、重复 ID 冲突、过期与旧序号分别按既有协议失败。板型未提供目标档报 `UNSUPPORTED_QUALITY`。新源准备失败时，设备尝试恢复原档，成功恢复会回 `MEDIA_ERROR` 并附上仍生效的原轨状态。无法确认发布或恢复结果时，设备在 DataChannel 仍可用的情况下先尝试返回 `MEDIA_ERROR`，随后结束观看会话。该回执省略轨道状态。
 
 ## C/Go 本地帧协议 v1
 
@@ -51,9 +76,9 @@ Unix stream socket，不依赖一次 read 对应一帧。32 字节头部之后�
 | 26 | 2 | height，非视频为 0 |
 | 28 | 4 | reserved=0 |
 
-kind：1=H.264 上行，2=Opus 上行，3=Opus 下行，4=请求 IDR（payload 为空）。未知版本、消息类型、非零保留字段和超长 payload 拒绝处理。
+视频端点使用 `kind=1`（H.264 上行）、`kind=5`（H.265 上行）和 `kind=4`（空载荷 IDR 请求）。独立 `.audio` 端点的 `kind=5` 表示音频控制，`2/3` 保留。未知版本、端点不支持的类型、非零保留字段和超长载荷会被拒绝。
 
-H.264 payload 为完整 Annex B access unit，关键帧包含 SPS/PPS；Opus payload 为标准编码帧，duration_us 反映实际帧时长。timestamp_us 不能冒充 Unix 时间；后续适配需明确映射 RTP 时钟和音视频同步。
+H.264 和 H.265 payload 均为完整 Annex B access unit。关键帧携带 IDR 及 SPS/PPS，H.265 另携带 VPS。音频采用标准编码帧，`duration_us` 反映实际帧时长。`timestamp_us` 使用单调采集时钟，RTP 由发布层换算。
 
 Go 中 Frame 的 payload 由调用方拥有；C 回调借用 SDK 数据时必须在返回前发送或复制，随后释放 SDK 缓冲区。C 原生结构体不直接 memcpy 到 socket。
 
@@ -71,7 +96,7 @@ control_state_file 为私有原子日志，保留最多 128 条命令结果、64
 
 ACK 既有保留预算仍为 24 小时；过期未确认 ACK 不被覆盖，仍按原故障策略处理。重启保留 ACCEPTED/最终 ACK 顺序，结束旧观看并拒绝复活，不保存 Token。配置缺少真实媒体执行器时保持基础控制明确拒绝的行为。修复的主机/交叉编译见 [命令日志修复记录](command-journal-verification-20261116.md)，后续已获授权上线 0.1.1 并继续挂测，实板及手机结果见 [部署记录](command-journal-deployment-20261116.md)。
 
-板级媒体配置默认输出 1280×720、30 fps 的 H.264 Baseline，保留原 15 fps 配置兼容。Hi3516CV610 + SC4336P 可选择 `media-1440p.conf` 试跑原生 2560×1440、30 fps，H.264 CBR 设为 4000 kbps。main/sub 使用同一路编码，TF 录像和直播同步使用所选分辨率与帧率。正式 SDK 只转封装预编码 Annex B，未解码/重编码；当前 OnRemoteOpus 和 PublishOpus 明确未实现。完整播放及资源结论见 [联调记录](live-bringup-20261116.md)。
+新板级配置使用 `boards/hi3516cv610-sc4336p/media-1440p.conf` 作为 `media.board_config` 的来源。主路为 SC4336P 原生 2560×1440、30 fps H.265 Main，CBR 起测值 4000 kbps。板端仍识别同规格的显式 H.264 配置，便于对比测试。Go 经 `<socket_path>.live` 建立副路，首字节低七位 1～4 对应四档，最高位为 1 选择 H.265，后续字节 0 请求 IDR。关闭连接释放副路，TF 主路持续生产。升级时 C 和 Go 程序及板级配置配套使用。
 
 ## 应用版本及启动信息
 
@@ -93,7 +118,7 @@ bootReason 总是给出实际观测结果。当前实现仅在标准 watchdog bo
 
 每个准备动作总窗口至多 5 秒，执行器预留 1.5 秒用于失败清理。客户端仍有自己的总期限，超时只能视作未确认。SDK 的发布响应等待为 10 秒；对不可取消接口只容许一个在途调用，超时后立即禁用本地音轨，迟到结果只撤销发布；原调用退出前新听音准备回 BUSY。信令经公开 WebSocket Dialer 包装为每次写至多 750 ms，证书链和主机名校验保持启用。不修改模块缓存或 SDK 源码。
 
-本地音频使用同一 C 媒体进程、同一私有目录内的 `<videoSocket>.audio`，容量一个连接，socket 0600。沿用 CIPC v1 的 32 字节头，新增类型如下；旧视频 socket 和原类型 1/4 不变，2/3 保留且不启用。必须同一次 MAIN 更新两个程序，不把新类型发给旧媒体端点。
+本地音频使用同一 C 媒体进程、同一私有目录内的 `<videoSocket>.audio`，容量一个连接，socket 0600。沿用 CIPC v1 的 32 字节头，该端点的消息类型如下。必须同一次 MAIN 更新两个程序，不把新类型发给旧媒体端点。
 
 | kind | 载荷与边界 |
 | --- | --- |
@@ -114,7 +139,7 @@ writeProperty(microphoneEnabled) 接通独立全局许可。false 取消采集�
 
 Process.Acquire(ctx, Viewer/Recorder) 为固定角色取得一次本地采集引用；每角色容量为一，返回 Lease 及只读完整 AU 队列。Lease.Release(ctx) 摘除自己的队列，仅最后一个引用停止媒体进程；清理使用独立预算。Process.Stop(ctx) 用于全局关闭和故障，撤销所有旧引用，旧引用不能影响后来启动的进程。Start/Subscribe/Stop 保留用于独占诊断，不应与正式共享引用混用。
 
-Viewer 最多一帧，Recorder 最多十六帧，每帧最多 512 KiB；Recorder 同时按已排队载荷限制为 2 MiB，并由录像工作者拒绝超过 500 ms 的陈旧输入。共享载荷由 Go 持有并且只能读取。队列溢出时清空本角色旧帧、等待含 SPS/PPS 的新 IDR，关键帧请求有既有限速。完整 AU 读取期限为两秒，失败取消当前源并清空队列；不让失效采集无限保留旧帧。没有在分发路径执行磁盘、网络或用户回调。
+Viewer 主副路均最多 24 帧、2 MiB 总载荷，Recorder 最多 120 帧，每帧最多 512 KiB。Recorder 同时按已排队载荷限制为 2 MiB，录像工作者拒绝排队超过 4 秒的输入。共享载荷由 Go 持有并且只能读取。队列溢出时清空本角色旧帧、等待自带编码恢复参数的新 IDR，关键帧请求有既有限速。完整 AU 读取期限为两秒，失败取消当前源并清空队列；不让失效采集无限保留旧帧。没有在分发路径执行磁盘、网络或用户回调。
 
 独立 cubee-storage-probe 只读验证显式块设备、独立挂载点、录像子目录、身份和容量；失败不创建或改写任何目录。其快照不代替录像器逐次写入保护。以上接口已随 0.3.0 部署，全时视频写入、循环覆盖及本地查询/定位实板通过；没有增加 MQTT 或客户端远程回放能力。录像控制和音频许可仍需依据正式合同实施。
 
@@ -183,7 +208,7 @@ schema 2 引入独立 recordingId、实际 AAC 标记和冻结事件。0.3.5 开
 
 设备接受完整的八字段 `recordingSettings`。选择 `enabled=true, mode=events`，再在通道 0 的 `detectionSettings` 中开启所需类别。空场可以完成配置。就绪要求 TF 目录恢复、视频已从可解码的关键帧开始，以及已启用的分析通道返回有效观察。启用音轨还需全局麦克风许可和真实 AAC 输入。
 
-- 待命期间仅在内存中保存压缩媒体，确认的人、车、宠物或移动均可触发。预录目标 0～60 秒，已完成 GOP 的音视频载荷总计最多 2 MiB、120 组，组装中的 GOP 使用既有单组预算。实际预录从窗口内可用的最早 IDR 开始；预录为零且触发落在 P 帧时请求新的 IDR。
+- 待命期间仅在内存中保存压缩媒体，确认的人、车、宠物或移动均可触发。预录目标 0～60 秒，已完成 GOP 的音视频载荷总计最多 4 MiB、120 组，组装中的 GOP 使用既有单组预算。实际预录从窗口内可用的最早 IDR 开始；预录为零且触发落在 P 帧时请求新的 IDR。
 - 同一活动窗口共用一个 `recordingId`。重触发间隔允许 0～360 秒，持续命中延长窗口，窗口结束后的独立事件可立即另起录像。目标连续性沿用分析器的 750 毫秒容差。允许提前结束时，最后活动达到延录目标后收尾；关闭提前结束时还需到达目标消失所在物理段的目标边界。
 - 已完成事件通过原有 `recordingIndexed` 上报，模式为 `events`。逻辑起点包含真实触发时刻；首个 IDR 若晚于触发，可播区间从 IDR 起算。整次事件都没有可提交的视频时，仅上报真实检测，`media` 为空。播放按实际 `local/sd0` 覆盖范围读取，跨物理段沿用同一业务身份。录像许可、摄像头隐私开关、音轨许可和切回全时模式均走现有串行切换与持久化流程。
 

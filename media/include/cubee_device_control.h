@@ -38,7 +38,7 @@ void cubee_device_service_close(struct cubee_device_service *service);
 // DETECT 不接收路径或图像，成功时返回 12 字节观察头和最多 32 个原图矩形。
 // DETECT_STOP 同样要求空输入，成功响应没有数据，当前控制线程释放其分析通道。
 // NIGHT 仅保留明确失败的接口位，本期不连接 GPIO 或 ISP 日夜切换。
-int cubee_device_apply(void **state, unsigned operation, const unsigned char *input, size_t length,
+int cubee_device_apply(void **state, int extended, unsigned operation, const unsigned char *input, size_t length,
                        unsigned char *output, size_t capacity, size_t *written);
 // cubee_device_release 由后端退出路径调用，发生在属性线程 join 之后。
 // 只释放本实例成功取得的资源，SDK 清理失败保留数值化诊断。

@@ -130,7 +130,7 @@ func main() {
 				fmt.Fprintln(os.Stderr, "C/Go capture diagnostic:", err)
 				os.Exit(1)
 			}
-			slog.Info("C/Go real capture and IDR diagnostic passed", "frames", result.Frames, "keyframes", result.Keyframes, "encoded_bytes", result.Bytes, "h264_profile", result.Profile)
+			slog.Info("C/Go real capture and IDR diagnostic passed", "frames", result.Frames, "keyframes", result.Keyframes, "encoded_bytes", result.Bytes, "video_codec", result.Codec, "h264_profile", result.Profile)
 			return
 		}
 		// MQTT 诊断只检查 TLS、订阅及 getConfig 合同。

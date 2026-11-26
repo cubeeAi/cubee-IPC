@@ -20,7 +20,7 @@
 // 循环淘汰依照索引实际开始时刻，FAT mtime 和文件遍历顺序不能改变优先级。
 // 未来 event 文件共用同一目录和清理顺序，不能因历史模式不同无限保留。
 // 读者获得的偏移有提交边界，远程读取授权及有期限的读保护不在此实现。
-// 当前索引处理无 B 帧 H.264 及可选 AAC-LC；事件关联本期不实现。
+// 当前索引处理无 B 帧 H.264/H.265 及可选 AAC-LC；事件关联本期不实现。
 // 用于主机回归的 directory 替身无法经产品配置启用，不构成静默硬件后端。
 // 成功写入 API 表示接受了有界 GOP，只有同步发布的快照才是耐久查询事实。
 // 文件系统缓存、卡控制器和掉电时序仍影响持久性，不能用节拍数字承诺最大丢失量。
@@ -51,6 +51,7 @@ import (
 
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4"
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/mp4/codecs"
+	"github.com/cubeeAi/cubee-IPC/internal/media"
 	"github.com/cubeeAi/cubee-IPC/internal/storage"
 )
 
@@ -306,6 +307,15 @@ func (s *Store) begin(init []byte, utc int64, capture uint64) error {
 	if utc < MinUTCUS || utc > MaxUTCUS || len(init) == 0 || len(init) > 65536 {
 		return errors.New("recording initialization or wall clock invalid")
 	}
+	// 新索引以将要提交的容器初始化为准。每个物理文件创建时只解析一次。
+	var decoded fmp4.Init
+	if err := decoded.Unmarshal(bytes.NewReader(init)); err != nil || len(decoded.Tracks) == 0 {
+		return errors.New("invalid recording video initialization")
+	}
+	codec := media.VideoCodecForKind(storedVideo(decoded.Tracks[0].Codec).kind)
+	if codec == "" {
+		return errors.New("unsupported recording video initialization codec")
+	}
 	// 文件时间来自真实映射，不能在未校时状态写入 1970 年的伪历史。
 	// 随机代际与排他创建共同避免时间回拨、同微秒开始或重启碰撞。
 	// 碰撞时直接失败重试，不覆盖先前文件。
@@ -338,7 +348,7 @@ func (s *Store) begin(init []byte, utc int64, capture uint64) error {
 	if mode == "events" || s.detector != nil && s.detector.enabled.Load() { // 事件即使没有命中标记也采用支持检测的索引版本。
 		schema = 3
 	}
-	s.index = Index{RecordingID: logical, Audio: s.options.Audio, SchemaVersion: schema, ID: id, Mode: mode, StartUTCUS: utc, EndUTCUS: utc, CaptureStartUS: capture, ClockMapping: "producer_pts_to_receive_utc", TimeScale: 1000000, InitBytes: uint32(len(init)), InitSHA256: hex.EncodeToString(sum[:]), Bytes: uint64(len(init))}
+	s.index = Index{RecordingID: logical, Audio: s.options.Audio, VideoCodec: codec, SchemaVersion: schema, ID: id, Mode: mode, StartUTCUS: utc, EndUTCUS: utc, CaptureStartUS: capture, ClockMapping: "producer_pts_to_receive_utc", TimeScale: 1000000, InitBytes: uint32(len(init)), InitSHA256: hex.EncodeToString(sum[:]), Bytes: uint64(len(init))}
 	// 初始化先写后同步，空快照只能引用实际已经提交的初始化字节。
 	// 初次快照前失败的文件在重启时由孤立初始化判定处理。
 	// 初始化追加和首次空快照也可能失败，错误后保留 partial 由恢复识别。
@@ -450,11 +460,11 @@ func (s *Store) writeAV(init []byte, start uint64, utc int64, samples []*fmp4.Sa
 	// 麦克风总许可改变必须先结束文件，再以新初始化建下一段。
 	// 视频轨时基一百万，音频轨时基一万六；两者都从实际采集 PTS 求相对值。
 	// 各轨 tfdt 不是 GOP 序号，不能把视频微秒直接写到音频 tick。
+	var audioBytes uint64
 	if len(audio) > 0 {
 		if !s.index.Audio || len(audio) > 40 || firstAudio < s.index.CaptureStartUS {
 			return errors.New("invalid recording AAC track boundary")
 		}
-		var audioBytes uint64
 		for _, sample := range audio {
 			if sample == nil || sample.Duration != 1024 || len(sample.Payload) == 0 {
 				return errors.New("invalid recording AAC sample")
@@ -473,7 +483,8 @@ func (s *Store) writeAV(init []byte, start uint64, utc int64, samples []*fmp4.Sa
 		}
 		part.Tracks = append(part.Tracks, &fmp4.PartTrack{ID: 2, BaseTime: (firstAudio - s.index.CaptureStartUS) * 16000 / 1000000, Samples: audio})
 	}
-	buffer := &boundedBuffer{limit: MaxGOPBytes + 65536}
+	// 样本大小已验证。按实际载荷和 box 头预留容量，避免预录回填时反复扩容和复制。
+	buffer := &boundedBuffer{data: make([]byte, 0, int(payload+audioBytes)+4096), limit: MaxGOPBytes + 65536}
 	muxAt := time.Now()
 	if err := part.Marshal(buffer); err != nil {
 		return fmt.Errorf("mux recording fragment: %w", err)
@@ -1068,7 +1079,7 @@ func verifyCommittedContext(ctx context.Context, file *os.File, index Index) err
 	if index.Audio {
 		expectedTracks = 2
 	}
-	if len(decoded.Tracks) != expectedTracks || decoded.Tracks[0].ID != 1 || decoded.Tracks[0].TimeScale != 1000000 || !decoded.Tracks[0].Codec.IsVideo() {
+	if len(decoded.Tracks) != expectedTracks || decoded.Tracks[0].ID != 1 || decoded.Tracks[0].TimeScale != 1000000 || media.VideoCodecForKind(storedVideo(decoded.Tracks[0].Codec).kind) != effectiveVideoCodec(index.VideoCodec) {
 		return errors.New("recording initialization track mismatch")
 	}
 	if index.Audio {
@@ -1162,7 +1173,12 @@ func (b *boundedBuffer) Write(data []byte) (int, error) {
 	// 向前 seek 形成的空洞只在预算内补零，不按外部长度无限扩容。
 	end := int(b.position) + len(data)
 	if end > len(b.data) {
-		b.data = append(b.data, make([]byte, end-len(b.data))...)
+		// 缓冲只增长，从未写入的已分配空间本身为零，不需要临时零切片。
+		if end <= cap(b.data) {
+			b.data = b.data[:end]
+		} else {
+			b.data = append(b.data, make([]byte, end-len(b.data))...)
+		}
 	}
 	copy(b.data[int(b.position):end], data)
 	b.position = int64(end)

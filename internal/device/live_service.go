@@ -12,7 +12,6 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
-	"github.com/cubeeAi/cubee-IPC/internal/audio"
 	"log/slog"
 	"os"
 	"strings"
@@ -20,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cubeeAi/cubee-IPC/internal/audio"
 	"github.com/cubeeAi/cubee-IPC/internal/config"
 	"github.com/cubeeAi/cubee-IPC/internal/cubee"
 	"github.com/cubeeAi/cubee-IPC/internal/media"
@@ -57,7 +57,9 @@ type liveWatch struct {
 	// playback 非空时本槽属于独立回放，不取得现场采集引用。
 	playback *playbackAdmission
 	// 会话和流类型创建后供后台只读。
-	session, stream string
+	session string
+	// codec 在首次接单时确定，同会话其它 reqId 不会重配编码。
+	codec media.VideoCodec
 	// 请求列表只由控制循环增删。
 	starts, stops []string
 	// 观看上下文贯穿准备与运行。
@@ -469,8 +471,8 @@ func (l *liveCoordinator) command(ctx context.Context, client mqtt.Client, e cub
 	// 只读取此命令约定的字段。
 	// 未知字段由严格解码器拒绝。
 	var params struct {
-		SessionID  string `json:"sessionId"`
-		StreamType string `json:"streamType,omitempty"`
+		SessionID            string          `json:"sessionId"`
+		SupportedVideoCodecs json.RawMessage `json:"supportedVideoCodecs"`
 	}
 	// 外层合法并不代表业务载荷可用。
 	// 必须先校验 sessionId 才能访问观看状态。
@@ -480,7 +482,7 @@ func (l *liveCoordinator) command(ctx context.Context, client mqtt.Client, e cub
 	// 停止命令只能影响相同 session 的当前观看。
 	// 不存在或不匹配的观看直接完成，避免停止后来开启的另一次观看。
 	if e.Type == "stopLive" {
-		// stopLive 不允许携带 startLive 的流类型字段。
+		// stopLive 只接受会话标识。
 		// 用专用结构再解码落实方向约束。
 		var stop struct {
 			SessionID string `json:"sessionId"`
@@ -512,12 +514,8 @@ func (l *liveCoordinator) command(ctx context.Context, client mqtt.Client, e cub
 		l.watch.cancel()
 		return true, l.flush(ctx, client)
 	}
-	// 缺省流类型沿用合同兼容策略。
-	// 不按未知文本动态创建编码通道。
-	if params.StreamType == "" {
-		params.StreamType = "sub"
-	}
-	if params.StreamType != "main" && params.StreamType != "sub" {
+	codec, valid := preferredVideoCodec(params.SupportedVideoCodecs)
+	if !valid {
 		return true, l.final(ctx, client, e, params.SessionID, false, "BAD_PAYLOAD")
 	}
 	// 已结束 session 不可凭旧命令再次开启。
@@ -535,15 +533,14 @@ func (l *liveCoordinator) command(ctx context.Context, client mqtt.Client, e cub
 	if l.changing || l.propertyChanging || l.microphoneChanging {
 		return true, l.final(ctx, client, e, params.SessionID, false, "BUSY")
 	}
-	// 容量已被观看占用时，仅允许同一会话、同一流类型合并等待。
+	// 容量已被观看占用时，仅允许同一直播会话合并等待。
 	// 准备完成后可直接确认；准备中则加入有界的启动请求列表。
 	if l.watch != nil {
 		if l.watch.session != params.SessionID {
 			return true, l.final(ctx, client, e, params.SessionID, false, "BUSY")
 		}
-		// 同一 session 不能通过另一 reqId 改变流类型。
-		// 避免幂等合并变成隐式重配置。
-		if l.watch.stream != params.StreamType {
+		// 此命令只合并到直播观看，播放器有独立的会话类型。
+		if l.watch.playback != nil {
 			return true, l.final(ctx, client, e, params.SessionID, false, "BAD_PAYLOAD")
 		}
 		// 已经达到首帧发布条件时可确认新等待者。
@@ -567,7 +564,7 @@ func (l *liveCoordinator) command(ctx context.Context, client mqtt.Client, e cub
 	// 观看拥有独立于临时请求超时的生命周期上下文。
 	// 日志提交或 ACCEPTED 发送失败时，不启动采集与入房后台。
 	watchCtx, cancel := context.WithCancel(l.root)
-	watch := &liveWatch{session: params.SessionID, stream: params.StreamType, starts: []string{e.RequestID}, ctx: watchCtx, cancel: cancel, done: make(chan struct{})}
+	watch := &liveWatch{session: params.SessionID, codec: codec, starts: []string{e.RequestID}, ctx: watchCtx, cancel: cancel, done: make(chan struct{})}
 	if err := l.journal.record(e, params.SessionID, true, "ACCEPTED"); err != nil {
 		cancel()
 		return true, err
@@ -583,6 +580,29 @@ func (l *liveCoordinator) command(ctx context.Context, client mqtt.Client, e cub
 	watch.started = true
 	go l.runWatch(client, watch)
 	return true, nil
+}
+
+// preferredVideoCodec 校验客户端的能力数组。缺省和空数组选择 H.264。
+// H.265 优先级与数组顺序无关，非法元素不参与会话接单。
+func preferredVideoCodec(raw json.RawMessage) (media.VideoCodec, bool) {
+	if len(raw) == 0 {
+		return media.CodecH264, true
+	}
+	var codecs []media.VideoCodec
+	if json.Unmarshal(raw, &codecs) != nil || codecs == nil || len(codecs) > 2 {
+		return "", false
+	}
+	selected := media.CodecH264
+	for _, codec := range codecs {
+		switch codec {
+		case media.CodecH264:
+		case media.CodecH265:
+			selected = media.CodecH265
+		default:
+			return "", false
+		}
+	}
+	return selected, true
 }
 
 // property 只接通布尔型 cameraEnabled 属性。

@@ -133,3 +133,36 @@ func TestRecoveryCancellationReleasesWriterLock(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestRollbackWaitsForCandidateCleanup 验证候选迟迟未释放时，旧策略仍保留启动意图。
+// 下一次切换超时和隐私关闭均不能绕过候选直接取得 TF 写锁或媒体通道。
+func TestRollbackWaitsForCandidateCleanup(t *testing.T) {
+	root, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	old, err := NewRunner(root, nil, testOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan struct{})
+	candidate := &Runner{job: &recordJob{done: stopped}}
+	if err = old.RestoreAfter(candidate, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer close(stopped)
+	if err = old.SetAllowed(root, true); err != nil {
+		t.Fatal(err)
+	}
+	if old.Idle() || !old.Allowed() {
+		t.Fatal("retiring candidate lost the ownership gate or previous permission")
+	}
+	expired, stop := context.WithDeadline(root, time.Now())
+	defer stop()
+	if store, err := old.Pause(expired); store != nil || !errors.Is(err, context.DeadlineExceeded) || !old.Allowed() {
+		t.Fatalf("second switch canceled the pending rollback: store=%v error=%v", store, err)
+	}
+	shutdown, stopShutdown := context.WithTimeout(root, time.Second)
+	defer stopShutdown()
+	if err := old.SetAllowed(shutdown, false); err != nil || old.Allowed() {
+		t.Fatalf("privacy stop did not cancel pending rollback: %v", err)
+	}
+}

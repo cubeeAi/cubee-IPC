@@ -174,7 +174,7 @@ func (l *liveCoordinator) playbackCommand(ctx context.Context, client mqtt.Clien
 		return err
 	}
 	w.started = true
-	go l.runPlayback(client, w)
+	go l.runPlayback(client, w, e.RequestID)
 	return nil
 }
 
@@ -293,12 +293,23 @@ func (l *liveCoordinator) requestPlaybackCredentials(ctx context.Context, client
 // 成功入房后清空敏感凭据对象，正常运行只保留非秘密作用域。
 // Run 结束已经等待媒体读取与发送者清理，之后才关闭 w.done。
 // 失败仍经公共日志路径收口，不创建第二套 MQTT ACK 机制。
-func (l *liveCoordinator) runPlayback(client mqtt.Client, w *liveWatch) {
+func (l *liveCoordinator) runPlayback(client mqtt.Client, w *liveWatch, reqID string) {
 	code := "MEDIA_ERROR"
 	stage := "credentials"
-	slog.Info("playback session preparing", "session_id", w.session)
+	started := time.Now()
+	var credentialsTime, joinTime time.Duration
+	// 接单 ID 随工作者创建时冻结，诊断不读取控制循环仍在更新的等待队列。
+	reportReady := func(outcome string) {
+		slog.Info("playback session preparation", "session_id", w.session, "req_id", reqID,
+			"stage", stage, "outcome", outcome, "elapsed_ms", time.Since(started).Milliseconds(),
+			"credentials_ms", credentialsTime.Milliseconds(), "join_ms", joinTime.Milliseconds())
+	}
+	slog.Info("playback session preparing", "session_id", w.session, "req_id", reqID)
 	var transport *rtc.PlaybackTransport
 	defer func() {
+		if stage != "control" {
+			reportReady(playback.PreparationOutcome(w.ctx, code, false))
+		}
 		w.cancel()
 		if transport != nil {
 			_ = transport.Close()
@@ -314,12 +325,14 @@ func (l *liveCoordinator) runPlayback(client mqtt.Client, w *liveWatch) {
 	prepare, cancel := context.WithTimeout(w.ctx, 45*time.Second)
 	defer cancel()
 	credentials, err := l.requestPlaybackCredentials(prepare, client, w)
+	credentialsTime = time.Since(started)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			code = "TIMEOUT"
 		}
 		return
 	}
+	stage = "setup"
 	// 配置只用于固定真实介质；回放关闭录制时也可读既有录像。
 	// 不依据 AutoMount 执行挂载，卡未准备时由实际读取动作返回失败。
 	local := l.recordingConfig
@@ -358,7 +371,10 @@ func (l *liveCoordinator) runPlayback(client mqtt.Client, w *liveWatch) {
 	// 只使用已核验的发布凭据，SDK 负责 SDP/ICE，不增加 MQTT 信令。
 	// 错误后统一关闭传输并保留原摄像头与 Recorder 的独立生命周期。
 	stage = "join"
-	if err = transport.Join(prepare, credentials.SessionCredentials); err != nil {
+	joinStarted := time.Now()
+	err = transport.Join(prepare, credentials.SessionCredentials)
+	joinTime = time.Since(joinStarted)
+	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			code = "TIMEOUT"
 		}
@@ -378,6 +394,7 @@ func (l *liveCoordinator) runPlayback(client mqtt.Client, w *liveWatch) {
 	// 控制器返回已经经过读取与发送的取消清理，w.done 才能随后关闭。
 	// 后台不直接改持久命令表，最终业务状态仍回到主控制循环。
 	stage = "control"
+	reportReady("completed")
 	slog.Info("playback control ready", "session_id", w.session)
 	err = control.Run(w.ctx)
 	// 固定退出标签说明会话原因，禁止直接输出底层原始鉴权错误。

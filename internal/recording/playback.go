@@ -89,7 +89,7 @@ type PlaybackAAC struct {
 // 方法由唯一读取工作者串行调用；Close 后不能继续使用。
 // dir 属于本读取器，任何打开失败或 Close 都会释放。
 // index 是打开时的已完成快照，循环删除通过每分片可见性复核发现。
-// codec 的参数来自 moov，不能借用另一个直播会话的 SPS。
+// 视频参数来自 moov，不能借用另一个会话的参数集。
 // width 和 height 经合法范围检查后才转换为 uint16。
 // part 指向下次加载位置，samples 保存当前唯一分片。
 // pts 随已返回的样本递增，不取操作系统墙钟。
@@ -103,7 +103,7 @@ type PlaybackReader struct {
 	index   Index       // 只缓存当前段的精确 GOP 快照。
 	info    PlaybackInfo
 	// codec 与尺寸来自已校验的初始化，不用现场摄像头代替。
-	codec         *codecs.H264
+	video         videoParameters
 	width, height uint16
 	// part 指向下一次要读取的分片；samples 只保留一个 GOP。
 	part    int
@@ -154,9 +154,19 @@ func openPlayback(ctx context.Context, dir directory, id string, at, end time.Ti
 	return new(Catalog).openPlayback(ctx, dir, id, at, end)
 }
 
-// openPlayback 从当前挂载的目录表定位，首次遇到未登记的历史卡时建立完整快照。
+// openPlayback 优先读取当前挂载的目录表，冷开时先按请求时间定位全时段或可确认完整范围的事件。
 func (c *Catalog) openPlayback(ctx context.Context, dir directory, id string, at, end time.Time) (reader *PlaybackReader, result error) {
 	stage := "lookup_id"
+	timings := playbackReadTimings(ctx)
+	stageAt := time.Now()
+	advanceStage := func(next string) {
+		if timings != nil {
+			now := time.Now()
+			timings.addOpenStage(stage, now.Sub(stageAt))
+			stageAt = now
+		}
+		stage = next
+	}
 	defer func() {
 		if result != nil {
 			// 超时时记录精确的文件准备阶段，避免把枚举和目标分片读取归到同一种磁盘故障。
@@ -165,6 +175,7 @@ func (c *Catalog) openPlayback(ctx context.Context, dir directory, id string, at
 			}
 			_ = dir.Close()
 		}
+		advanceStage("") // 保留失败阶段中已经消耗的时间。
 	}()
 	if id == "" || len(id) > 256 || at.UnixMicro() < MinUTCUS || at.UnixMicro() >= MaxUTCUS {
 		return nil, &PlaybackError{"BAD_PAYLOAD"}
@@ -177,11 +188,34 @@ func (c *Catalog) openPlayback(ctx context.Context, dir directory, id string, at
 	revision := c.revision // 记录开始查找时的版本，避免发布过时目录。
 	var path playbackPath  // 第一阶段只取得提示；文件身份另行验证。
 	var known bool
+	var resolved bool // 仅缓存已成功完成首帧准备的定位。
+	ready := c.generation == generation && c.paths != nil
 	authoritative := c.writer == generation && c.generation == generation
-	if c.generation == generation {
+	if ready {
 		path, known = c.paths.lookup(id) // 复制字符串后立即释放锁，读者不借用可变 map。
+	} else if c.recent.generation == generation && c.recent.logical == id {
+		path, known = c.recent.path.clone(), true
 	}
 	c.mu.Unlock()
+	if !ready && !known {
+		advanceStage("lookup_time_window")
+		candidate, err := findColdPlayback(ctx, dir, id, at)
+		if err != nil {
+			return nil, err
+		}
+		if candidate.physical != "" || len(candidate.parts) != 0 {
+			// 查找期间如果恢复或预热完成，则以它维护的完整目录为准。
+			// 否则暂作本次读取提示，媒体通过校验后才供同片拖动复用。
+			c.mu.Lock()
+			if c.generation == generation && c.paths != nil {
+				path, known = c.paths.lookup(id)
+				authoritative = c.writer == generation
+			} else {
+				path, known, resolved = candidate, true, true
+			}
+			c.mu.Unlock()
+		}
+	}
 	if authoritative && !known {
 		return nil, &PlaybackError{"RECORDING_NOT_FOUND"}
 	} // 写者同步维护完整映射，已回收 ID 不再触发全卡扫描。
@@ -191,7 +225,7 @@ func (c *Catalog) openPlayback(ctx context.Context, dir directory, id string, at
 	if !known || path.conflict {
 		// 没有写者（例如只读历史卡）时首次扫描所有正式索引，并核对重复身份。
 		// 只发布完整快照；取消、坏索引、扫描与写者竞争时都不覆盖写者的更新。
-		stage = "scan_directory"
+		advanceStage("scan_directory")
 		paths, err := scanPlaybackPaths(ctx, dir)
 		if err != nil {
 			return nil, err
@@ -217,7 +251,7 @@ func (c *Catalog) openPlayback(ctx context.Context, dir directory, id string, at
 	}
 	// 提示从不授予文件访问；墓碑、身份不符与未完成索引分别报告原协议结果。
 	// 只以本地受管文件名寻址，比较索引中的业务身份后才解释请求时间窗。
-	if known && !authoritative && len(path.parts) != 0 {
+	if known && !resolved && !authoritative && len(path.parts) != 0 {
 		// 外部写者可能淘汰过部分成员。复核受管索引是否可见，避免把旧映射下的缺口延展为可播。
 		live := path.parts[:0] // 在读者的切片副本上压紧，不修改共享目录。
 		for _, p := range path.parts {
@@ -265,7 +299,7 @@ func (c *Catalog) openPlayback(ctx context.Context, dir directory, id string, at
 		reader.member, physical = member, path.parts[member].id // 真正的 GOP 序号在读取所选文件后确定。
 		last = path.parts[len(path.parts)-1].end                // 逻辑尾界可以位于当前所选文件之后。
 	}
-	stage = "read_index"
+	advanceStage("read_index")
 	index, err := reader.readSegment(physical) // 重新解码正式索引，不能信任仅来自目录的录制身份。
 	if err != nil {
 		return nil, err
@@ -307,15 +341,23 @@ func (c *Catalog) openPlayback(ctx context.Context, dir directory, id string, at
 		return nil, &PlaybackError{"RANGE_UNAVAILABLE"}
 	}
 	reader.end = end // 后续换文件也遵守这次请求的播放窗口。
-	stage = "read_initialization"
+	advanceStage("read_initialization")
 	if err = reader.selectSegment(index, part); err != nil { // 每个物理段的初始化轨道都从该段的持久内容恢复。
 		return nil, err
 	}
 	reader.info = PlaybackInfo{RecordingID: id, EndAt: end, Position: time.UnixMicro(index.StartUTCUS + int64(index.Fragments[part].StartUS)).UTC(), HasAudio: index.Audio}
 	reader.info.Range = reader.coverage(part) // 发送首帧前先算出可连续播放的真实区间。
-	stage = "read_target_gop"
+	advanceStage("read_target_gop")
 	if err = reader.load(ctx); err != nil {
 		return nil, err
+	}
+	if resolved {
+		c.mu.Lock()
+		if revision == c.revision {
+			// 只保留最近一次定位。目录读取与媒体读取都不跨调用持锁。
+			c.recent = playbackLookupHint{generation: generation, logical: id, path: path.clone()}
+		}
+		c.mu.Unlock()
 	}
 	return reader, nil
 }
@@ -359,7 +401,7 @@ func (r *PlaybackReader) selectSegment(index Index, part int) error {
 		return &PlaybackError{"MEDIA_CORRUPT"}
 	}
 	var decoded fmp4.Init
-	// 当前文件模式只允许单 H.264 或 H.264 加真实 AAC 两种初始化。
+	// 当前文件模式只允许一条视频轨，以及索引明确声明时的一条 AAC 音轨。
 	// 即使本次选择无声，也不能把缺音轨或多出未知轨道的容器当正常文件。
 	// AAC 的时基与参数必须匹配设备实际录制的固定配置。
 	// 这种校验描述文件事实，不宣称回放执行器已经实现历史音频。
@@ -372,9 +414,14 @@ func (r *PlaybackReader) selectSegment(index Index, part int) error {
 	if err = decoded.Unmarshal(bytes.NewReader(init)); err != nil || len(decoded.Tracks) != expectedTracks {
 		return &PlaybackError{"MEDIA_CORRUPT"}
 	}
-	codec, ok := decoded.Tracks[0].Codec.(*codecs.H264)
-	if !ok || decoded.Tracks[0].ID != 1 || decoded.Tracks[0].TimeScale != 1000000 {
+	video := storedVideo(decoded.Tracks[0].Codec)
+	codec := media.VideoCodecForKind(video.kind)
+	if codec == "" || decoded.Tracks[0].ID != 1 || decoded.Tracks[0].TimeScale != 1000000 {
 		return &PlaybackError{"UNSUPPORTED_CODEC"}
+	}
+	// 索引补全只用于核对，轨道仍由真实文件初始化决定。
+	if codec != effectiveVideoCodec(index.VideoCodec) || r.video.kind != 0 && video.kind != r.video.kind {
+		return &PlaybackError{"MEDIA_CORRUPT"}
 	}
 	// 即使本次无声播放，文件声明的音轨也必须与真实初始化一致。
 	// 历史 AAC 的事实不授予当前执行器将其误当 Opus 发布的权限。
@@ -385,13 +432,12 @@ func (r *PlaybackReader) selectSegment(index Index, part int) error {
 			return &PlaybackError{"MEDIA_CORRUPT"}
 		}
 	}
-	var sps h264.SPS
-	// 尺寸和 profile 都来自存储的 SPS，不重新获取现场采集引用。
-	if err = sps.Unmarshal(codec.SPS); err != nil || sps.Width() < 1 || sps.Width() > 4096 || sps.Height() < 1 || sps.Height() > 4096 || len(codec.PPS) > 4096 {
+	width, height, err := video.dimensions()
+	if err != nil {
 		return &PlaybackError{"UNSUPPORTED_CODEC"}
 	}
-	r.index, r.codec, r.part = index, codec, part
-	r.width, r.height = uint16(sps.Width()), uint16(sps.Height())
+	r.index, r.video, r.part = index, video, part
+	r.width, r.height = width, height
 	r.samples, r.audio = nil, nil
 	return nil
 }
@@ -491,6 +537,14 @@ func (r *PlaybackReader) load(ctx context.Context) error {
 	if fragment.Length > 2*1024*1024 || fragment.EndUS-fragment.StartUS > 2000000 {
 		return &PlaybackError{"RESOURCE_LIMIT"}
 	}
+	// 记录真正加载分片的耗时，普通缓存帧和正常 EOF 不计为读卡。
+	if timings := playbackReadTimings(ctx); timings != nil {
+		started := time.Now()
+		defer func() {
+			timings.GOPReads++
+			timings.GOPTime += time.Since(started)
+		}()
+	}
 	// 原子索引消失说明已进入循环删除，不靠已缓存路径继续读旧录像。
 	check, err := r.dir.Open(r.index.ID+".idx", false)
 	if err != nil {
@@ -571,9 +625,9 @@ func (r *PlaybackReader) load(ctx context.Context) error {
 // 当前缓存耗尽才加载下一 GOP，不超前读取整个文件。
 // 先检查播放窗口，窗口结束后不触碰后续片段。
 // AVCC 的长度前缀在完整样本中解析，输出完整 Annex B AU。
-// IDR 每次补齐同一文件 SPS/PPS，满足重新订阅和丢包恢复。
+// IDR 每次补齐同一文件的恢复参数，满足重新订阅和丢包恢复。
 // 码流实际 IDR 标记必须与容器同步标记一致。
-// 每帧仍经过媒体层封装检查，不能把合法 moof 当作有效 H.264。
+// 每帧仍经过媒体层封装检查，不能把合法 moof 当作有效视频 AU。
 // 窗口尾部只裁剪该样本的展示时长，不修改编码载荷或原文件。
 // 成功构造后才消费样本，错误不会虚报进度。
 // 返回载荷独立于下一次读取的内部样本列表。
@@ -604,20 +658,15 @@ func (r *PlaybackReader) Next(ctx context.Context) (PlaybackFrame, error) {
 	}
 	annex := h264.AnnexB(nalus)
 	if !s.IsNonSyncSample {
-		annex = append(h264.AnnexB{r.codec.SPS, r.codec.PPS}, annex...)
+		annex = append(r.video.recoveryNALs(), annex...)
 	}
 	data, err := annex.Marshal()
 	if err != nil {
 		return PlaybackFrame{}, &PlaybackError{"MEDIA_CORRUPT"}
 	}
-	key, _, err := media.InspectH264(data)
-	// 同步标记必须与实际 IDR 内容一致，不能只相信容器 flags。
-	// 只有可恢复的关键帧才能作为新媒体轨道的首帧。
-	if err != nil || key == s.IsNonSyncSample {
-		return PlaybackFrame{}, &PlaybackError{"MEDIA_CORRUPT"}
-	}
+	// 用容器同步标记构造帧，再由媒体层核对实际 IDR 与恢复参数。
 	flags := uint16(0)
-	if key {
+	if !s.IsNonSyncSample {
 		flags = media.FlagKeyframe
 	}
 	// 窗口尾部按剩余时长裁剪样本展示时间，不扩大客户端指定的 endAt。
@@ -631,7 +680,10 @@ func (r *PlaybackReader) Next(ctx context.Context) (PlaybackFrame, error) {
 	if len(r.members) != 0 {
 		pts += uint64(r.index.StartUTCUS - r.members[0].start) // 将物理文件内重置的相对时间换成同一事件时钟。
 	}
-	frame := media.Frame{Kind: media.H264, Flags: flags, TimestampUS: pts + 1, DurationUS: duration, Width: r.width, Height: r.height, Payload: data}
+	frame := media.Frame{Kind: r.video.kind, Flags: flags, TimestampUS: pts + 1, DurationUS: duration, Width: r.width, Height: r.height, Payload: data}
+	if _, _, err := media.InspectVideo(frame); err != nil {
+		return PlaybackFrame{}, &PlaybackError{"MEDIA_CORRUPT"}
+	}
 	// 成功构造帧后才推进游标，失败不能被当作已读取的有效样本。
 	var audio []PlaybackAAC
 	for len(r.audio) > 0 {
@@ -699,7 +751,7 @@ func scanPlaybackIndexes(ctx context.Context, dir directory) (playbackPaths, err
 			return err
 		}
 		scanned++
-		if scanned > 100000 {
+		if scanned > maxPlaybackDirectoryEntries {
 			return &PlaybackError{"RESOURCE_LIMIT"}
 		}
 		key, ok := strings.CutSuffix(name, ".idx") // 只有正式 idx 可代表一个对外可见的提交。
@@ -719,7 +771,7 @@ func scanPlaybackIndexes(ctx context.Context, dir directory) (playbackPaths, err
 		}
 		paths.add(index.RecordingID, key, part) // 业务重号完整保留为冲突，不能让目录顺序决定播放内容。
 		members++                               // 事件一对多，同一条逻辑身份不能绕过物理目录的预算。
-		if members > 16384+16 {                 // 上限与恢复允许的历史数量和过渡项保持一致。
+		if members > maxPlaybackMembers {       // 上限与恢复允许的历史数量和过渡项保持一致。
 			return &PlaybackError{"RESOURCE_LIMIT"}
 		}
 		return nil

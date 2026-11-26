@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -48,7 +47,7 @@ type PlaybackOptions struct {
 // gen 由控制循环原子更新，媒体工作者只读取门禁。
 // needKey 由 RTCP 回调设置，媒体工作者在下一 IDR 复位。
 // base 是随机 RTP 起点，last 属于当前轨道的单调时钟。
-// profile 在 Start 从实际 SPS 确定，不等于当前摄像头格式。
+// video 在 Start 从录像恢复帧确定，与当前摄像头格式独立。
 // Start、Write、Stop 串行执行，Close 可以从取消路径并发调用。
 type PlaybackTransport struct {
 	// SDK 回调只更新原子计数，结束时再在普通工作者中输出汇总。
@@ -72,9 +71,9 @@ type PlaybackTransport struct {
 	gen            atomic.Uint64
 	needKey        atomic.Bool
 	// base/last 只在媒体工作者串行调用 Start/Write 时访问。
-	base    uint32
-	last    uint64
-	profile string
+	base  uint32
+	last  uint64
+	video media.VideoFormat
 }
 
 // NewPlayback 创建无连接对象，不猜测录像的 SPS profile。
@@ -211,17 +210,22 @@ func (p *PlaybackTransport) Join(ctx context.Context, credentials cubee.SessionC
 // 首帧成功写入以后才返回实际 SID 给状态机。
 // 返回错误的分支不把半初始化轨道留给后续 resume 使用。
 func (p *PlaybackTransport) Start(ctx context.Context, generation uint64, first media.Frame) (string, error) {
-	key, profile, err := media.InspectH264(first.Payload)
-	if err != nil || !key || len(profile) != 6 || ctx.Err() != nil || p.gen.Load() != generation {
+	key, profile, err := media.InspectVideo(first)
+	if err != nil || !key || first.DurationUS == 0 || first.TimestampUS == 0 || ctx.Err() != nil || p.gen.Load() != generation {
 		return "", errors.New("invalid playback recovery frame or generation")
+	}
+	format := media.VideoFormat{Codec: media.VideoCodecForKind(first.Kind), Width: first.Width, Height: first.Height, Profile: profile}
+	capability, err := videoCapability(format)
+	if err != nil {
+		return "", err
 	}
 	var seed [4]byte
 	if _, err = rand.Read(seed[:]); err != nil {
 		return "", err
 	}
-	p.base, p.last, p.profile = binary.LittleEndian.Uint32(seed[:]), 0, profile
+	p.base, p.last, p.video = binary.LittleEndian.Uint32(seed[:]), 0, format
 	p.needKey.Store(false)
-	track, err := lksdk.NewLocalSampleTrack(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: fmt.Sprintf("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=%s", profile)}, lksdk.WithRTCPHandler(func(packet rtcp.Packet) {
+	track, err := lksdk.NewLocalSampleTrack(capability, lksdk.WithRTCPHandler(func(packet rtcp.Packet) {
 		switch packet.(type) {
 		case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
 			p.needKey.Store(true)
@@ -230,18 +234,21 @@ func (p *PlaybackTransport) Start(ctx context.Context, generation uint64, first 
 	if err != nil {
 		return "", errors.New("cannot construct playback video track")
 	}
+	publishStarted := time.Now()
 	sid, err := p.publish(ctx, generation, track, &p.track, &p.sid, &lksdk.TrackPublicationOptions{Name: "playback.video", Stream: "playback", Source: livekit.TrackSource_CAMERA, VideoWidth: int(first.Width), VideoHeight: int(first.Height)})
 	if err != nil {
 		return "", err
 	}
 	// 发布对象返回还不足以完成打开，首个 IDR 必须实际交给发送 SDK。
 	// 失败会先取消发布，再向控制器返回准备失败。
+	writeStarted := time.Now()
 	if err = p.Write(ctx, generation, first); err != nil {
 		_ = p.Stop()
 		return "", err
 	}
 	// 首个 IDR 交给 SDK 后才记录媒体发送成功，不宣称客户端已呈现。
-	slog.Info("playback first IDR transmitted", "session_id", p.options.SessionID, "generation", generation, "video_track_sid", sid)
+	slog.Info("playback first IDR transmitted", "session_id", p.options.SessionID, "generation", generation, "video_track_sid", sid,
+		"publish_ms", writeStarted.Sub(publishStarted).Milliseconds(), "first_idr_write_ms", time.Since(writeStarted).Milliseconds())
 	return sid, nil
 }
 
@@ -373,12 +380,13 @@ func (p *PlaybackTransport) Write(ctx context.Context, generation uint64, frame 
 	if frame.Kind == media.AudioUp {
 		return p.writeAudio(generation, frame)
 	}
-	key, profile, err := media.InspectH264(frame.Payload)
-	if err != nil || frame.Kind != media.H264 || frame.DurationUS == 0 || frame.TimestampUS == 0 {
+	key, profile, err := media.InspectVideo(frame)
+	if err != nil || frame.DurationUS == 0 || frame.TimestampUS == 0 {
 		return errors.New("invalid complete playback frame")
 	}
-	if key && profile != p.profile {
-		return errors.New("stored playback codec changed")
+	if media.VideoCodecForKind(frame.Kind) != p.video.Codec || frame.Width != p.video.Width || frame.Height != p.video.Height ||
+		key && profile != p.video.Profile {
+		return errors.New("stored playback video format changed")
 	}
 	if p.last == 0 && !key {
 		return errors.New("playback must start with IDR")
@@ -409,7 +417,7 @@ func (p *PlaybackTransport) Write(ctx context.Context, generation uint64, frame 
 	delta := frame.TimestampUS - 1
 	rtp := p.base + uint32(delta/1000*90+delta%1000*90/1000)
 	if err = track.WriteSample(sample.Sample{Data: frame.Payload, Duration: time.Duration(frame.DurationUS) * time.Microsecond, PacketTimestamp: rtp}, nil); err != nil {
-		return errors.New("playback H264 sample transmission failed")
+		return errors.New("playback video sample transmission failed")
 	}
 	if p.gen.Load() != generation {
 		return context.Canceled

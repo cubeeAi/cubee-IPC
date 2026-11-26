@@ -20,6 +20,8 @@ type Catalog struct {
 	mu         sync.Mutex
 	generation string        // 来自固定目录的挂载、设备号和 inode 组合。
 	paths      playbackPaths // 仅含身份与事件段边界，不持有打开的媒体。
+	// recent 只供同一代最近一次冷开录像的定位使用，完整目录优先。
+	recent playbackLookupHint
 	// revision 用于丢弃与轮转或换卡竞争的读取快照。
 	revision uint64
 	// writer 是完整恢复且持有唯一写锁的目录代际。只有写者持锁时，缺项才可直接判为不存在。
@@ -163,11 +165,16 @@ func (paths playbackPaths) orderEvents() {
 	}
 }
 
+// clone 复制事件成员，使读者和写者各自持有独立的序列。
+func (p playbackPath) clone() playbackPath {
+	p.parts = slices.Clone(p.parts)
+	return p
+}
+
 // lookup 在目录锁内复制事件成员，后续回收不会修改读者持有的序列。
 func (paths playbackPaths) lookup(id string) (playbackPath, bool) {
 	entry, ok := paths[id]
-	entry.parts = slices.Clone(entry.parts) // 读者跨文件时不再借用写者的切片底层数组。
-	return entry, ok
+	return entry.clone(), ok
 }
 
 // replacePlayback 用完整的新快照替换前一挂载代际；恢复失败的半份历史永不发布。

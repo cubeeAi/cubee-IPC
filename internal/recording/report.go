@@ -48,6 +48,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/cubeeAi/cubee-IPC/internal/media"
 )
 
 // coverage 是真实可播的左闭右开区间，不把文件总边界当作连续覆盖。
@@ -103,6 +105,8 @@ type indexSource struct {
 	Source string `json:"source"`
 	// Storage 当前固定 sd0，用来识别设备槽位而非卷路径。
 	Storage string `json:"storageId"`
+	// VideoCodec 来自源索引，未声明的历史包保持原始字段布局。
+	VideoCodec media.VideoCodec `json:"videoCodec,omitempty"`
 	// Ranges 每包至多三十二段；真实缺口不能被总边界覆盖。
 	Ranges []coverage `json:"ranges"`
 }
@@ -181,7 +185,7 @@ func buildReportsWithPrecision(index Index, stamp int64, mergeRounding bool) ([]
 		lo, hi := part*32, (part+1)*32
 		sources := []indexSource{}
 		if lo < len(ranges) {
-			sources = append(sources, indexSource{"local", "sd0", ranges[lo:min(hi, len(ranges))]})
+			sources = append(sources, indexSource{Source: "local", Storage: "sd0", VideoCodec: index.VideoCodec, Ranges: ranges[lo:min(hi, len(ranges))]})
 		}
 		detections := marks[min(lo, len(marks)):min(hi, len(marks))]
 		params := indexParams{index.RecordingID, 0, "continuous", utcMillis(index.StartUTCUS), utcMillis(index.EndUTCUS),
@@ -513,7 +517,8 @@ func readReport(dir directory, id string) (reportFile, error) {
 	seen := make(map[string]bool)
 	var commonStart, commonEnd, commonMode string
 	var commonStamp int64
-	var previousEnd time.Time // 同一磁盘条目内的范围跨 MQTT 包也须保持时间顺序。
+	var commonCodec media.VideoCodec // 同一来源的所有媒体包共享同一实际编码。
+	var previousEnd time.Time        // 同一磁盘条目内的范围跨 MQTT 包也须保持时间顺序。
 	for n, packet := range saved.Packets {
 		var event indexEvent
 		if len(packet) > 16384 || cubee.DecodeJSON(packet, &event) != nil || event.Event != "recordingIndexed" || event.Type != "info" ||
@@ -554,6 +559,11 @@ func readReport(dir directory, id string) (reportFile, error) {
 			continue
 		}
 		src := params.Media[0]
+		codec := effectiveVideoCodec(src.VideoCodec)
+		if codec != media.CodecH264 && codec != media.CodecH265 || commonCodec != "" && codec != commonCodec {
+			return saved, errors.New("invalid recording outbox video codec")
+		}
+		commonCodec = codec
 		if src.Source != "local" || src.Storage != "sd0" || len(src.Ranges) < 1 || len(src.Ranges) > 32 {
 			return saved, errors.New("invalid local report ranges")
 		}

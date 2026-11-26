@@ -349,3 +349,101 @@ func TestEventStopAfterCaptureCanceled(t *testing.T) {
 		t.Fatal("missing event after normal stop")
 	}
 }
+
+// TestColdEventFindsMembersAcrossAnotherClockMapping 从已收口的中间事件冷开。
+// 同代的前后事件界定边界，交错的另一时钟映射不能截断本事件。
+// 欠缺媒体的远处坏索引用来证明没有退回全卡扫描。
+func TestColdEventFindsMembersAcrossAnotherClockMapping(t *testing.T) {
+	path := t.TempDir()
+	s := eventStore(t, path, new(Catalog))
+	utc := int64(MinUTCUS + 2*MaxIndexDurationUS)
+	_, err := s.BeginEvent()
+	requireEventOK(t, err)
+	writeEventGOP(t, s, utc, 0)
+	requireEventOK(t, s.EndEvent("previous"))
+	id, err := s.BeginEvent()
+	requireEventOK(t, err)
+	for _, us := range []uint64{1_000_000, 2_000_000, 5_000_000} {
+		writeEventGOP(t, s, utc, us)
+	}
+	requireEventOK(t, s.EndEvent("selected"))
+	_, err = s.BeginEvent()
+	requireEventOK(t, err)
+	writeEventGOP(t, s, utc, 6_000_000)
+	requireEventOK(t, s.EndEvent("next"))
+	earlier, err := readIndex(s.dir, s.history[0].id)
+	requireEventOK(t, err)
+	requireEventOK(t, s.Close())
+
+	// 模拟校时后存入的文件在 UTC 排序中夹在同一事件的前两个段之间。
+	// 选段只查看此索引的时钟映射，无需打开该条与请求无关的媒体。
+	earlier.StartUTCUS += 1_250_000
+	earlier.EndUTCUS += 1_250_000
+	earlier.ID = fmt.Sprintf("rec-%020d-0000000000000001", earlier.StartUTCUS)
+	raw, err := json.Marshal(earlier)
+	requireEventOK(t, err)
+	requireEventOK(t, os.WriteFile(filepath.Join(path, earlier.ID+".idx"), raw, 0600))
+	old := fmt.Sprintf("rec-%020d-0000000000000002.idx", MinUTCUS)
+	requireEventOK(t, os.WriteFile(filepath.Join(path, old), []byte("unrelated bad index"), 0600))
+
+	ctx := t.Context()
+	catalog := new(Catalog)
+	cold := &playbackIndexCounter{directory: newTestDirectory(t, path), opened: make(map[string]int)}
+	at := time.UnixMicro(utc + 1_100_000).UTC()
+	r, err := catalog.openPlayback(ctx, cold, id, at, time.Time{})
+	requireEventOK(t, err)
+	if cold.opened[old] != 0 || catalog.paths != nil || len(r.members) != 3 {
+		t.Fatalf("cold event missed its verified member range: members=%d opened=%v", len(r.members), cold.opened)
+	}
+	for _, us := range []int64{1_000_000, 2_000_000, 5_000_000} {
+		f, err := r.Next(ctx)
+		requireEventOK(t, err)
+		if f.At.UnixMicro() != utc+us {
+			t.Fatalf("wrong event timeline after crossing: %s", f.At)
+		}
+		if us < 5_000_000 && f.Range.EndAt.UnixMicro() != utc+3_000_000 {
+			t.Fatalf("wrong continuous range across physical boundary: %+v", f.Range)
+		}
+	}
+	requireEventOK(t, r.Close())
+
+	// 两次拖动使用已校验的定位，仍分别打开对应的正式索引。
+	for _, us := range []int64{5_000_000, 1_000_000} {
+		at := time.UnixMicro(utc + us + 100_000).UTC()
+		r, err := catalog.openPlayback(ctx, noPlaybackEnumeration{newTestDirectory(t, path)}, id, at, time.Time{})
+		requireEventOK(t, err)
+		f, err := r.Next(ctx)
+		requireEventOK(t, err)
+		if f.At.UnixMicro() != utc+us {
+			t.Fatalf("seek did not return to requested segment IDR: %s", f.At)
+		}
+		requireEventOK(t, r.Close())
+	}
+}
+
+// TestColdEventFallsBackForUncertainClockOffset 证明邻段归属不确定时保留原完整扫描。
+// 已存在的历史索引即使不符合当前采集时钟不变量，仍按同一逻辑身份定位。
+func TestColdEventFallsBackForUncertainClockOffset(t *testing.T) {
+	path := t.TempDir()
+	s := eventStore(t, path, new(Catalog))
+	id, err := s.BeginEvent()
+	requireEventOK(t, err)
+	writeEventGOP(t, s, MinUTCUS, 0)
+	writeEventGOP(t, s, MinUTCUS, 1_000_000)
+	requireEventOK(t, s.EndEvent("stop"))
+	changed, err := readIndex(s.dir, s.history[1].id)
+	requireEventOK(t, err)
+	requireEventOK(t, s.Close())
+	changed.CaptureStartUS++
+	raw, err := json.Marshal(changed)
+	requireEventOK(t, err)
+	requireEventOK(t, os.WriteFile(filepath.Join(path, changed.ID+".idx"), raw, 0600))
+
+	c := new(Catalog)
+	r, err := c.openPlayback(t.Context(), newTestDirectory(t, path), id, time.UnixMicro(MinUTCUS), time.Time{})
+	requireEventOK(t, err)
+	defer r.Close()
+	if c.paths == nil || len(r.members) != 2 || r.Info().EndAt.UnixMicro() != MinUTCUS+2_000_000 {
+		t.Fatal("fallback lost a historical member")
+	}
+}

@@ -6,6 +6,8 @@ import (
 	"iter"
 	"maps"
 	"slices"
+
+	"github.com/cubeeAi/cubee-IPC/internal/media"
 )
 
 // eventIndexes 在目录写锁保护下遍历已冻结的成员。每次读一份索引，避免常驻整卡分片表。
@@ -27,7 +29,7 @@ func (s *Store) eventIndexes(ctx context.Context, parts []eventPart) iter.Seq2[I
 				index, err = readIndex(s.dir, p.id)
 			}
 			if err == nil && (!index.Complete || index.Mode != "events" || index.RecordingID != s.eventID ||
-				index.StartUTCUS != p.start || index.EndUTCUS != p.end || i > 0 && parts[i-1].end-p.start >= 1000) { // 回拨达到协议时间精度后不能用同一 UTC 轴解释两段。
+				index.StartUTCUS != p.start || index.EndUTCUS != p.end || index.VideoCodec != p.codec || i > 0 && parts[i-1].end-p.start >= 1000) { // 回拨达到协议时间精度后不能用同一 UTC 轴解释两段。
 				err = errors.New("inconsistent event recording segment")
 			}
 			if !yield(index, err) || err != nil { // 消费者停止时不再打开下一份索引。
@@ -127,6 +129,16 @@ func eventMarks(indexes iter.Seq2[Index, error]) iter.Seq2[detectionEvent, error
 // 读盘错误立即停止全部迭代器；仅消费前缀的调用方也会按 defer 释放协程。
 func (s *Store) eventPages(ctx context.Context, parts []eventPart) iter.Seq2[indexParams, error] {
 	return func(yield func(indexParams, error) bool) {
+		// 同一逻辑录像的本地来源只能含一种编码。缺省值保留给历史冻结报文。
+		var codec media.VideoCodec
+		for i, part := range parts {
+			if i == 0 {
+				codec = part.codec
+			} else if effectiveVideoCodec(codec) != effectiveVideoCodec(part.codec) {
+				yield(indexParams{}, errors.New("event contains mixed video codecs"))
+				return
+			}
+		}
 		indexes := s.eventIndexes(ctx, parts)                     // 两个视图复用相同的成员校验与恢复上下文。
 		nextRange, stopRanges := iter.Pull2(eventRanges(indexes)) // 范围迭代器最多暂存一个未结束的连续区间。
 		defer stopRanges()
@@ -160,7 +172,7 @@ func (s *Store) eventPages(ctx context.Context, parts []eventPart) iter.Seq2[ind
 				ranges = append(ranges, span)
 			}
 			if len(ranges) != 0 {
-				params.Media = []indexSource{{"local", "sd0", ranges}} // 一块本地卡在同包只占一个来源。
+				params.Media = []indexSource{{Source: "local", Storage: "sd0", VideoCodec: codec, Ranges: ranges}} // 一块本地卡在同包只占一个来源。
 			}
 			for range 32 { // 检测与区间各有独立的条目上限。
 				mark, err, ok := nextMark()

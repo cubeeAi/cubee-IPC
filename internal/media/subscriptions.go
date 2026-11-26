@@ -23,13 +23,21 @@ const (
 	Recorder
 )
 
-// 按 30 fps 为录像保留约 500 ms 的排队余量，消费时限独立校验。
-// 队列还独立限制载荷总量，遇到大 IDR 时不能按八个最大 AU 分配内存。
-const recorderQueueFrames = 16
+// 实板曾有 364 ms 的单次发送停顿。按 30 fps 给直播留约 800 ms 的突发余量。
+// 2 MiB 压缩载荷预算给 1440p 关键帧留空间，长时间积压仍从关键帧恢复。
+const viewerQueueFrames = 24
+const viewerQueueBytes = 2 * 1024 * 1024
+
+// 1440p 实板回填曾单次阻塞近两秒。按 30 fps 留四秒槽位，载荷仍受原 2 MiB 上限约束。
+const recorderQueueSeconds = 4
+
+// RecorderMaxQueueAge 限制 TF 回填预录和提交索引期间的排队时间。
+const RecorderMaxQueueAge = recorderQueueSeconds * time.Second
+const recorderQueueFrames = recorderQueueSeconds * 30
 const recorderQueueBytes = 2 * 1024 * 1024
 
-// frameSubscriber 的所有字段都在 Process.mu 内访问。
-// 每帧 512 KiB 上限由 readFrames 校验；直播一槽，录像同时约束帧数和载荷字节。
+// 主路的 frameSubscriber 在 Process.mu 内访问；副路则由唯一的 socket 读任务持有。
+// 每帧 512 KiB 上限由读取者校验。直播和录像各自限制驻留帧数及载荷字节。
 // 丢帧后丢弃增量帧，直到收到包含 SPS/PPS 的新 IDR。
 // 每个订阅独立恢复，慢录像不能清空直播队列。
 type frameSubscriber struct {
@@ -37,6 +45,8 @@ type frameSubscriber struct {
 	frames chan Frame
 	// waitingKey 为本角色的参考链状态，不与另一角色共享。
 	waitingKey bool
+	// disabled 只用于观看者切到副路时，停止为其排队主路 AU。
+	disabled bool
 	// 仅分发者在 mu 下保存溢出事实，交给录像消费者记录，避免在采集锁里写日志。
 	overflowAtUS     int64
 	overflowSequence uint64
@@ -118,6 +128,32 @@ func (p *Process) Acquire(ctx context.Context, consumer Consumer) (*Lease, error
 	return lease, nil
 }
 
+// SelectPrimaryVideo 为 Viewer 切换主路订阅。恢复时从新的关键帧开始。
+// 引用对象和当前所有者必须一致，释放后的旧观看不能操作新队列。
+// 锁顺序与 Acquire、Release 一致，先持引用管理锁再进入分发锁。
+func (l *Lease) SelectPrimaryVideo(enabled bool) {
+	p := l.process
+	p.ownership.Lock()
+	defer p.ownership.Unlock()
+	// 录像队列不会经过这条切档 API，也不主动申请历史视频转码。
+	if l.consumer != Viewer || p.owners[Viewer] != l {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	// 同一个锁内暂停取流和清空旧等待帧，防止回到主路后先交付挂起前的参考帧。
+	if subscriber := p.subscribers[Viewer]; subscriber != nil {
+		// 停用只作用于 Viewer 条目，主摄像头设备仍由工作中的 Lease 管理。
+		subscriber.disabled = !enabled
+		subscriber.waitingKey = true
+		drainFrames(subscriber.frames)
+		// 仅重新启用才需要主路 IDR。关闭不增加主录像 GOP 轮转。
+		if enabled {
+			p.RequestKeyframe()
+		}
+	}
+}
+
 // Release 摘除自己的订阅，仅最后一个使用者停止 C 采集进程。
 // 调用者提供独立清理预算，不能沿用已经取消的观看上下文。
 // 锁内比较引用身份，强制停止前的旧引用不影响新的同角色使用者。
@@ -175,8 +211,8 @@ func (p *Process) subscribe(consumer Consumer) (<-chan Frame, func(), error) {
 	}
 	// 固定容量限制延迟和保留内存，不能用无界切片缓存慢消费者。
 	// 初始等待 IDR，避免从依赖旧参考帧的增量帧开始。
-	// 录像队列同时受八帧和 2 MiB 限制；录像工作者仍拒绝超过 500 ms 的陈旧输入。
-	capacity := 1
+	// 播放与录像各自使用有界容量和压缩字节预算。
+	capacity := viewerQueueFrames
 	if consumer == Recorder {
 		capacity = recorderQueueFrames
 	}
@@ -199,13 +235,14 @@ func (p *Process) subscribe(consumer Consumer) (<-chan Frame, func(), error) {
 }
 
 // dispatchLocked 在持 mu 时逐个非阻塞分发完整 AU。
-// 直播排队最多 512 KiB、录像最多 2 MiB；相同 AU 共享只读载荷。
+// 直播和录像独立限制为最多 2 MiB；相同 AU 共享只读载荷。
 // 队列满时清除失去参考链的旧帧，合并请求新关键帧。
 // 当前帧本身是 IDR 时可直接作为恢复入口。
 // 本函数不调用磁盘、网络、用户回调或 SDK。
 func (p *Process) dispatchLocked(frame Frame, key bool) {
 	for consumer, subscriber := range p.subscribers {
-		if subscriber.waitingKey && !key {
+		// 不活动的主路订阅不会被慢消费判断触发，录像继续由自己的策略控制。
+		if subscriber.disabled || subscriber.waitingKey && !key {
 			continue
 		}
 		// 每位消费者只接收自己的诊断；实际 AU 载荷仍为共享的只读字节。
@@ -235,22 +272,22 @@ func (p *Process) dispatchLocked(frame Frame, key bool) {
 // offer 只在分发锁内调用。先核算当前队列的字节预算，再非阻塞地发送完整 AU。
 // 即便消费者在核算期间取帧，占用也只会减少；不需要消费者回调或额外 goroutine。
 func (s *frameSubscriber) offer(consumer Consumer, frame Frame) bool {
+	limit := viewerQueueBytes
 	if consumer == Recorder {
-		size := len(frame.Payload)
-		for _, queued := range s.recentBytes[:len(s.frames)] {
-			size += queued
-		}
-		if size > recorderQueueBytes {
-			return false
-		}
+		limit = recorderQueueBytes
+	}
+	size := len(frame.Payload)
+	for _, queued := range s.recentBytes[:len(s.frames)] {
+		size += queued
+	}
+	if size > limit {
+		return false
 	}
 	select {
 	case s.frames <- frame:
-		if consumer == Recorder {
-			// 只移动八个以内的整数。出队时无需拿分发锁，下面一帧按实时队深取长度前缀。
-			copy(s.recentBytes[1:], s.recentBytes[:recorderQueueFrames-1])
-			s.recentBytes[0] = len(frame.Payload)
-		}
+		// 只移动该角色的槽位长度表。出队无需拿分发锁，下一帧按实时队深核算。
+		copy(s.recentBytes[1:cap(s.frames)], s.recentBytes[:cap(s.frames)-1])
+		s.recentBytes[0] = len(frame.Payload)
 		return true
 	default:
 		return false
@@ -270,13 +307,14 @@ func (p *Process) closeSubscribersLocked() {
 }
 
 // drainFrames 在持有分发锁时清空固定容量队列，时间不随外部输入增长。
-// 接收者可以同时取走帧，但不能向只读通道补帧，因此不会无限等待。
-func drainFrames(frames chan Frame) {
+// 接收者可以同时取帧但不能补帧，返回值只统计本次实际移除的帧。
+func drainFrames(frames chan Frame) int {
 	for n := 0; n < cap(frames); n++ {
 		select {
 		case <-frames:
 		default:
-			return
+			return n
 		}
 	}
+	return cap(frames)
 }

@@ -13,7 +13,9 @@ enum cubee_frame_kind {
     CUBEE_FRAME_H264 = 1,
     CUBEE_FRAME_OPUS_UPLINK = 2,
     CUBEE_FRAME_OPUS_DOWNLINK = 3,
-    CUBEE_FRAME_REQUEST_KEYFRAME = 4
+    CUBEE_FRAME_REQUEST_KEYFRAME = 4,
+    // 在视频端点传 H.265；音频端点同值保留给本地控制。
+    CUBEE_FRAME_H265 = 5
 };
 
 // 头长、版本、关键帧标志和载荷预算是两端共同的协议边界。
@@ -32,7 +34,7 @@ enum {
 struct cubee_frame {
     // kind 必须是上述协议类型之一。
     uint8_t kind;
-    // flags 的关键帧位要求 H.264 含可恢复的 IDR 与 SPS/PPS。
+    // flags 的关键帧位要求完整 IDR 与对应编码的恢复参数集。
     uint16_t flags;
     // timestamp_us 使用采集端单调时钟，单位为微秒。
     uint64_t timestamp_us;

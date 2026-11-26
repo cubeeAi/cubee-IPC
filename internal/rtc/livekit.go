@@ -1,4 +1,4 @@
-// Package rtc 把完整的预编码 H.264 帧发布到 LiveKit。
+// Package rtc 把完整的预编码媒体帧发布到 LiveKit。
 // 信令与 RTP 封装由 SDK 负责，设备不自行签发房间 Token。
 // 会话音频由可选 Audio 配置接入可靠控制与真实本地执行器。
 package rtc
@@ -8,7 +8,6 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"github.com/cubeeAi/cubee-IPC/internal/audio"
 	"net/url"
 	"sync"
@@ -16,10 +15,8 @@ import (
 
 	"github.com/cubeeAi/cubee-IPC/internal/cubee"
 	"github.com/cubeeAi/cubee-IPC/internal/media"
-	"github.com/livekit/protocol/livekit"
 	lklog "github.com/livekit/protocol/logger"
 	lksdk "github.com/livekit/server-sdk-go/v2"
-	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 	sample "github.com/pion/webrtc/v4/pkg/media"
 )
@@ -45,20 +42,28 @@ type Options struct {
 	OnViewers func(int)
 	// OnDisconnected 在断开或重连开始时通知本次观看失效。
 	OnDisconnected func()
-	// H264Profile 来自真实 SPS，禁止用静态猜测替代。
-	H264Profile string
-	// VideoWidth/VideoHeight 来自采集首帧，用于轨道声明和后续尺寸核对。
-	VideoWidth, VideoHeight uint16
+	// OnLiveData 只接收当前会话观看者的定长控制包；回调必须立刻返回。
+	OnLiveData func(string, []byte)
+	// Video 来自实际恢复帧，用于声明 RTP 编码和轨道尺寸。
+	Video media.VideoFormat
 }
 
 // Client 拥有一次观看的认证入房、预编码发布与关闭。
 // Close 后实例不能重用，下一观看需要重新取得凭据。
-// PublishH264 的调用由观看后台串行执行。
+// PublishVideo 的调用由观看后台串行执行。
 type Client interface {
 	// Join 使用平台凭据并等待发布通道真正就绪。
 	Join(context.Context, cubee.SessionCredentials) error
-	// PublishH264 串行借用完整帧到调用返回。
-	PublishH264(context.Context, media.Frame) error
+	// PublishVideo 串行借用完整帧到调用返回。
+	PublishVideo(context.Context, media.Frame) error
+	// ReplaceVideo 用已验证的首个 IDR 切换当前视频轨；音频会话继续使用原房间。
+	ReplaceVideo(context.Context, media.Frame) error
+	// VideoSID 返回当前已经就绪的实际视频轨道 SID。
+	VideoSID() string
+	// LiveViewerPresent 复核排队期间观看者是否离房。
+	LiveViewerPresent(string) bool
+	// SendLiveData 向一个当前观看者定向发送可靠控制结果。
+	SendLiveData(context.Context, string, []byte) error
 	// PublishOpus 当前返回明确的未实现错误。
 	PublishOpus(context.Context, media.Frame) error
 	// Close 幂等断开房间并回收轨道。
@@ -80,6 +85,9 @@ type client struct {
 	mu         sync.Mutex
 	room       *lksdk.Room
 	track      *lksdk.LocalTrack
+	// 轨道 SID 和格式由 mu 保护，同一观看工作者串行替换和发布。
+	videoSID    string
+	videoFormat media.VideoFormat
 	// closed 保证关闭幂等，并阻止迟到的 Join 提交状态。
 	closed bool
 	// joined 在发布连接已连通且轨道绑定后才置真。
@@ -98,7 +106,7 @@ type client struct {
 // quietSDK 只执行一次 SDK 日志配置，避免库内部输出敏感凭据。
 var quietSDK sync.Once
 
-// New 校验实际 H.264 profile 并初始化随机 RTP 时钟起点。
+// New 校验实际视频格式并初始化随机 RTP 时钟起点。
 // profile 必须是六位小写十六进制 profile-level-id。
 // 创建对象不建立网络连接，不配置隐式平台服务。
 func New(options Options) (Client, error) {
@@ -111,24 +119,11 @@ func New(options Options) (Client, error) {
 	if options.OnRemoteOpus != nil {
 		return nil, ErrNotImplemented
 	}
-	// profile 必须来自有效 SPS。
-	// 不为空值猜测 Baseline 参数。
-	if len(options.H264Profile) != 6 {
-		return nil, errors.New("actual H264 profile-level-id is required")
+	if _, err := videoCapability(options.Video); err != nil {
+		return nil, err
 	}
-	// 十六进制字节文本供 SDP 使用。
-	// 拒绝非法字符，避免拼入非协议内容。
-	for _, c := range options.H264Profile {
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return nil, errors.New("invalid H264 profile-level-id")
-		}
-	}
-	// 旧调用未传尺寸时继续使用 720p，正常观看传入当前采集格式。
-	if options.VideoWidth == 0 && options.VideoHeight == 0 {
-		options.VideoWidth, options.VideoHeight = 1280, 720
-	}
-	if !media.SupportedCameraSize(options.VideoWidth, options.VideoHeight) {
-		return nil, errors.New("unsupported live H264 size")
+	if !media.SupportedLiveSize(options.Video.Width, options.Video.Height) {
+		return nil, errors.New("unsupported live video size")
 	}
 	// SDK 日志全进程只配置一次。
 	// 应用保留自己的受控阶段日志。
@@ -194,7 +189,7 @@ func (c *client) updateViewer(participant *lksdk.RemoteParticipant, present bool
 	}
 }
 
-// Join 使用平台短期 Token 完成一次认证入房与 H.264 发布。
+// Join 使用平台短期 Token 完成一次认证入房与视频发布。
 // 禁止自动订阅，限制重传缓冲，重连事件交给上层结束观看。
 // 入房后复核实际房间和本地身份，再创建并发布预编码轨道。
 // 只有 PeerConnection 已连接且轨道已绑定时才返回成功。
@@ -213,6 +208,7 @@ func (c *client) Join(ctx context.Context, credentials cubee.SessionCredentials)
 	callback.OnParticipantConnected = func(p *lksdk.RemoteParticipant) { c.updateViewer(p, true) }
 	callback.OnParticipantDisconnected = func(p *lksdk.RemoteParticipant) { c.notifyVoiceLeave(p.Identity()); c.updateViewer(p, false) }
 	c.installVoiceCallbacks(callback)
+	c.installLiveCallbacks(callback)
 	// 断开和重连开始都结束当前授权观看。
 	// 不自动跨连接延长旧会话。
 	failed := func() {
@@ -270,67 +266,21 @@ func (c *client) Join(ctx context.Context, credentials cubee.SessionCredentials)
 		c.Close()
 		return errors.New("LiveKit room or identity mismatch")
 	}
-	// 轨道使用实际 SPS 对应的 profile，RTP 时钟固定为 90 kHz。
-	// 只处理 PLI/FIR 为关键帧提示，不在 RTC 回调里操作摄像头。
-	track, err := lksdk.NewLocalSampleTrack(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: fmt.Sprintf("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=%s", c.options.H264Profile)}, lksdk.WithRTCPHandler(func(packet rtcp.Packet) {
-		switch packet.(type) {
-		// PLI 与 FIR 统一转为关键帧提示。
-		// 不在 RTCP 回调中直接访问 SDK 硬件。
-		case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
-			if c.options.OnKeyframeRequest != nil {
-				_ = c.options.OnKeyframeRequest()
-			}
-		}
-	}))
+	// 首次发布和后续切档都根据实际 SPS 与尺寸建立轨道。
+	format := c.options.Video
+	track, sid, err := c.publishVideoTrack(ctx, room, format)
 	if err != nil {
 		c.Close()
-		return errors.New("cannot construct encoded H264 track")
-	}
-	c.mu.Lock()
-	// 入房期间可能并发收到取消。
-	// 提交轨道前再次核对关闭状态。
-	if c.closed {
-		c.mu.Unlock()
-		track.Close()
-		room.Disconnect()
-		return ErrDisconnected
-	}
-	// 先登记轨道所有权，再执行发布。
-	// 发布失败由统一 Close 回收它。
-	c.track = track
-	c.mu.Unlock()
-	// 轨道声明固定真实输出尺寸。
-	// 不通过修改 SDP 声称另一套编码能力。
-	_, err = room.LocalParticipant.PublishTrack(track, &lksdk.TrackPublicationOptions{Name: "ipc-camera", Source: livekit.TrackSource_CAMERA, VideoWidth: int(c.options.VideoWidth), VideoHeight: int(c.options.VideoHeight)})
-	if err != nil {
-		c.Close()
-		return errors.New("H264 track publication failed")
-	}
-	// 发布 API 返回后仍需等传输连接和轨道绑定完成。
-	// 轮询受入房上下文约束，避免未就绪轨道被报告为成功。
-	ticker := time.NewTicker(25 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		// 信令成功之后还要确认媒体通路。
-		// PeerConnection 存在不代表已连通。
-		pc := room.LocalParticipant.GetPublisherPeerConnection()
-		if pc != nil && pc.ConnectionState() == webrtc.PeerConnectionStateConnected && track.IsBound() {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			c.Close()
-			return ctx.Err()
-		case <-ticker.C:
-		}
+		return err
 	}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
+		_ = track.Close()
 		return ErrDisconnected
 	}
-	// 就绪状态在锁内提交。
-	// PublishH264 此后才允许写样本。
+	c.track, c.videoSID = track, sid
+	c.videoFormat = format
 	c.joined = true
 	c.mu.Unlock()
 	// 补齐入房前已经存在的观看者。
@@ -355,19 +305,19 @@ func (c *client) Join(ctx context.Context, credentials cubee.SessionCredentials)
 	return nil
 }
 
-// PublishH264 校验完整 access unit 并保持采集时间顺序。
+// PublishVideo 校验完整 access unit 并保持采集时间顺序。
 // 首帧必须为携带恢复参数的 IDR，后续时间戳必须严格递增。
 // 微秒采集时间映射到 90 kHz RTP 时钟，不解码或重新编码。
 // 调用方须串行发布，载荷借用到 WriteSample 返回。
-func (c *client) PublishH264(ctx context.Context, frame media.Frame) error {
+func (c *client) PublishVideo(ctx context.Context, frame media.Frame) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	// 发布边界再次校验完整 access unit。
 	// 不接受任意 NAL 或 RTP 读取片段。
-	key, _, err := media.InspectH264(frame.Payload)
-	if err != nil || frame.Kind != media.H264 || frame.Width != c.options.VideoWidth || frame.Height != c.options.VideoHeight || frame.DurationUS == 0 {
-		return errors.New("invalid complete H264 sample")
+	key, profile, err := media.InspectVideo(frame)
+	if err != nil || frame.DurationUS == 0 || frame.TimestampUS == 0 {
+		return errors.New("invalid complete video sample")
 	}
 	c.mu.Lock()
 	// 逐帧核对连接和轨道可用性。
@@ -375,6 +325,12 @@ func (c *client) PublishH264(ctx context.Context, frame media.Frame) error {
 	if c.closed || !c.joined || c.track == nil || !c.track.IsBound() {
 		c.mu.Unlock()
 		return ErrDisconnected
+	}
+	format := c.videoFormat
+	if media.VideoCodecForKind(frame.Kind) != format.Codec || frame.Width != format.Width || frame.Height != format.Height ||
+		key && profile != format.Profile {
+		c.mu.Unlock()
+		return errors.New("video sample format does not match the published track")
 	}
 	pc := c.room.LocalParticipant.GetPublisherPeerConnection()
 	if pc == nil || pc.ConnectionState() != webrtc.PeerConnectionStateConnected {
@@ -386,7 +342,7 @@ func (c *client) PublishH264(ctx context.Context, frame media.Frame) error {
 	if c.firstPTS == 0 {
 		if !key {
 			c.mu.Unlock()
-			return errors.New("first H264 sample must be a recoverable IDR")
+			return errors.New("first video sample must be a recoverable IDR")
 		}
 		// 采集时钟起点仅在首个合格帧确定。
 		// 不使用平台时间或网络到达时间替代。
@@ -396,7 +352,7 @@ func (c *client) PublishH264(ctx context.Context, frame media.Frame) error {
 	// 异常时间不能压成合法 RTP 顺序。
 	if c.lastPTS != 0 && frame.TimestampUS <= c.lastPTS {
 		c.mu.Unlock()
-		return errors.New("non-monotonic H264 timestamp")
+		return errors.New("non-monotonic video timestamp")
 	}
 	// 先减去采集起点，再换算 RTP 时间，保留亚毫秒贡献。
 	// uint32 自然回绕符合 RTP 时间戳行为，不使用墙上时钟。
@@ -409,7 +365,7 @@ func (c *client) PublishH264(ctx context.Context, frame media.Frame) error {
 	// 写入时释放状态锁，避免网络与 SDK 调用阻塞关闭回调。
 	// 完成后重新检查关闭状态，成功才推进 lastPTS。
 	if err := track.WriteSample(sample.Sample{Data: frame.Payload, Duration: time.Duration(frame.DurationUS) * time.Microsecond, PacketTimestamp: timestamp}, nil); err != nil {
-		return errors.New("encoded H264 sample transmission failed")
+		return errors.New("encoded video sample transmission failed")
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -443,6 +399,7 @@ func (c *client) Close() error {
 	c.closed = true
 	c.joined = false
 	track := c.track
+	c.videoSID = ""
 	room := c.room
 	cancelVoice := c.voiceCancel
 	c.mu.Unlock()

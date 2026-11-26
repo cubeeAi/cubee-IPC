@@ -8,6 +8,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/cubeeAi/cubee-IPC/internal/media"
 	"github.com/cubeeAi/cubee-IPC/internal/recording"
 )
 
@@ -99,23 +100,46 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 		c.notify(ctx, workerEvent{op: o, ready: true})
 		return
 	}
+	var reads recording.PlaybackReadTimings
+	ctx = recording.WithPlaybackReadTimings(ctx, &reads)
 	prepare, cancelPrepare := context.WithDeadline(ctx, o.deadline)
 	defer cancelPrepare()
-	// 只记录已接纳请求的逻辑身份和最慢的准备阶段，避免写出原始请求或媒体内容。
+	// 每个动作只在准备完成或退出时记录一次，成功路径同样可对比首帧预算。
 	started := time.Now()
-	stage := "open_recording"
-	defer func() {
-		if stage == "" || result.err == nil {
-			return
-		}
+	stage, at := "open_recording", started
+	durations := make(map[string]time.Duration, 5)
+	advance := func(next string) {
+		now := time.Now()
+		durations[stage] += now.Sub(at)
+		stage, at = next, now
+	}
+	reported := false
+	codec := ""
+	report := func(success bool) {
+		reported = true
+		last := stage
+		advance("")
 		code := result.code
-		if errors.Is(prepare.Err(), context.DeadlineExceeded) || !time.Now().Before(o.deadline) {
+		if !success && (errors.Is(prepare.Err(), context.DeadlineExceeded) || !time.Now().Before(o.deadline)) {
 			code = "PREPARE_TIMEOUT"
 		}
-		if code != "" {
-			c.log().Warn("playback preparation failed", "generation", o.gen, "stage", stage,
-				"elapsed_ms", time.Since(started).Milliseconds(), "code", code,
-				"recording_id", o.target.id, "position_at", o.target.at, "audio", o.target.audio)
+		queueTime := time.Duration(0)
+		if !o.acceptedAt.IsZero() {
+			queueTime = started.Sub(o.acceptedAt)
+		}
+		c.log().Info("playback preparation timing", "req_id", o.req.ID, "generation", o.gen,
+			"type", diagnosticType(o.kind), "stage", last, "outcome", PreparationOutcome(ctx, code, success),
+			"code", code, "codec", codec, "audio", o.target.audio, "queue_ms", queueTime.Milliseconds(),
+			"elapsed_ms", time.Since(started).Milliseconds(), "open_ms", durations["open_recording"].Milliseconds(),
+			"directory_ms", reads.Directory.Milliseconds(), "lookup_ms", reads.Lookup.Milliseconds(),
+			"index_ms", reads.Index.Milliseconds(), "initialization_ms", reads.Initialization.Milliseconds(),
+			"first_gop_ms", reads.FirstGOP.Milliseconds(), "first_au_ms", durations["read_first_frame"].Milliseconds(),
+			"audio_prepare_ms", durations["decode_audio"].Milliseconds(), "publish_audio_ms", durations["publish_audio"].Milliseconds(),
+			"video_start_ms", durations["publish_video"].Milliseconds())
+	}
+	defer func() {
+		if !reported {
+			report(false)
 		}
 	}()
 	var err error
@@ -142,7 +166,7 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 		result.code, result.err = "NO_AUDIO_TRACK", errors.New("recording has no audio track")
 		return
 	}
-	stage = "read_first_frame"
+	advance("read_first_frame")
 	first, err := reader.Next(prepare)
 	if err != nil {
 		result.err, result.code = err, recording.PlaybackCode(err)
@@ -156,6 +180,7 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 		}
 		return
 	}
+	codec = string(media.VideoCodecForKind(first.Frame.Kind))
 	// 暂停定位也验证首个完整 AU，但返回前不持有文件或媒体轨道。
 	// 这样 resume 必须重新验证循环覆盖后的实际资源。
 	// play=false 是明确的暂停意图，不是等待客户端订阅后自动开播。
@@ -166,6 +191,7 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 			return
 		}
 		reader = nil
+		report(true)
 		c.notify(ctx, workerEvent{op: o, ready: true, info: info})
 		return
 	}
@@ -175,12 +201,12 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 	var audioSID string
 	if o.target.audio {
 		// 编码器的生命周期覆盖整个代次，准备期限仍约束发布；失去许可或拖动会取消两者。
-		stage = "decode_audio"
+		advance("decode_audio")
 		if err = audio.add(ctx, first.Audio); err != nil {
 			result.err, result.code = err, "MEDIA_CORRUPT"
 			return
 		}
-		stage = "publish_audio"
+		advance("publish_audio")
 		audioSID, err = c.options.Transport.StartAudio(prepare, o.gen)
 		if err != nil {
 			result.err, result.code = err, "INTERNAL_ERROR"
@@ -190,7 +216,7 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 			return
 		}
 	}
-	stage = "publish_video"
+	advance("publish_video")
 	sid, err := c.options.Transport.Start(prepare, o.gen, first.Frame)
 	if err != nil {
 		result.err, result.code = err, "PREPARE_TIMEOUT"
@@ -205,7 +231,7 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 		result.err = err
 		return
 	}
-	stage = ""
+	report(true)
 	c.notify(ctx, workerEvent{op: o, ready: true, info: info, sid: sid, audioSID: audioSID})
 	// 仅停止准备定时器，持续发送仍受当前操作和观看生命周期约束。
 	// 新暂停或拖动通过操作 cancel 收口，不复用已经结束的准备上下文。
@@ -214,17 +240,35 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 	// 设备实际发送进度与客户端最终呈现时间仍是两个事实。
 	elapsed := time.Duration(first.Frame.DurationUS) * time.Microsecond
 	origin := time.Now()
+	firstReadCount, firstReadTime := reads.GOPReads, reads.GOPTime
+	lastSent, lastSentWall := first.At, origin
+	var audioDecode, audioSend, frameReads, videoWrites time.Duration
+	var keyframeDrops int
+	// 只在退出时汇总持续播放数据，避免按帧记录日志挤占媒体线程。
+	defer func() {
+		c.log().Info("playback progress timing", "req_id", o.req.ID, "generation", o.gen, "codec", codec,
+			"audio", o.target.audio, "wall_ms", time.Since(origin).Milliseconds(),
+			"last_sent_ms", lastSentWall.Sub(origin).Milliseconds(), "position_advance_ms", lastSent.Sub(first.At).Milliseconds(),
+			"scheduled_media_ms", elapsed.Milliseconds(), "keyframe_drops", keyframeDrops,
+			"gop_reads", reads.GOPReads-firstReadCount, "gop_ms", (reads.GOPTime - firstReadTime).Milliseconds(),
+			"frame_read_ms", frameReads.Milliseconds(), "audio_decode_ms", audioDecode.Milliseconds(),
+			"audio_send_ms", audioSend.Milliseconds(), "video_write_ms", videoWrites.Milliseconds())
+	}()
 	if o.target.audio {
+		audioStarted := time.Now()
 		if err = audio.send(ctx, c.options.Transport, o.gen, first, origin, 0, info.EndAt); err != nil {
 			result.err, result.code = err, "INTERNAL_ERROR"
 			return
 		}
+		audioSend += time.Since(audioStarted)
 	}
 	previousEnd := first.At.Add(elapsed)
 	current := first.Range
 	c.notify(ctx, workerEvent{op: o, at: first.At, coverage: current})
 	for {
+		readStarted := time.Now()
 		frame, err := reader.Next(ctx)
+		frameReads += time.Since(readStarted) // 包含 GOP 读取与帧封装转换。
 		// EOF 是当前可用读取的自然结束，不与卡移除、损坏或取消混为一谈。
 		// 结束仍关闭媒体轨道，控制连接保持可用于下一次选片。
 		if errors.Is(err, io.EOF) {
@@ -283,7 +327,14 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 			}
 		}
 		frame.Frame.TimestampUS = uint64(elapsed/time.Microsecond) + 1
+		writeStarted := time.Now()
 		err = c.options.Transport.Write(ctx, o.gen, frame.Frame)
+		videoWrites += time.Since(writeStarted)
+		if err == nil {
+			lastSent, lastSentWall = frame.At, time.Now()
+		} else if errors.Is(err, ErrAwaitKeyframe) {
+			keyframeDrops++
+		}
 		// 丢包后的非 IDR 丢弃是受控恢复状态，不是媒体损坏。
 		// 其他写入失败立即收口，不无限重试网络或缓存整段录像。
 		if err != nil && !errors.Is(err, ErrAwaitKeyframe) {
@@ -293,14 +344,18 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 		// 丢包恢复等待期间仍推进媒体时钟，但不虚报被丢弃帧已发送。
 		duration := time.Duration(frame.Frame.DurationUS) * time.Microsecond
 		if o.target.audio {
+			audioStarted := time.Now()
 			if e := audio.add(ctx, frame.Audio); e != nil {
 				result.err, result.code = e, "MEDIA_CORRUPT"
 				return
 			}
+			audioDecode += time.Since(audioStarted)
+			sendStarted := time.Now()
 			if e := audio.send(ctx, c.options.Transport, o.gen, frame, origin, elapsed, info.EndAt); e != nil {
 				result.err, result.code = e, "INTERNAL_ERROR"
 				return
 			}
+			audioSend += time.Since(sendStarted) // 音频发送包含按 RTP 计划等待的时间。
 		}
 		elapsed += duration
 		previousEnd = frame.At.Add(duration)

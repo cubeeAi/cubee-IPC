@@ -18,7 +18,7 @@ type PlaybackSource struct {
 	catalog *Catalog                  // 多个观看共享的映射不包含媒体字节。
 }
 
-// NewPlaybackSource 创建独立读者；相同来源的多个请求共享上次完整扫描的所有身份。
+// NewPlaybackSource 创建独立读者；同一来源共享完整目录或最近一次校验过的录像寻址。
 func NewPlaybackSource(options storage.Options) *PlaybackSource {
 	return new(Catalog).PlaybackSource(options) // 独立调用不依赖设备录像服务已经启动。
 }
@@ -33,7 +33,11 @@ func (c *Catalog) PlaybackSource(options storage.Options) *PlaybackSource {
 // 打开目录可能在内核中等待，返回时重新检查准备上下文。
 // 若请求已取消，成功取得的句柄也由此处释放，读取器不会接管。
 func (s *PlaybackSource) Open(ctx context.Context, id string, at, end time.Time) (*PlaybackReader, error) {
+	started := time.Now()
 	dir, err := s.open() // 每次定位重新绑定挂载，缓存不能复活上一张卡。
+	if timings := playbackReadTimings(ctx); timings != nil {
+		timings.Directory = time.Since(started)
+	}
 	if ctx.Err() != nil {
 		if err == nil {
 			_ = dir.Close()

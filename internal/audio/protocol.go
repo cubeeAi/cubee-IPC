@@ -165,6 +165,52 @@ func number(raw json.RawMessage) (float64, bool) {
 	return value, err == nil && !math.IsNaN(value) && !math.IsInf(value, 0) && value > 0 && value <= 253402300799
 }
 
+// ControlEnvelope 是 IPC 实时控制请求的共同信封。载荷仍由各控制类型校验。
+// 信封用于同一个已由 SDK 授权的 IPC 房间。
+// Seq、TS 和 Expires 使用原 JSON 数字，避免默认浮点转换吞掉不合法的整数词法。
+// Payload 的业务字段由具体控制类型校验。
+type ControlEnvelope struct {
+	Schema  int             `json:"schemaVersion"`
+	Topic   string          `json:"topic"`
+	Type    string          `json:"type"`
+	ID      string          `json:"reqId"`
+	Session string          `json:"sessionId"`
+	Device  string          `json:"deviceId"`
+	Source  string          `json:"source"`
+	Target  string          `json:"target"`
+	Seq     json.RawMessage `json:"seq"`
+	TS      json.RawMessage `json:"ts"`
+	Expires json.RawMessage `json:"expiresAt"`
+	Payload json.RawMessage `json:"payload"`
+}
+
+// DecodeControlEnvelope 校验共同信封和 UTF-8 JSON 边界，调用方仍需核对 SDK 发送者与当前会话。
+func DecodeControlEnvelope(packet []byte) (ControlEnvelope, bool) {
+	// 限制先于正文反序列化，可独立被多个 IPC 控制入口复用。
+	var wire ControlEnvelope
+	if len(packet) == 0 || len(packet) > MaxPacket || !utf8.Valid(packet) || !uniqueJSON(packet) {
+		return wire, false
+	}
+	// 主题和方向必须与 IPC 一致，服务端或其他房间的 AI 信封不能走此入口。
+	if json.Unmarshal(packet, &wire) != nil || wire.Schema != 1 || wire.Topic != Topic ||
+		wire.Source != "viewer" || wire.Target != "device" || len(wire.ID) < 1 || len(wire.ID) > 39 {
+		return wire, false
+	}
+	return wire, true
+}
+
+// RequestTiming 只接受安全整数 seq 和五秒的 Unix 秒有效期；当前时间由执行者检查。
+func (wire ControlEnvelope) RequestTiming() (uint64, float64, float64, bool) {
+	// JavaScript 安全整数水位与 RTC 回放一致。
+	// 调用方仍负责处理真实场景中的时钟同步和重试缓存。
+	sequence, err := strconv.ParseUint(string(wire.Seq), 10, 64)
+	timestamp, tsOK := number(wire.TS)
+	expires, expOK := number(wire.Expires)
+	valid := err == nil && sequence > 0 && sequence <= MaxSequence && tsOK && expOK &&
+		math.Abs(expires-timestamp-5) <= 0.000001
+	return sequence, timestamp, expires, valid
+}
+
 // Parse 检查 SDK topic、会话、来源及参数，返回可安全关联的错误码。
 // 返回 nil 时直接丢弃，不向可疑来源发送 ACK，也不接触执行器。
 // 未知可选字段忽略；过期不在此处判断，以允许重复请求回缓存结果。
@@ -178,24 +224,13 @@ func number(raw json.RawMessage) (float64, bool) {
 // 当前实现不接受 AI session.end 类型。
 // 未来可选字段不会改变已知动作语义。
 func Parse(topic string, packet []byte, sender, session, device string) (*Request, string) {
-	if topic != Topic || len(packet) == 0 || len(packet) > MaxPacket || !utf8.Valid(packet) || !ValidViewer(sender, session) || !uniqueJSON(packet) {
+	if topic != Topic || !ValidViewer(sender, session) {
 		return nil, ""
 	}
-	var wire struct {
-		Schema  int             `json:"schemaVersion"`
-		Topic   string          `json:"topic"`
-		Type    string          `json:"type"`
-		ID      string          `json:"reqId"`
-		Session string          `json:"sessionId"`
-		Device  string          `json:"deviceId"`
-		Source  string          `json:"source"`
-		Target  string          `json:"target"`
-		Seq     json.RawMessage `json:"seq"`
-		TS      json.RawMessage `json:"ts"`
-		Expires json.RawMessage `json:"expiresAt"`
-		Payload json.RawMessage `json:"payload"`
-	}
-	if json.Unmarshal(packet, &wire) != nil || wire.Schema != 1 || wire.Topic != Topic || wire.Source != "viewer" || wire.Target != "device" || len(wire.ID) < 1 || len(wire.ID) > 39 {
+	// 此处已验证实际 SDK sender 属于会话。
+	// 共用信封验证避免音频和画质协议采用不同的入参边界。
+	wire, ok := DecodeControlEnvelope(packet)
+	if !ok {
 		return nil, ""
 	}
 	// 到这里已经能安全关联请求身份。
@@ -208,22 +243,15 @@ func Parse(topic string, packet []byte, sender, session, device string) (*Reques
 	if wire.Session != session || wire.Device != device {
 		return request, "SESSION_MISMATCH"
 	}
-	// 序号必须是十进制整数词法。
-	// 不接受指数或浮点文本来近似整数。
-	// 零不具备有效请求序号身份。
-	// 安全整数上界与 JavaScript 客户端一致。
-	sequence, err := strconv.ParseUint(string(wire.Seq), 10, 64)
-	if err != nil || sequence == 0 || sequence > MaxSequence {
+	sequence, timestamp, expires, valid := wire.RequestTiming()
+	if !valid {
+		// 参数错误回执保留可解析的序号，与正常音频请求共用序号水位。
+		if sequence <= MaxSequence {
+			request.Sequence = sequence
+		}
 		return request, "BAD_PAYLOAD"
 	}
-	request.Sequence = sequence
-	timestamp, tsOK := number(wire.TS)
-	expires, expOK := number(wire.Expires)
-	// 固定五秒请求窗口；保留秒级小数，不把毫秒值误当合法时间。
-	if !tsOK || !expOK || math.Abs(expires-timestamp-5) > 0.000001 {
-		return request, "BAD_PAYLOAD"
-	}
-	request.Timestamp, request.Expires = timestamp, expires
+	request.Sequence, request.Timestamp, request.Expires = sequence, timestamp, expires
 	// payload 必须是对象，null 不表示空对象。
 	// 布尔属性不能通过字符串或数字转换。
 	// 未知可选字段只作兼容保留。
@@ -270,9 +298,9 @@ func Parse(topic string, packet []byte, sender, session, device string) (*Reques
 	return request, ""
 }
 
-// response 是设备 ACK/状态的完整信封；事实消息省略请求身份与有效期。
+// ControlResponse 是设备 ACK/状态的完整信封；事实消息省略请求身份与有效期。
 // Source/Target 固定方向，Seq 由控制器在会话内单调分配。
-type response struct {
+type ControlResponse struct {
 	Schema    int     `json:"schemaVersion"`
 	Topic     string  `json:"topic"`
 	Type      string  `json:"type"`

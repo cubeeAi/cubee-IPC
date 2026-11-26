@@ -779,7 +779,12 @@ func (t *detectionTimeline) run(ctx context.Context, p detectionDevice, s *detec
 			t.failures++
 			t.mu.Unlock()
 			if ctx.Err() == nil {
-				slog.Warn("recording detector unavailable", "error", err)
+				var executor *media.AudioError
+				if errors.As(err, &executor) {
+					slog.Warn("recording detector unavailable", "error", err, "device_code", executor.Code)
+				} else {
+					slog.Warn("recording detector unavailable", "error", err)
+				}
 			}
 			retry = time.After(5 * time.Second)
 		}

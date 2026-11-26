@@ -7,7 +7,7 @@
 // 客户端需要将文件已回收作为正常失效处理，不能缓存永久有效的路径。
 // 未来实际媒体读取应有有界读取保护和期限，目前只提供元数据查询。
 // 本地 CLI 未开放远程端口，正式回放协议仍需平台鉴权和资源合同。
-// 已提交前缀可在全时写入时查询，不要求一分钟文件全部关闭才出现。
+// 录制过程中可查询已经提交的媒体前缀，覆盖随正式索引更新。
 // 底层 mount ID 在每次打开前核对，插卡代际变化必须重新建立目录对象。
 package recording
 
@@ -15,7 +15,8 @@ import (
 	"context"
 	"errors"
 	"os"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/cubeeAi/cubee-IPC/internal/storage"
@@ -75,91 +76,123 @@ func Query(ctx context.Context, options storage.Options, from, to int64, limit i
 	return query(ctx, dir, from, to, limit, after)
 }
 
-// query 的文件系统替身仅用于测试；公开 Query 始终验证真实挂载。
-// 保存最多 limit+1 条结果，扫描数量上限避免失控目录长期占用资源。
+// query 先用文件名排除时间窗外的索引，再按游标顺序检查本页及一条后续记录。
+// 每页单独取当前目录的候选名称，循环回收与新提交仍可发生在两页之间。
+// 所有返回条目都经过正式索引和已提交媒体长度校验，活动片段仍按已提交前缀查询。
 func query(ctx context.Context, dir directory, from, to int64, limit int, after string) (Page, error) {
-	// 查询返回的是提交事实，不是摄像头许可或播放器授权。
-	// 初始化为空数组以区分正常无录像与读取失败；错误必须单独返回。
-	page := Page{Clips: make([]Clip, 0)}
+	page := Page{Clips: make([]Clip, 0)} // 空结果仍编码为数组，保持 CLI JSON 约定。
 	if err := ctx.Err(); err != nil {
 		return page, err
 	}
-	// 范围为 UTC 微秒左闭右开，游标只接受本应用稳定标识。
-	// limit 同时限制结果对象和每次返回体，不允许零表示无限。
+	// 范围为 UTC 微秒左闭右开；游标仍使用稳定的物理文件 ID。
 	if from < MinUTCUS || to > MaxUTCUS || to <= from || limit < 1 || limit > 128 || after != "" && !recordID.MatchString(after) {
 		return page, errors.New("invalid recording query interval, limit or cursor")
 	}
-	// 目录由固定批次遍历；可取消点在每条目录项，避免无界 CPU 扫描。
-	// 介质内核 I/O 本身仍可能阻塞，context 不能强行终止内核文件系统调用。
-	// 扫描上限独立于配置，损坏或异常目录不能无限占用查询资源。
-	scanned := 0
+	ids, err := queryCandidateIDs(ctx, dir, from, to, after) // 目录流在打开单个索引前已释放。
+	if err != nil {
+		return page, err
+	}
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return page, err
+		}
+		index, err := readQueryIndex(dir, id, from, to)
+		if err != nil {
+			return page, err
+		}
+		if len(index.Fragments) == 0 { // 已消失、尚未有 GOP 或实际范围无交集的候选都不可入页。
+			continue
+		}
+		visible, err := checkQueryMedia(dir, index)
+		if err != nil {
+			return page, err
+		}
+		if !visible {
+			continue
+		}
+		// 只有确认多一条可用录像才发布游标；下一页严格从当前页最后一条之后开始。
+		if len(page.Clips) == limit {
+			page.NextCursor = page.Clips[len(page.Clips)-1].ID
+			break
+		}
+		page.Clips = append(page.Clips, Clip{ID: id, Mode: index.Mode, StartUTCUS: index.StartUTCUS, EndUTCUS: index.EndUTCUS, Bytes: index.Bytes, Complete: index.Complete})
+	}
+	return page, nil
+}
+
+// queryCandidateIDs 枚举有界的正式索引名称；目录在并发改名时可能重复给出同一物理 ID。
+// 文件名起点仅用于排除不可能相交的文件。Index.Validate 会复核起点和实际时长。
+// 列名与正式索引读取分开，排序只保留候选字符串，不持有解码后的索引。
+func queryCandidateIDs(ctx context.Context, dir directory, from, to int64, after string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var ids []string                      // 候选数量上限同时约束排序所需的内存。
+	scanned := 0                          // 预算沿用游标之后的受管索引总数，时间过滤只缩小候选集合。
+	earliest := from - MaxIndexDurationUS // 恰好在 from 结束的段与左闭右开窗口无交集。
 	err := dir.Names(func(name string) error {
+		// 每个目录项都可响应超时，已经阻塞在内核中的读取仍由系统调用返回。
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// 只有正式 .idx 是提交入口，.idx.tmp 和 .deleting 均不可见。
-		// 正在循环删除的录像先退出查询集合，避免继续生成悬空条目。
-		if !strings.HasSuffix(name, ".idx") {
-			return nil
-		}
-		id := strings.TrimSuffix(name, ".idx")
-		if !recordID.MatchString(id) || id <= after {
+		// 扫描范围与目录自然顺序无关，必须排除已经由游标覆盖的物理 ID。
+		id, ok := strings.CutSuffix(name, ".idx") // 临时提交和墓碑有各自的事务所有者。
+		if !ok || id <= after || !recordID.MatchString(id) {
 			return nil
 		}
 		scanned++
-		if scanned > 16400 {
+		if scanned > 16384+16 { // 允许合法历史上限及有限的过渡文件。
 			return errors.New("recording query scan budget exhausted")
 		}
-		// 并发删除可能发生在列名之后，ENOENT 视为该条已经退出覆盖。
-		// 其他解析、权限和损坏错误必须报告，不能伪装成正常空结果。
-		index, err := readIndex(dir, id)
-		// 与循环删除竞争时可跳过刚刚消失的索引，其他错误明确报告。
-		if os.IsNotExist(err) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if index.EndUTCUS <= from || index.StartUTCUS >= to || len(index.Fragments) == 0 {
-			return nil
-		}
-		file, err := openIndexedMedia(dir, index)
-		if os.IsNotExist(err) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		// 活动 partial 可以比索引长，但不能比已提交前缀短。
-		// 本查询只检查存在性和长度；分片摘要在恢复及后续实际读取时使用。
-		// 返回偏移不是允许客户端越过已提交边界的授权。
-		stat, err := file.Stat()
-		file.Close()
-		if err != nil {
-			return err
-		}
-		if stat.Size() < int64(index.Bytes) {
-			return errors.New("indexed media shorter than committed range")
-		}
-		// 目录读取顺序不稳定，保留最早的 limit+1 条候选再排序。
-		// 多出的一个条目仅用于判断还有下一页，不把整个卡目录常驻内存。
-		page.Clips = append(page.Clips, Clip{ID: id, Mode: index.Mode, StartUTCUS: index.StartUTCUS, EndUTCUS: index.EndUTCUS, Bytes: index.Bytes, Complete: index.Complete})
-		sort.Slice(page.Clips, func(i, j int) bool { return page.Clips[i].ID < page.Clips[j].ID })
-		if len(page.Clips) > limit+1 {
-			page.Clips = page.Clips[:limit+1]
+		// 物理 ID 的定宽起点和下方 ID 排序共用同一个时间坐标。
+		start, err := strconv.ParseInt(id[4:24], 10, 64) // 超出 int64 的正时间戳无法与合法 UTC 窗口相交。
+		if err == nil && start > earliest && start < to {
+			ids = append(ids, id)
 		}
 		return nil
 	})
 	if err != nil {
-		return page, err
+		return nil, err
 	}
-	// 游标取当前页最后一条 ID，下一次采用严格大于比较。
-	// 循环删除旧文件不会导致后续页重新返回已经交付过的 ID。
-	if len(page.Clips) > limit {
-		page.Clips = page.Clips[:limit]
-		page.NextCursor = page.Clips[len(page.Clips)-1].ID
+	slices.Sort(ids)                // 同微秒起点按随机后缀排序，沿用原游标顺序。
+	return slices.Compact(ids), nil // 索引原子替换期间同一物理名也只进入本页一次。
+}
+
+// readQueryIndex 读取并核对候选的真实提交范围；空索引表示本次查询无需继续检查媒体。
+// 完整解析仍验证业务版本、物理身份和分片边界，损坏的候选必须报告读取错误。
+func readQueryIndex(dir directory, id string, from, to int64) (Index, error) {
+	index, err := readIndex(dir, id)
+	if errors.Is(err, os.ErrNotExist) { // 列名后被循环回收视为已退出覆盖，包含生产目录包装的 ENOENT。
+		return Index{}, nil
 	}
-	return page, nil
+	if err != nil {
+		return Index{}, err
+	}
+	// 较短或尚未完成的物理段可能远早于文件名预筛使用的时长上限。
+	if index.EndUTCUS <= from || index.StartUTCUS >= to || len(index.Fragments) == 0 {
+		return Index{}, nil
+	}
+	return index, nil
+}
+
+// checkQueryMedia 核对正式 MP4 或活动 partial 仍存在且大小覆盖已提交边界。
+// 较长的活动文件只暴露索引承诺的前缀，分片摘要由媒体读取和恢复流程验证。
+func checkQueryMedia(dir directory, index Index) (bool, error) {
+	file, err := openIndexedMedia(dir, index)
+	if errors.Is(err, os.ErrNotExist) { // 循环回收可在读取索引后移除媒体。
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	stat, err := file.Stat() // 通过已打开的文件句柄检查长度，避免按名字复核另一份媒体。
+	if err = errors.Join(err, file.Close()); err != nil {
+		return false, err
+	}
+	if stat.Size() < int64(index.Bytes) {
+		return false, errors.New("indexed media shorter than committed range")
+	}
+	return true, nil
 }
 
 // openIndexedMedia 兼容文件发布与索引提交之间的短暂名称切换。
@@ -187,46 +220,46 @@ func Locate(ctx context.Context, options storage.Options, target int64) (Locatio
 	return locate(ctx, dir, target)
 }
 
-// locate 按合法单文件的最大覆盖窗口分页查询候选索引。
-// 窗口包含最大十五分钟目标及 GOP 对齐余量，与索引时长校验共用上限。
+// locate 枚举一次可能覆盖目标的物理段，并按原分页顺序选择首个匹配的已提交 GOP。
+// 只核对实际命中分片的媒体，文件外边界内的采集缺口仍返回无覆盖。
+// 重叠的 UTC 区间按物理 ID 顺序逐段查找，允许同刻校时或跨模式切换留下的历史。
 func locate(ctx context.Context, dir directory, target int64) (Location, error) {
 	if target < MinUTCUS || target >= MaxUTCUS {
 		return Location{}, errors.New("recording seek time outside supported range")
 	}
-	from := target - MaxIndexDurationUS
-	if from < MinUTCUS {
-		from = MinUTCUS
+	// 微秒精度下，查询一个单位的半开区间即验证单个目标时刻。
+	ids, err := queryCandidateIDs(ctx, dir, target, target+1, "")
+	if err != nil {
+		return Location{}, err
 	}
-	// 一次查询最多 128 条，但短片或校时重叠可能产生更多候选。
-	// 分页上限覆盖整个合法目录预算，不能只查第一页便错误声称没有录像。
-	// 每页仍使用相同范围，稳定游标确保候选向前推进。
-	cursor := ""
-	for pageNumber := 0; pageNumber < 130; pageNumber++ {
-		page, err := query(ctx, dir, from, target+1, 128, cursor)
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return Location{}, err
+		}
+		index, err := readQueryIndex(dir, id, target, target+1)
 		if err != nil {
 			return Location{}, err
 		}
-		for _, clip := range page.Clips {
-			if target < clip.StartUTCUS || target >= clip.EndUTCUS {
-				continue
-			}
-			index, err := readIndex(dir, clip.ID)
-			if err != nil {
-				return Location{}, err
-			}
-			// 文件起止是外边界，真正命中必须落在某个已提交分片范围内。
-			// 间隔缺口明确报错，不把目标静默移到后一段录像。
-			relative := uint64(target - index.StartUTCUS)
-			for _, part := range index.Fragments {
-				if relative >= part.StartUS && relative < part.EndUS {
-					return Location{ID: clip.ID, InitBytes: index.InitBytes, TargetUTCUS: target, PartUTCUS: index.StartUTCUS + int64(part.StartUS), Fragment: part}, nil
-				}
-			}
+		if len(index.Fragments) == 0 {
+			continue
 		}
-		if page.NextCursor == "" {
-			break
+		// 分片有序，同一时刻若落进多个分片，沿用首个命中的 IDR。
+		relative := uint64(target - index.StartUTCUS) // 时间交集检查已保证相减非负。
+		number := slices.IndexFunc(index.Fragments, func(part Fragment) bool {
+			return relative >= part.StartUS && relative < part.EndUS
+		})
+		if number < 0 {
+			continue // 目标在 GOP 缺口时继续检查其它可能同刻录制的段。
 		}
-		cursor = page.NextCursor
+		// 复用已解码索引校验媒体大小与已提交字节，避免同段解析两次。
+		visible, err := checkQueryMedia(dir, index)
+		if err != nil {
+			return Location{}, err
+		}
+		if visible {
+			part := index.Fragments[number] // 输出带回真实 IDR 起点，保留调用者原始微秒目标。
+			return Location{ID: id, InitBytes: index.InitBytes, TargetUTCUS: target, PartUTCUS: index.StartUTCUS + int64(part.StartUS), Fragment: part}, nil
+		}
 	}
 	return Location{}, errors.New("no committed recording covers the requested time")
 }

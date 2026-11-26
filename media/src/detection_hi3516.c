@@ -153,7 +153,9 @@ static int cubee_model_open(struct cubee_detector *s)
     svp_acl_mdl_io_dims dims = {0};
     uint32_t cpu_tasks = 0; // 此实现没有 AI CPU 调度线程，存在这类任务的模型应被拒绝。
     struct stat sb; // 通过已打开的句柄核对文件类型和大小。
-    if (cubee_mmz_kib() < 24 * 1024 || cubee_available_kib() < 18 * 1024) // 预留录像工作空间，两种内存都达到门槛才进入装载。
+    // 1440p30 H.265 并行采音时，实板 AI/AO DMA 和帧缓冲共占 44 KiB。
+    // 首次装载留出 64 KiB 并发音频额度；装载后仍必须达到原有的 8 MiB MMZ 余量。
+    if (cubee_mmz_kib() < 24 * 1024 - 64 || cubee_available_kib() < 18 * 1024)
         return -ENOMEM;
     // 路径只来自设备安装位置；私有控制包不接收模型名、下载地址或文件内容。
     FILE *f = fopen(CUBEE_DETECT_MODEL, "rb"); // 文件仅在把模型读入 ACL 内存时保持打开。

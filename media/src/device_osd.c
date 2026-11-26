@@ -31,6 +31,9 @@ struct cubee_osd_state {
     // created 在 create 成功后置位，attached 在 attach 成功后置位。
     // 解绑失败不能清除 attached，否则下一轮会丢失清理责任。
     int created[2], attached[2];
+    // 主路与副路使用各自的 VENC 目标与固定句柄，不共享 Region 所有权。
+    // 实例的通道在分配时冻结，后续每秒刷新使用同一组固定 Region 句柄。
+    unsigned channel;
     // CLUT4 两像素一字节，8064 字节自有时间画布不会随输入增大。
     unsigned char clock[CUBEE_CLOCK_WIDTH * CUBEE_CLOCK_HEIGHT / 2];
 };
@@ -141,11 +144,12 @@ static int cubee_clock_draw(struct cubee_osd_state *s, const unsigned char *text
 // SDK 失败保留标志以便回滚/退出重试，不把失败隐藏成已关闭。
 static int cubee_region_hide(struct cubee_osd_state *s, unsigned id)
 {
-    // 绑定目标恒定为本媒体实例 VENC0，不接受请求提供通道号。
+    // 通道来自内部媒体编排，请求只提供时间及显示模式。
     // 尚未创建的 Region 可以幂等隐藏，不发出错误的外部 destroy。
-    ot_mpp_chn channel = {OT_ID_VENC, 0, 0};
+    ot_mpp_chn channel = {OT_ID_VENC, 0, (td_s32)s->channel};
     if (s->attached[id]) {
-        if (ss_mpi_rgn_detach_from_chn(id, &channel) != TD_SUCCESS) {
+        // 主路用 0/1，副路 VENC2 用 2/3，解绑只操作本状态实际创建的层。
+        if (ss_mpi_rgn_detach_from_chn(id + s->channel, &channel) != TD_SUCCESS) {
             return -EIO;
         }
         // 只有 SDK 明确成功才撤销绑定事实，失败保留给下次清理重试。
@@ -153,7 +157,7 @@ static int cubee_region_hide(struct cubee_osd_state *s, unsigned id)
         s->attached[id] = 0;
     }
     if (s->created[id]) {
-        if (ss_mpi_rgn_destroy(id) != TD_SUCCESS) {
+        if (ss_mpi_rgn_destroy(id + s->channel) != TD_SUCCESS) {
             return -EIO;
         }
         s->created[id] = 0;
@@ -180,7 +184,7 @@ static int cubee_region_show(struct cubee_osd_state *s, unsigned id)
         // 调色板恰有十六项，包含透明索引与白/黑/青/蓝边缘级别。
         // 只复制公开颜色数值，不按生成器结构布局直接传递内存。
         memcpy(attr.attr.overlay.clut, cubee_osd_palette, sizeof(cubee_osd_palette));
-        if (ss_mpi_rgn_create(id, &attr) != TD_SUCCESS) {
+        if (ss_mpi_rgn_create(id + s->channel, &attr) != TD_SUCCESS) {
             return -EIO;
         }
         // 创建成功后立即登记所有权，后续上传或绑定失败也不会失去清理入口。
@@ -199,12 +203,12 @@ static int cubee_region_show(struct cubee_osd_state *s, unsigned id)
         // 静态数组和 clock 的寿命都覆盖同步 API 调用，不留栈上临时像素。
         // SDK 接口的 void 指针不代表可转移所有权，外层不会 free 静态数组。
         bitmap.data = id ? (void *)cubee_osd_logo : s->clock;
-        if (ss_mpi_rgn_set_bmp(id, &bitmap) != TD_SUCCESS) {
+        if (ss_mpi_rgn_set_bmp(id + s->channel, &bitmap) != TD_SUCCESS) {
             return -EIO;
         }
     }
     if (!s->attached[id]) {
-        ot_mpp_chn channel = {OT_ID_VENC, 0, 0};
+        ot_mpp_chn channel = {OT_ID_VENC, 0, (td_s32)s->channel};
         ot_rgn_chn_attr attr = {0};
         attr.is_show = TD_TRUE;
         attr.type = OT_RGN_OVERLAY;
@@ -214,7 +218,8 @@ static int cubee_region_show(struct cubee_osd_state *s, unsigned id)
         attr.attr.overlay_chn.point.y = 20;
         if (id) {
             ot_venc_chn_attr video = {0};
-            if (ss_mpi_venc_get_chn_attr(0, &video) != TD_SUCCESS ||
+            // 实际编码通道决定右下品牌的位置，缩小画面时从新的边缘重新计算。
+            if (ss_mpi_venc_get_chn_attr(s->channel, &video) != TD_SUCCESS ||
                 video.venc_attr.pic_width < width + 36 || video.venc_attr.pic_height < height + 18) {
                 return -EIO;
             }
@@ -224,7 +229,7 @@ static int cubee_region_show(struct cubee_osd_state *s, unsigned id)
         attr.attr.overlay_chn.layer = id;
         attr.attr.overlay_chn.bg_alpha = 255;
         attr.attr.overlay_chn.fg_alpha = 255;
-        if (ss_mpi_rgn_attach_to_chn(id, &channel, &attr) != TD_SUCCESS) {
+        if (ss_mpi_rgn_attach_to_chn(id + s->channel, &channel, &attr) != TD_SUCCESS) {
             return -EIO;
         }
         s->attached[id] = 1;
@@ -232,10 +237,11 @@ static int cubee_region_show(struct cubee_osd_state *s, unsigned id)
     return 0;
 }
 
-// cubee_osd_apply 保留 CLOCK 的旧时间/清除语义，新增操作不重用旧载荷。
+// cubee_osd_apply_channel 保留 CLOCK 的旧时间/清除语义，新增操作不重用旧载荷。
 // off 不创建任何新对象，并尝试清理两层，不能只清掉时间留下品牌。
 // 两层非原子 SDK 调用的局部失败必须上报，旧配置由 Go 事务恢复。
-int cubee_osd_apply(void **state, unsigned operation, const unsigned char *input, size_t length)
+int cubee_osd_apply_channel(void **state, unsigned channel, unsigned operation,
+                            const unsigned char *input, size_t length)
 {
     if (!state || (length && !input)) {
         return -EINVAL;
@@ -277,6 +283,8 @@ int cubee_osd_apply(void **state, unsigned operation, const unsigned char *input
         }
         // 分配完成立即交给外层持有，后续局部失败仍由原后端退出回收。
         // 不给每秒更新创建新状态或累积 SDK Region。
+        // 调用者在第一次应用时绑定这个对象，此后只能传相同通道。
+        s->channel = channel;
         *state = s;
     }
     // 仅时间模式先撤下旧品牌，切换失败时旧模式可通过同一入口重放。
@@ -294,6 +302,13 @@ int cubee_osd_apply(void **state, unsigned operation, const unsigned char *input
     return result;
 }
 
+// cubee_osd_apply 保留主路调用入口，直播副路经独立状态调用同一渲染器。
+int cubee_osd_apply(void **state, unsigned operation, const unsigned char *input, size_t length)
+{
+    // 原属性接口始终使用主路，测试与旧调用者无需传额外通道参数。
+    return cubee_osd_apply_channel(state, 0, operation, input, length);
+}
+
 // cubee_osd_release 在控制线程退出后清理自己创建的两个 Region。
 // 一个句柄失败不跳过另一个，最终 SYS 退出仍属于后端外层责任。
 void cubee_osd_release(void *opaque)
@@ -305,6 +320,7 @@ void cubee_osd_release(void *opaque)
     // 后创建的品牌先退出，再处理时间，符合通常逆序释放规则。
     // 外层只会在控制线程 join 后调用，因此不会与秒级绘制并发释放。
     for (unsigned i = 2; i > 0; i--) {
+        // 按同一个实例的编码通道释放，其他视频的相同层位仍能保留。
         int result = cubee_region_hide(s, i - 1);
         if (result) {
             fprintf(stderr, "OSD region %u cleanup failed (%d)\n", i - 1, result);

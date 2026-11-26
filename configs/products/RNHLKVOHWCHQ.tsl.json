@@ -958,23 +958,31 @@
           "description": "平台为本次授权观看分配的会话标识，绑定当前观看者与设备。"
         },
         {
-          "name": "码流类型",
+          "name": "客户端视频接收编码",
           "specs": {
-            "enumItems": [
-              {
-                "label": "子码流",
-                "value": "sub"
-              },
-              {
-                "label": "主码流",
-                "value": "main"
+            "element": {
+              "dataType": "enum",
+              "specs": {
+                "enumItems": [
+                  {
+                    "label": "H.264",
+                    "value": "h264"
+                  },
+                  {
+                    "label": "H.265",
+                    "value": "h265"
+                  }
+                ]
               }
-            ]
+            },
+            "elementType": "enum",
+            "maxCount": 2,
+            "minCount": 0
           },
-          "dataType": "enum",
+          "dataType": "array",
           "required": false,
-          "identifier": "streamType",
-          "description": "sub为子码流，main为主码流；省略时使用子码流。"
+          "identifier": "supportedVideoCodecs",
+          "description": "客户端声明实际WebRTC视频接收能力。包含h265时优先使用H.265；未声明h265时使用H.264。"
         }
       ],
       "outputParams": [],
@@ -1535,6 +1543,25 @@
                     "dataType": "string",
                     "required": false,
                     "identifier": "storageId"
+                  },
+                  {
+                    "name": "该来源实际视频编码",
+                    "specs": {
+                      "enumItems": [
+                        {
+                          "label": "H.264",
+                          "value": "h264"
+                        },
+                        {
+                          "label": "H.265",
+                          "value": "h265"
+                        }
+                      ]
+                    },
+                    "dataType": "enum",
+                    "required": false,
+                    "identifier": "videoCodec",
+                    "description": "同一录像来源的每包编码一致。历史缺省按h264处理。"
                   },
                   {
                     "identifier": "volumeId",

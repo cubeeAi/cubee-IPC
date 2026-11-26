@@ -15,6 +15,20 @@ struct cubee_media_options {
     const char *socket_path;
 };
 
+// 画质和编码共同选择副路配置。与主路规格完全匹配时由 Go 复用主路。
+enum cubee_live_quality {
+    CUBEE_LIVE_ECONOMY = 1, CUBEE_LIVE_STANDARD = 2, CUBEE_LIVE_HD = 3, CUBEE_LIVE_UHD = 4
+};
+
+// cubee_live_stream 由本地直播 socket 线程独占，借用帧仅持续到下次取帧。
+struct cubee_live_stream {
+    void *context;
+    // next 以有限时间等待完整 AU，0 表示暂时无帧，1 表示有帧，负值结束直播副路。
+    int (*next)(void *context, struct cubee_frame *frame);
+    int (*keyframe)(void *context);
+    void (*close)(void *context);
+};
+
 // cubee_media_backend 将私有资源及生命周期操作交给上层。
 // open 成功后，上层必须先 stop 再 destroy。
 struct cubee_media_backend {
@@ -30,6 +44,9 @@ struct cubee_media_backend {
     int (*play_opus)(void *context, const struct cubee_frame *frame);
     // request_keyframe 提交 IDR 请求，不应阻塞控制回调。
     int (*request_keyframe)(void *context);
+    // open_live 只申请副路资源，失败必须清理已取得的部分资源。
+    int (*open_live)(void *context, enum cubee_live_quality quality,
+                     enum cubee_frame_kind kind, struct cubee_live_stream *stream);
     // stop 结束生产并等待回调退出，之后不再借用回调数据。
     void (*stop)(void *context);
     // destroy 逆序释放已获取资源，须兼容部分初始化失败。

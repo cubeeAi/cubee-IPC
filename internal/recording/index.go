@@ -19,6 +19,8 @@ import (
 	"io"
 	"regexp"
 	"strconv"
+
+	"github.com/cubeeAi/cubee-IPC/internal/media"
 )
 
 // businessID 独立于物理文件名，只携带随机代际，不泄漏本地目录。
@@ -59,6 +61,8 @@ type Index struct {
 
 	// Audio 标记本文件实际含 AAC 轨道，旧视频索引缺省为 false。
 	Audio bool `json:"audio,omitempty"`
+	// VideoCodec 取自实际落盘轨道。历史索引无此字段，按 H.264 读取。
+	VideoCodec media.VideoCodec `json:"videoCodec,omitempty"`
 
 	// SchemaVersion 固定索引协议版本，读取者遇到新版本必须明确拒绝。
 	SchemaVersion int `json:"schemaVersion"`
@@ -76,7 +80,7 @@ type Index struct {
 	ClockMapping string `json:"clockMapping"`
 	// TimeScale 固定每秒一百万单位，与 C 视频协议的微秒时基一致。
 	TimeScale uint32 `json:"timeScale"`
-	// 初始化块包含实际 SPS/PPS、H.264 轨道和已启用时的 AAC 配置。
+	// 初始化块包含实际视频恢复参数与已启用时的 AAC 配置。
 	InitBytes  uint32 `json:"initBytes"`
 	InitSHA256 string `json:"initSha256"`
 	// Bytes 是索引可见边界，文件可能存在尚未提交的尾部。
@@ -99,8 +103,11 @@ func (index Index) Validate(id string) error {
 	if index.SchemaVersion >= 2 && !businessID.MatchString(index.RecordingID) {
 		return errors.New("invalid recording business identity")
 	}
-	if index.SchemaVersion == 1 && (index.Audio || index.RecordingID != "" || len(index.Reports) > 0) {
+	if index.SchemaVersion == 1 && (index.Audio || index.VideoCodec != "" || index.RecordingID != "" || len(index.Reports) > 0) {
 		return errors.New("new recording fields require index schema 2")
+	}
+	if codec := effectiveVideoCodec(index.VideoCodec); codec != media.CodecH264 && codec != media.CodecH265 {
+		return errors.New("invalid recording index video codec")
 	}
 	// 文件标识中的冗余起始时间必须与索引一致，损坏索引不能重排覆盖顺序。
 	stamped, stampErr := strconv.ParseInt(id[4:24], 10, 64)

@@ -146,7 +146,7 @@ func TestEventZeroPreAndSegmentEnd(t *testing.T) {
 func TestEventPreRollBudget(t *testing.T) {
 	w := eventWindow{policy: EventOptions{PreRecordSec: 60}}
 	for n := 1; n <= 5; n++ {
-		if err := w.accept(nil, eventGOP{pts: uint64(n) * 1_000_000, bytes: 800_000}); err != nil {
+		if err := w.accept(nil, eventGOP{pts: uint64(n) * 1_000_000, bytes: eventPreBytes * 2 / 5}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -160,6 +160,39 @@ func TestEventPreRollBudget(t *testing.T) {
 	}
 	if len(w.pre) != eventPreGroups || w.pre[0].pts < 66_000_000 {
 		t.Fatal("pre-roll duration or group budget")
+	}
+}
+
+// TestEventMinuteWithPreRoll 用原时间戳验证一分钟事件包含触发前五秒。
+// 关闭提前结束后，即使只有一次命中，也要保存完整物理段。
+func TestEventMinuteWithPreRoll(t *testing.T) {
+	opts := testOptions()
+	opts.Mode, opts.SegmentSeconds = "events", 60
+	opts.Event = EventOptions{PreRecordSec: 5, PostRecordSec: 8, RetriggerSec: 30}
+	path := t.TempDir()
+	s := openTestStore(t, path, opts)
+	s.detector = newTimeline(DetectionConfig{Enabled: true})
+	s.detector.signals = &eventSignals{}
+	e := NewEngine(s, nil)
+	now := time.Now()
+	for n := 0; n <= 610; n++ {
+		pts := uint64(1_000_000 + n*100_000)
+		if n == 50 {
+			s.detector.observe(pts, []detectBox{{target: 4}})
+		}
+		if err := e.Push(engineFrame(now, pts, uint64(n+1), n%10 == 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requireEventOK(t, e.Close())
+	files := eventFiles(t, path, "*.idx")
+	if len(files) != 1 {
+		t.Fatalf("want one event segment, got %d", len(files))
+	}
+	idx, err := readIndexFile(files[0])
+	requireEventOK(t, err)
+	if idx.CaptureStartUS != 1_000_000 || idx.EndUTCUS-idx.StartUTCUS != 60_000_000 || idx.Reason != "event_end" {
+		t.Fatalf("wrong event boundary: start=%d, duration=%d, end reason=%q", idx.CaptureStartUS, idx.EndUTCUS-idx.StartUTCUS, idx.Reason)
 	}
 }
 

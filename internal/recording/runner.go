@@ -66,6 +66,8 @@ type Runner struct {
 	// carriedStore 已经完成上一文件的提交，尚未被新 job 接管。
 	// 只在 mu 内摘取，不能同时交给两个工作者。
 	carriedStore *Store
+	// predecessor 是失败候选的退出信号。旧策略在候选释放资源后才能恢复。
+	predecessor <-chan struct{}
 	// policy 和 analysis 在 mu 内登记，命令等待硬件时不占用录像锁。
 	policy   detectionPolicy
 	analysis *detectionSession
@@ -90,32 +92,54 @@ func NewRunner(root context.Context, source *media.Process, options Options) (*R
 }
 
 // NewRunnerWithStore 接管正常暂停后的已验证存储，避免重新遍历历史。
-// 仅允许改变片长和音轨，介质身份、容量及目录预算必须完全相同。
-// 验证失败不接管所有权；成功后调用者不得再使用或关闭 carried。
-// 本入口不接收文件路径或恢复证明，只有实际 Store 对象能够交接。
+// 验证失败时 carried 仍归调用方，成功后调用方不得再次关闭。
 func NewRunnerWithStore(root context.Context, source *media.Process, options Options, carried *Store) (*Runner, error) {
 	runner, err := NewRunner(root, source, options)
 	if err != nil {
 		return nil, err
 	}
-	if carried != nil {
-		old := carried.options
-		if carried.failed || carried.file != nil || carried.eventID != "" || old.Storage != options.Storage ||
-			old.MaxBytes != options.MaxBytes || old.ReserveBytes != options.ReserveBytes ||
-			old.UsagePercent != options.UsagePercent || old.MaxSegments != options.MaxSegments ||
-			old.SyncInterval != options.SyncInterval {
-			return nil, errors.New("recording store cannot be handed to these options")
-		}
-		// 目录和 flock 持续属于同一个对象；更新只影响下一个新文件。
-		// 挂载是否仍可见在工作者中通过 Capacity 再核对，不在构造锁内执行。
-		// 历史摘要和 used 来自上一写入寿命，不按新目标片长重新解释旧录像。
-		// 新 Audio 只用于下一次初始化，旧文件的轨道和报告已经冻结。
-		// 清掉旧回调避免继续通知已退出 job，新工作者会安装自己的提交入口。
-		carried.options = runner.options
-		carried.onCommit = nil
-		runner.carriedStore = carried
+	if err := runner.adoptStore(carried); err != nil {
+		return nil, err
 	}
 	return runner, nil
+}
+
+// adoptStore 在工作者尚未启动时转移目录与 flock，只允许在同一介质和存储预算下交接。
+func (r *Runner) adoptStore(carried *Store) error {
+	if carried == nil {
+		return nil
+	}
+	old, options := carried.options, r.options
+	if carried.failed || carried.file != nil || carried.eventID != "" || old.Storage != options.Storage ||
+		old.MaxBytes != options.MaxBytes || old.ReserveBytes != options.ReserveBytes ||
+		old.UsagePercent != options.UsagePercent || old.MaxSegments != options.MaxSegments ||
+		old.SyncInterval != options.SyncInterval {
+		return errors.New("recording store cannot be handed to these options")
+	}
+	// 历史摘要和已用容量仍有效，只替换下一段所用配置与提交回调。
+	carried.options = options
+	carried.onCommit = nil
+	r.carriedStore = carried
+	return nil
+}
+
+// RestoreAfter 为已暂停的旧工作者准备回滚。失败候选尚未退出时，旧工作只登记意图。
+// carried 由本方法接管，校验失败也会释放它，调用方仍可走正常卡恢复。
+func (r *Runner) RestoreAfter(candidate *Runner, carried *Store) error {
+	candidate.mu.Lock()
+	var stopped <-chan struct{}
+	if candidate.job != nil {
+		stopped = candidate.job.done
+	}
+	candidate.mu.Unlock()
+	r.mu.Lock()
+	r.predecessor = stopped
+	err := r.adoptStore(carried)
+	r.mu.Unlock()
+	if err != nil {
+		return errors.Join(err, carried.Close())
+	}
+	return nil
 }
 
 // Pause 停止采集并完成当前文件，正常成功时交出仍持锁的 Store。
@@ -124,21 +148,39 @@ func NewRunnerWithStore(root context.Context, source *media.Process, options Opt
 // 磁盘同步发生在工作者或锁外，mu 不覆盖任何文件 I/O。
 func (r *Runner) Pause(ctx context.Context) (*Store, error) {
 	r.mu.Lock()
-	job := r.job
-	if job != nil {
-		job.keepStore = true
+	if stopped := r.predecessor; stopped != nil {
+		r.mu.Unlock()
+		select {
+		case <-stopped:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		r.mu.Lock()
 	}
+	r.desired = false
+	job := r.job
+	if job == nil {
+		carried := r.carriedStore
+		r.carriedStore = nil
+		r.mu.Unlock()
+		return carried, nil
+	}
+	// 由旧工作者独占音视频收口。取消录像也会关闭共享音频引用，并行发送停音
+	// 会和引用摘除或代际推进竞争，导致已清理完成的切换被误判失败。
+	job.keepStore = true
+	job.cancel()
 	r.mu.Unlock()
-	// keepStore 必须先于取消发布，唯一工作者在结束时才能选择交接路径。
-	// SetAllowed(false) 同时将 desired 清零，禁止监督者在交接窗口自动重启。
-	// 只有 done 已完成且没有清理错误，接收方才可能获得有效 retained。
-	err := r.SetAllowed(ctx, false)
+	var err error
+	select {
+	case <-job.done:
+		err = job.cleanupErr
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
 	r.mu.Lock()
 	var carried *Store
-	if job != nil {
-		job.keepStore = false
-		carried, job.retained = job.retained, nil
-	}
+	job.keepStore = false
+	carried, job.retained = job.retained, nil
 	r.mu.Unlock()
 	// 清理错误意味着该存储不能作为正常交接证明。
 	// 释放已经发布的对象；尚在收口的工作者看见撤销标志后自行关闭。
@@ -154,6 +196,13 @@ func (r *Runner) Pause(ctx context.Context) (*Store, error) {
 func (r *Runner) Idle() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.predecessor != nil {
+		select {
+		case <-r.predecessor:
+		default:
+			return false
+		}
+	}
 	if r.job == nil {
 		return true
 	}
@@ -238,12 +287,12 @@ func (r *Runner) startJobLocked() {
 	life, cancel := context.WithCancel(r.root)
 	job := &recordJob{ctx: life, cancel: cancel, done: make(chan struct{}), ready: make(chan error, 1)}
 	r.job = job
-	go r.supervise(job)
+	go r.supervise(job, r.predecessor)
 }
 
 // supervise 只在上一尝试完全结束后重试，保留单个磁盘工作者。
 // 退避最长一分钟，缺卡时不会忙循环或依赖网络恢复。
-func (r *Runner) supervise(job *recordJob) {
+func (r *Runner) supervise(job *recordJob, predecessor <-chan struct{}) {
 	// 退出尾声在同一锁内发布 done 并核对最新意图，避免关闭与重开丢事件。
 	// 旧 job 的磁盘和媒体句柄已在 once 中释放，才允许创建下一代。
 	// 根上下文取消优先级最高，不能被迟到的开启意图复活。
@@ -262,6 +311,13 @@ func (r *Runner) supervise(job *recordJob) {
 		}
 		r.mu.Unlock()
 	}()
+	if predecessor != nil {
+		select {
+		case <-predecessor:
+		case <-job.ctx.Done():
+			return
+		}
+	}
 	delay := 5 * time.Second
 	for job.ctx.Err() == nil {
 		// 每次尝试包含打开、恢复、采集及关闭的全部寿命。
@@ -492,13 +548,13 @@ loop:
 				break loop
 			}
 			// 唯一消费者仍未取下一帧，队深是阻塞结束时实际已入队的 AU 数量。
-			// 只在慢处理且积压半队以上时记录，避免逐帧日志干扰采集。
+			// 慢处理积压至少八帧才记录，扩大排队余量后仍能观测同等级延迟。
 			// 待命不创建占位文件。目录已恢复、可解码视频和已启用检测的首个有效观察共同确认就绪。
 			if checkStandby && !engine.waiting && detector.armed() {
 				job.readyOnce.Do(func() { job.ready <- nil })
 				checkStandby = false
 			}
-			if queued := len(lease.Frames); queued >= cap(lease.Frames)/2 && time.Since(received) >= 200*time.Millisecond {
+			if queued := len(lease.Frames); queued >= 8 && time.Since(received) >= 200*time.Millisecond {
 				slog.Info("recording worker backlog", "sequence", frame.Sequence, "queued", queued,
 					"audio_us", pushStarted.Sub(received).Microseconds(), "push_us", time.Since(pushStarted).Microseconds())
 			}
@@ -625,7 +681,7 @@ func collectRecordingAudio(ctx context.Context, engine *Engine, frames <-chan me
 }
 
 // StartReady 等待全时模式首次提交，或事件模式的介质、采集和检测待命条件。
-// 首次失败或调用者取消后撤销本次许可，禁止后台假启动。
+// 失败时由配置事务调用 Pause 收口候选，并尽可能将仍有效的 Store 归还给旧策略。
 func (r *Runner) StartReady(ctx context.Context) error {
 	if err := r.SetAllowed(ctx, true); err != nil {
 		return err
@@ -645,17 +701,10 @@ func (r *Runner) StartReady(ctx context.Context) error {
 		result = ctx.Err()
 	}
 	// 就绪与超时可能同时变为可读，成功分支也必须重新检查操作预算。
-	// 超时后保留的后台工作不能再被当作已确认策略继续运行。
-	// 停止结果仍受独立清理预算约束，Idle 决定能否安全恢复上一写入器。
 	if result == nil {
-		result = ctx.Err()
+		return ctx.Err()
 	}
-	if result != nil {
-		stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		return errors.Join(result, r.SetAllowed(stop, false))
-	}
-	return nil
+	return result
 }
 
 // Allowed 返回本写入器当前持有的启动意图，供配置失败时恢复旧代际。

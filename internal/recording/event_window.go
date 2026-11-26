@@ -106,7 +106,9 @@ type eventGOP struct {
 	bytes        int
 }
 
-const eventPreBytes = 2 << 20
+// eventPreBytes 按 1440p 主路 4 Mbps 给五秒历史及 IDR 波动留余量。
+// 超出时仍只淘汰完整 GOP，较长预录继续服从这个固定载荷上限。
+const eventPreBytes = 4 << 20
 const eventPreGroups = 120
 
 // eventWindow 只在单个录像线程内使用。floor 截断上一窗口或旧时钟的迟到信号。

@@ -19,9 +19,9 @@
   "mmz_mib": 96,
   "linux_mem_mib": 32,
   "initial_media_profile": {
-    "video_codec": "H264",
-    "width": 1280,
-    "height": 720,
+    "video_codec": "H265",
+    "width": 2560,
+    "height": 1440,
     "fps": 30,
     "audio_codec": "Opus",
     "capture_sample_rate": 16000

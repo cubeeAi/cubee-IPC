@@ -8,6 +8,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,12 +73,186 @@ static int cubee_send(int fd, const unsigned char *data, size_t size, int64_t de
             int64_t left = deadline-cubee_now_ms();
             if (left <= 0) { return -ETIMEDOUT; }
             struct pollfd wait = {fd, POLLOUT, 0};
-            if (poll(&wait, 1, (int)left) > 0 && (wait.revents & POLLOUT)) { continue; }
+            int ready = poll(&wait, 1, (int)left);
+            if (ready > 0 && (wait.revents & POLLOUT)) { continue; }
+            if (ready < 0 && errno == EINTR) { continue; }
+            // 超时与主动断开分别诊断，避免把切档释放旧连接当成发送超时。
+            if (ready == 0) { return -ETIMEDOUT; }
         }
         return -EPIPE;
     }
     return size ? -EPIPE : 0;
 }
+// 主路包含较大的 1440p IDR；给主控入房期间的短时调度阻塞留出写入窗口。
+// 副路优先保持低延时。两个期限均覆盖完整帧，不随短写次数增长。
+enum { CUBEE_PRIMARY_WRITE_MS = 500, CUBEE_LIVE_WRITE_MS = 80 };
+
+// cubee_send_frame 复用原有 CIPC 头，两个本地 socket 各有一个写入者。
+// 调用方独占 socket 写方向，主路和副路各有独立的背压预算。
+// 沿用 v1 头的偏移和字段类型，进程内结构体不能直接发送。
+// 采集 timestamp_us 由媒体生产者提供，与 WebRTC 控制使用的墙钟独立。
+static int cubee_send_frame(int fd, const struct cubee_frame *frame, int write_ms)
+{
+    // 零初始化保留字段，以便旧版 Go 拒绝不兼容的线格式。
+    unsigned char header[CUBEE_FRAME_HEADER_SIZE] = {0};
+    memcpy(header, "CIPC", 4);
+    header[4] = CUBEE_FRAME_VERSION;
+    header[5] = frame->kind;
+    cubee_put16(header + 6, frame->flags);
+    cubee_put64(header + 8, frame->timestamp_us);
+    cubee_put32(header + 16, frame->duration_us);
+    cubee_put32(header + 20, (uint32_t)frame->payload_size);
+    cubee_put16(header + 24, frame->width);
+    cubee_put16(header + 26, frame->height);
+    // 头和载荷使用同一个期限，半帧错误后调用方关闭连接。
+    // 同一帧的两个 send 都扣短写预算，不能在慢客户端上多等一轮。
+    int64_t deadline = cubee_now_ms() + write_ms;
+    // 帧头和载荷全部写入才算此次本地交付成功。
+    int result = cubee_send(fd, header, sizeof(header), deadline);
+    return result ? result : cubee_send(fd, frame->payload, frame->payload_size, deadline);
+}
+
+// cubee_live_socket 的线程串行服务副路；旧连接释放完 VENC 才接受下一个档位。
+// 线程从主服务借用已初始化的后端接口。
+// stopping 在 main 和副路线程间同步，正常退出必须先 join。
+// listener 开始提供服务后由 main 持有，接受后的连接归副路线程。
+struct cubee_live_socket {
+    struct cubee_media_backend *backend;
+    atomic_bool stopping;
+    pthread_t thread;
+    struct sockaddr_un address;
+    int listener;
+};
+
+// cubee_live_serve 首字节低位为档位，最高位选择 H.265。后续字节 0 请求 IDR。
+// EOF、非法命令和慢读者仅关闭直播副路，不经过主录像 socket。
+// 在有效档位出现前不申请任何 SDK 或 VB 资源。
+// 后续字节只表示本连接的关键帧提示，不能修改会话格式。
+// 收流连接的关闭结束本次编码所有权。
+static void cubee_live_serve(struct cubee_live_socket *live, int fd)
+{
+    struct pollfd wait = {fd, POLLIN, 0};
+    // 首字节是受隔离的本地选择，由 Go 将已授权设备命令映射成固定枚举。
+    unsigned char mode;
+    if (poll(&wait, 1, 200) <= 0 || recv(fd, &mode, 1, MSG_DONTWAIT) != 1) return;
+    enum cubee_live_quality quality = mode & 0x7f;
+    if (quality < CUBEE_LIVE_ECONOMY || quality > CUBEE_LIVE_UHD) return;
+    enum cubee_frame_kind kind = (mode & 0x80) ? CUBEE_FRAME_H265 : CUBEE_FRAME_H264;
+    // 仅真实后端提供此接口，失败时关闭连接由 Go 决定回滚。
+    struct cubee_live_stream stream = {0};
+    if (live->backend->open_live(live->backend->context, quality, kind, &stream)) return;
+    // 副路 IDR 提示的节流独立于主录像 PLI，不共享同一消费队列。
+    int64_t last_idr = 0;
+    while (!atomic_load(&live->stopping)) {
+        // 一次只消费有限字节，多条 PLI 合并为一次 SDK 请求。
+        unsigned char input[16];
+        // 读取本地取消或有限控制字节，任何包含非法命令的数据终止本路。
+        // 主录像连接不会接收或解析这些字节。
+        ssize_t n = recv(fd, input, sizeof(input), MSG_DONTWAIT);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) break;
+        if (n > 0) {
+            unsigned char zero[sizeof(input)] = {0};
+            if (memcmp(input, zero, (size_t)n)) break;
+            int64_t now = cubee_now_ms();
+            // 软件队列拥塞和 RTCP 可能同时请求，合并到四次每秒以内。
+            if (now >= 0 && now - last_idr >= 250) {
+                (void)stream.keyframe(stream.context);
+                last_idr = now;
+            }
+        }
+        struct cubee_frame frame;
+        // 取流返回一帧前已归还所有 SDK pack；发送只借用该路的自有 AU。
+        // 单次超时后连接销毁而非继续累积迟到帧。
+        int result = stream.next(stream.context, &frame);
+        if (result < 0) {
+            fprintf(stderr, "cubee live encoder read failed: quality=%u code=%d\n", (unsigned)quality, result);
+            break;
+        }
+        if (result > 0) {
+            int sent = cubee_send_frame(fd, &frame, CUBEE_LIVE_WRITE_MS);
+            if (sent == -ETIMEDOUT)
+                fprintf(stderr, "cubee live socket send timed out: quality=%u\n", (unsigned)quality);
+            if (sent) break;
+        }
+    }
+    // 归还所有属于当前本地连接的硬编资源后，线程才能接受新的档位。
+    stream.close(stream.context);
+}
+
+// cubee_live_worker 使用短轮询检查退出，关闭连接前已释放本连接取得的 SDK 资源。
+// 监听器是非阻塞的，poll 只用于有界等待，支持 main 取消。
+// 每次只接受和服务一个客户端，内核排队不生成更多应用线程。
+static void *cubee_live_worker(void *opaque)
+{
+    struct cubee_live_socket *live = opaque;
+    while (!atomic_load(&live->stopping)) {
+        struct pollfd wait = {live->listener, POLLIN, 0};
+        if (poll(&wait, 1, 100) <= 0 || !(wait.revents & POLLIN)) continue;
+        // 接受态不继承其他进程的 fd 标志，主动设置 close-on-exec。
+        int fd = accept(live->listener, NULL, NULL);
+        if (fd < 0) continue;
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0) cubee_live_serve(live, fd);
+        if (close(fd)) perror("live socket close");
+    }
+    return NULL;
+}
+
+// cubee_live_socket_open 只绑定本机 0600 路径；已有文件始终交由原所有者处理。
+// 以原主路路径加 .live 后缀形成固定名字，主机和 Go 可复用现有可读帧协议。
+// 长度在复制/绑定前校验，禁止截断后接管别的 socket。
+static int cubee_live_socket_open(struct cubee_live_socket *live, const char *main_path,
+                                  struct cubee_media_backend *backend)
+{
+    live->address.sun_family = AF_UNIX;
+    // 正好超出 Unix 地址长度也必须失败，因为还需终止符。
+    int n = snprintf(live->address.sun_path, sizeof(live->address.sun_path), "%s.live", main_path);
+    if (n < 0 || (size_t)n >= sizeof(live->address.sun_path)) return -ENAMETOOLONG;
+    // 使用文件系统权限约束当前 Unix socket，并使其与主路监听器拥有不同描述符。
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -errno;
+    int result = fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (!result) result = fcntl(fd, F_SETFL, O_NONBLOCK);
+    if (result) { result = -errno; close(fd); return result; }
+    // 仅在绑定过程中临时收紧启动线程使用的 umask，随后恢复。
+    mode_t old = umask(0077);
+    result = bind(fd, (struct sockaddr *)&live->address, sizeof(live->address));
+    // 记录 bind 紧接着得到的错误码，恢复 umask 后不读取可能被覆盖的 errno。
+    int bind_error = errno;
+    umask(old);
+    // 绑定失败时从未拥有该路径，因此不删除可能属于其他实例的文件。
+    if (result) { close(fd); return -bind_error; }
+    // 监听器直到线程启动失败回滚或 main 的正常清理才关闭。
+    live->listener = fd;
+    // 后端指针只借用，不负责销毁系统级媒体资源。
+    live->backend = backend;
+    atomic_init(&live->stopping, 0);
+    // 一条接收连接 + 有界监听队列足以在旧连接关闭后交接目标档位。
+    result = listen(fd, 1) ? -errno : -pthread_create(&live->thread, NULL, cubee_live_worker, live);
+    if (result) {
+        close(fd);
+        // 绑定成功才成立路径删除责任；线程启动失败没有线程参与此路清理。
+        unlink(live->address.sun_path);
+        live->listener = -1;
+    }
+    return result;
+}
+
+// cubee_live_socket_close 在主后端销毁前等待副路完成退订和硬件回收。
+// 销毁共享 MPP 后端前先结束副路，防止软件仍在借用已销毁的 VPSS 组。
+static void cubee_live_socket_close(struct cubee_live_socket *live)
+{
+    if (live->listener < 0) return;
+    // 短 poll 和单 AU 有界期限让无帧或慢连接也能退出。
+    atomic_store(&live->stopping, 1);
+    // join 结束后 SDK 副路对象以及本连接的 AU 缓冲已归还。
+    int rc = pthread_join(live->thread, NULL);
+    if (rc) fprintf(stderr, "live socket join failed (%d)\n", rc);
+    // 关闭后不再接受新的辅助路连接。
+    if (close(live->listener)) perror("live listener close");
+    // 只删除本进程成功取得的副路监听地址。
+    if (unlink(live->address.sun_path)) perror("live socket unlink");
+}
+
 // cubee_frame_ready 同步接纳后端借用的完整 H.264 帧。
 // 在锁内编码帧头并发送，头与载荷共用 80 毫秒预算。
 // 失败时关闭当前连接，返回错误要求采集后端重新等待 IDR。
@@ -85,7 +260,8 @@ static int cubee_send(int fd, const unsigned char *data, size_t size, int64_t de
 static int cubee_frame_ready(const struct cubee_frame *frame, void *opaque)
 {
     struct cubee_runtime *run = opaque;
-    if (!frame || frame->kind != CUBEE_FRAME_H264 || frame->payload_size == 0 || frame->payload_size > CUBEE_FRAME_MAX_PAYLOAD) { return -EINVAL; }
+    if (!frame || (frame->kind != CUBEE_FRAME_H264 && frame->kind != CUBEE_FRAME_H265) ||
+        frame->payload_size == 0 || frame->payload_size > CUBEE_FRAME_MAX_PAYLOAD) { return -EINVAL; }
     int rc = pthread_mutex_lock(&run->mutex);
     if (rc) { return -rc; }
     // 计数表示真实采集回调到达。
@@ -96,18 +272,9 @@ static int cubee_frame_ready(const struct cubee_frame *frame, void *opaque)
     // 诊断模式不发送媒体到外部连接。
     // 服务模式只向当前唯一客户端交付。
     if (!run->probe && run->client >= 0) {
-        // 头部零初始化覆盖保留字段。
-        // 各字段再按固定偏移填入。
-        unsigned char header[CUBEE_FRAME_HEADER_SIZE] = {0};
-        memcpy(header, "CIPC", 4); header[4]=CUBEE_FRAME_VERSION; header[5]=frame->kind;
-        cubee_put16(header+6,frame->flags); cubee_put64(header+8,frame->timestamp_us);
-        cubee_put32(header+16,frame->duration_us); cubee_put32(header+20,(uint32_t)frame->payload_size);
-        cubee_put16(header+24,frame->width); cubee_put16(header+26,frame->height);
-        // 头和载荷共享一份预算，防止分两次各等 80 毫秒。
-        // 任一部分失败都会终止连接，接收端不会继续沿用半帧边界。
-        int64_t deadline=cubee_now_ms()+80;
-        result = cubee_send(run->client, header, sizeof(header), deadline);
-        if (!result) { result = cubee_send(run->client, frame->payload, frame->payload_size, deadline); }
+        // 复用统一编码帧头，但主路写锁及顺序依旧由 run 管理。
+        result = cubee_send_frame(run->client, frame, CUBEE_PRIMARY_WRITE_MS);
+        if (result == -ETIMEDOUT) fprintf(stderr, "cubee primary socket send timed out\n");
         if (result) { if (close(run->client) != 0) { perror("media client close"); } run->client=-1; }
     }
     rc=pthread_mutex_unlock(&run->mutex);
@@ -148,6 +315,8 @@ int main(int argc, char **argv)
     struct cubee_device_service *device=NULL;
     struct cubee_media_backend backend={0};
     struct cubee_runtime run={0};
+    // listener 无效值区分尚未启动与有效的 fd 0。
+    struct cubee_live_socket live = {.listener = -1};
     struct cubee_media_options options;
     struct sigaction action;
     int listener=-1, result=1, socket_owned=0;
@@ -194,6 +363,9 @@ int main(int argc, char **argv)
         socket_owned=1;
         if (listen(listener,1)) { perror("media listen"); goto cleanup; }
     }
+    // 副路服务独立启动，失败时主录像和设备属性仍可使用。
+    if (!run.probe && backend.open_live && cubee_live_socket_open(&live, socket_path, &backend))
+        fprintf(stderr, "cubee live endpoint unavailable\n");
     // 启动失败仍须释放已打开的后端。
     rc=backend.start(backend.context,cubee_frame_ready,&run);
     if (rc) { fprintf(stderr,"media start failed (%d)\n",rc); goto cleanup; }
@@ -236,6 +408,8 @@ int main(int argc, char **argv)
 cleanup:
     // 音频线程与 AI/AO 先完全回收，随后才能销毁 SYS/VB。
     cubee_device_service_close(device);
+    // 属性端点退出后释放副路及其 OSD，最后才允许主路后端清理 SYS/VB。
+    cubee_live_socket_close(&live);
     cubee_audio_service_close(audio);
     if (backend.context && backend.stop) { backend.stop(backend.context); }
     if (run.client>=0 && close(run.client)) { result=1; }

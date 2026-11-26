@@ -11,9 +11,9 @@ import (
 )
 
 // 协议版本、类型和预算必须与 media/include/cubee_frame.h 一致。
-// H.264 是完整 Annex B AU；类型 2/3 保留，新音频使用带代际扩展。
+// H.264 和 H.265 均为完整 Annex B AU。kind=5 按视频与音频端点区分。
 // 全局 2 MiB 是帧格式上限，实际视频消费侧可以采用更小预算。
-// 类型 5～8 不能直接送往旧视频 socket。
+// 视频 socket 不接收音频扩展。
 // 两端同时升级后才连接独立音频端点。
 const (
 	HeaderSize             = 32
@@ -23,6 +23,7 @@ const (
 	OpusUplink      byte   = 2
 	OpusDownlink    byte   = 3
 	RequestKeyframe byte   = 4
+	H265            byte   = 5
 	AudioControl    byte   = 5
 	AudioStatus     byte   = 6
 	AudioUp         byte   = 7
@@ -47,7 +48,7 @@ type Frame struct {
 	RecorderOverflowSequence uint64
 	// Kind 区分视频、音频方向和关键帧请求。
 	Kind byte
-	// Flags 的关键帧位须与实际 H.264 IDR 内容一致。
+	// Flags 的关键帧位须与相应视频编码的实际 IDR 内容一致。
 	Flags uint16
 	// TimestampUS 是采集时刻，供 RTC 映射到媒体时钟。
 	TimestampUS uint64
@@ -162,7 +163,12 @@ func writeAll(w io.Writer, data []byte) error {
 	return nil
 }
 
-// SupportedCameraSize 核对本板实际支持的 H.264 输出尺寸。
+// SupportedCameraSize 核对主采集和历史录像使用的码流尺寸。
 func SupportedCameraSize(width, height uint16) bool {
 	return width == 1280 && height == 720 || width == 2560 && height == 1440
+}
+
+// SupportedLiveSize 另接受副路硬编的省流和高清尺寸。
+func SupportedLiveSize(width, height uint16) bool {
+	return SupportedCameraSize(width, height) || width == 640 && height == 360 || width == 1920 && height == 1080
 }

@@ -97,6 +97,70 @@ func TestIndependentConsumers(t *testing.T) {
 	}
 }
 
+// TestSwitchingViewerSourceKeepsRecorderRunning 检查选择直播副路不会清空主路录像队列。
+// 使用真实订阅逻辑注入固定帧，共用同一主路时钟但单独核对两条参考链。
+// 观察真实分发对象的容量和恢复模式，避免只检查成功调用接口。
+// 假帧用于观察 PTS 顺序，不代表真实编码器出帧。
+func TestSwitchingViewerSourceKeepsRecorderRunning(t *testing.T) {
+	p := &Process{active: true, idr: make(chan struct{}, 1), owners: make(map[Consumer]*Lease)}
+	viewer, stopViewer, err := p.subscribe(Viewer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopViewer()
+	recorder, stopRecorder, err := p.subscribe(Recorder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopRecorder()
+	// 用真实固定 Viewer 角色，不让测试直接修改分发器状态替代公开切换入口。
+	lease := &Lease{Frames: viewer, process: p, consumer: Viewer}
+	// 绑定当前所有者身份，复用产品的拒绝旧 Lease 判断。
+	// 内存进程中没有实际子程序，唯一用途是复现生产所有权检查顺序。
+	p.owners[Viewer] = lease
+	publish := func(n uint64, key bool) {
+		p.mu.Lock()
+		p.dispatchLocked(Frame{TimestampUS: n, Payload: []byte{1}}, key)
+		p.mu.Unlock()
+	}
+	publish(1, true)
+	// 标准直播用副路时，不应因无人读取主路 Viewer 槽而打断录像 GOP。
+	// 先模拟新观看选择副路，录像仍是同一进程的独立消费者。
+	lease.SelectPrimaryVideo(false)
+	// 排空初始订阅留下的 IDR 请求，本次断言只关注切档产生的效果。
+	<-p.idr
+	// 连续增量帧按原录像参考链输入，不专门构造一个与切档同步的 IDR。
+	publish(2, false)
+	// 连续两个主路 P 帧会填满旧的一槽 Viewer，因此可捕获禁用门禁遗漏。
+	publish(3, false)
+	// 禁用的用户槽不存视频，真正录像队列仍含全部相邻样本。
+	if len(viewer) != 0 || len(recorder) != 3 || len(p.idr) != 0 {
+		t.Fatal("disabled viewer retained master frames or disrupted recording")
+	}
+	// 切回主路必须等新 IDR。已排入录像的帧依旧按原时间顺序交付。
+	// 重新选原始 UHD 状态下的视频源。必须正确触发新的 IDR 提示。
+	lease.SelectPrimaryVideo(true)
+	// 即使主路正在健康录像，也不能让新观看从已存在的 P 链开始。
+	publish(4, false)
+	// 主路切回来时必须请求真实的首帧恢复点，不能依据录像仍健康来猜。
+	if len(viewer) != 0 || len(p.idr) != 1 {
+		t.Fatal("master viewer resumed without a keyframe boundary")
+	}
+	// 第一个可复用 IDR 同时交付两个角色，继续验证录像顺序。
+	publish(5, true)
+	// 确认新观看接收的是切回之后录入的首个可恢复点。
+	if len(viewer) != 1 || (<-viewer).TimestampUS != 5 || len(recorder) != 5 {
+		t.Fatal("master source switch lost a recording frame")
+	}
+	// 按队列中的实际帧顺序检查没有被换轨清掉任何录像样本。
+	for want := uint64(1); want <= 5; want++ {
+		// 检查完整顺序，避免先前清空又补发同数目的新帧误通过。
+		if (<-recorder).TimestampUS != want {
+			t.Fatal("recorder time order changed")
+		}
+	}
+}
+
 // TestCaptureReferencesExerciseOneChild 用实际 Unix socket 和子进程核对引用寿命。
 // 子进程仅发送测试帧，不加载 SDK、不连接服务、不生成真实媒体结论。
 // Recorder 与 Viewer 同时存在时进程号必须相同。

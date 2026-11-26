@@ -5,7 +5,9 @@ package recording
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -368,5 +370,65 @@ func checkSyntheticPlayback(t *testing.T, ffmpeg, path, id string, start time.Ti
 	// 错误输出只包含解码诊断，不包含像素或音频样本。
 	if result, e := decode.CombinedOutput(); e != nil {
 		t.Fatalf("recovered synthetic video cannot decode: %v (%s)", e, result)
+	}
+}
+
+// playbackIndexCounter 只统计真正打开的 idx，目录枚举本身不读索引内容。
+type playbackIndexCounter struct {
+	directory
+	opened map[string]int
+}
+
+// Open 保留临时目录的其他行为，用实际打开次数验证冷开边界。
+func (d *playbackIndexCounter) Open(name string, create bool) (*os.File, error) {
+	if strings.HasSuffix(name, ".idx") {
+		d.opened[name]++
+	}
+	return d.directory.Open(name, create)
+}
+
+// TestColdContinuousOnlyReadsTimeWindow 证明冷开无需解码远离请求时间的历史索引。
+// 缺省 endAt 必须仍按完整全时录像结束时间回放。一次命中也不发布全卡目录。
+func TestColdContinuousOnlyReadsTimeWindow(t *testing.T) {
+	path, index, start := playbackFixture(t)
+	old := fmt.Sprintf("rec-%020d-0000000000000001.idx", index.StartUTCUS-MaxIndexDurationUS-10_000)
+	if err := os.WriteFile(filepath.Join(path, old), []byte("corrupt unrelated index"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dir := &playbackIndexCounter{directory: newTestDirectory(t, path), opened: make(map[string]int)}
+	catalog := new(Catalog)
+	reader, err := catalog.openPlayback(context.Background(), dir, index.RecordingID, start.Add(1200*time.Millisecond), time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	first, err := reader.Next(context.Background())
+	if err != nil || !first.At.Equal(start.Add(time.Second)) || first.Frame.Kind != media.H264 ||
+		!reader.Info().EndAt.Equal(time.UnixMilli(index.EndUTCUS/1000)) {
+		t.Fatalf("unexpected first frame or end: at=%s kind=%d err=%v", first.At, first.Frame.Kind, err)
+	}
+	if dir.opened[old] != 0 || dir.opened[index.ID+".idx"] == 0 || catalog.paths != nil {
+		t.Fatalf("cold open read unrelated indexes or installed a partial catalog: %v", dir.opened)
+	}
+}
+
+// TestColdContinuousRejectsOverlappingDuplicate 核对同窗重号仍交给全量冲突检查。
+// 两份正式索引指向同一业务 ID 时，冷开不能按枚举顺序任选媒体。
+func TestColdContinuousRejectsOverlappingDuplicate(t *testing.T) {
+	path, index, start := playbackFixture(t)
+	index.ID = index.ID[:len(index.ID)-16] + "0000000000000001"
+	raw, err := json.Marshal(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(path, index.ID+".idx"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	r, err := openPlayback(context.Background(), newTestDirectory(t, path), index.RecordingID, start.Add(1200*time.Millisecond), time.Time{})
+	if r != nil {
+		r.Close()
+	}
+	if err == nil || PlaybackCode(err) != "MEDIA_CORRUPT" {
+		t.Fatalf("overlapping duplicate: %v", err)
 	}
 }
