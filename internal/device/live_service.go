@@ -72,7 +72,7 @@ type liveWatch struct {
 	started, prepared bool
 }
 
-// liveRequest 保存一个等待中的按次授权请求。
+// liveRequest 保存一个等待中的封面上传授权请求。
 // response 为单槽通道，重复响应不会阻塞 MQTT 处理循环。
 type liveRequest struct {
 	// 等待记录预期响应类型。
@@ -83,7 +83,7 @@ type liveRequest struct {
 
 // liveCoordinator 统一拥有媒体进程、观看和持久业务确认。
 // 除 requests 外的可变状态由控制循环拥有。
-// requests 同时被授权后台与响应分派访问，须由 requestMu 保护。
+// requests 同时被封面工作者与响应分派访问，须由 requestMu 保护。
 type liveCoordinator struct {
 	// playbackMedia 是可信配置中的媒体程序，仅用于回放软件编解码。
 	playbackMedia string
@@ -168,7 +168,7 @@ type liveCoordinator struct {
 	events chan liveEvent
 	// requestMu 仅保护授权请求表，不包围网络或硬件调用。
 	requestMu sync.Mutex
-	// 最多一项，访问须持 requestMu。
+	// 封面授权等待表有界，访问须持 requestMu。
 	requests map[string]*liveRequest
 }
 
@@ -412,7 +412,7 @@ func validLiveSession(id string) bool {
 // 先做消息方向与幂等检查，再校验载荷、许可和唯一观看容量。
 // 返回 handled 区分本模块已识别的命令与其他类型。
 // 只有接单记录已落盘并成功发送 ACCEPTED 后，才启动观看后台。
-// 公共方向和幂等检查先于用途分派，重复回放命令不能再次申请凭据。
+// 公共方向和幂等检查先于用途分派，启动重投只重放已有执行结果。
 // playbackCommand 继续核验存储作用域，不允许借直播参数绕过检查。
 // stopLive 与 stopPlayback 各自核对用途，不能结束另一类观看。
 // 拒绝新操作不会取消当前观看，也不覆盖仍受保护的旧业务结果。
@@ -460,6 +460,10 @@ func (l *liveCoordinator) command(ctx context.Context, client mqtt.Client, e cub
 			return true, err
 		}
 		return true, l.flush(ctx, client)
+	}
+	// 只有启动命令允许附带发布凭据。
+	if len(e.MediaConnection) != 0 && e.Type != "startLive" && e.Type != "startPlayback" {
+		return true, l.final(ctx, client, e, "", false, "BAD_PAYLOAD")
 	}
 	// 回放共享持久幂等入口，分派后独立解析作用域。
 	if e.Type == "startPlayback" || e.Type == "stopPlayback" {
@@ -533,6 +537,10 @@ func (l *liveCoordinator) command(ctx context.Context, client mqtt.Client, e cub
 	if l.changing || l.propertyChanging || l.microphoneChanging {
 		return true, l.final(ctx, client, e, params.SessionID, false, "BUSY")
 	}
+	credentials, code := l.commandMediaConnection(e, params.SessionID)
+	if code != "" {
+		return true, l.final(ctx, client, e, params.SessionID, false, code)
+	}
 	// 容量已被观看占用时，仅允许同一直播会话合并等待。
 	// 准备完成后可直接确认；准备中则加入有界的启动请求列表。
 	if l.watch != nil {
@@ -545,6 +553,9 @@ func (l *liveCoordinator) command(ctx context.Context, client mqtt.Client, e cub
 		}
 		// 已经达到首帧发布条件时可确认新等待者。
 		// 不再启动第二条观看后台。
+		if l.watch.ctx.Err() != nil {
+			return true, l.final(ctx, client, e, params.SessionID, false, "SESSION_ENDED")
+		}
 		if l.watch.prepared {
 			return true, l.final(ctx, client, e, params.SessionID, true, "DONE")
 		}
@@ -563,7 +574,15 @@ func (l *liveCoordinator) command(ctx context.Context, client mqtt.Client, e cub
 	}
 	// 观看拥有独立于临时请求超时的生命周期上下文。
 	// 日志提交或 ACCEPTED 发送失败时，不启动采集与入房后台。
-	watchCtx, cancel := context.WithCancel(l.root)
+	var watchCtx context.Context
+	var cancel context.CancelFunc
+	if credentials.ActiveUntil == "" {
+		watchCtx, cancel = context.WithCancel(l.root)
+	} else {
+		// 短期 Token 限制入房，独立截止时间约束已经建立的媒体连接。
+		until, _ := time.Parse(time.RFC3339, credentials.ActiveUntil)
+		watchCtx, cancel = context.WithDeadline(l.root, until)
+	}
 	watch := &liveWatch{session: params.SessionID, codec: codec, starts: []string{e.RequestID}, ctx: watchCtx, cancel: cancel, done: make(chan struct{})}
 	if err := l.journal.record(e, params.SessionID, true, "ACCEPTED"); err != nil {
 		cancel()
@@ -578,7 +597,7 @@ func (l *liveCoordinator) command(ctx context.Context, client mqtt.Client, e cub
 	// started 标志在启动 goroutine 前设置。
 	// 清理据此决定是否等待 done。
 	watch.started = true
-	go l.runWatch(client, watch)
+	go l.runWatch(watch, credentials)
 	return true, nil
 }
 
@@ -815,15 +834,15 @@ func (l *liveCoordinator) handle(ctx context.Context, client mqtt.Client, event 
 		return nil
 	}
 	// 直播 prepared 表示入房、发布和首帧写入通过。
-	// 回放 prepared 只表示独立控制房间可用，尚未选择或发布历史视频。
+	// 回放 prepared 表示设备已连到控制房间，选片或首帧结果由回放状态单独报告。
 	// 两种情况分别满足各自启动命令的 DONE 条件，不表示观看已经结束。
 	if event.kind == "prepared" {
-		// 停止已取消的回放不能被迟到入房事件再确认成可观看。
+		// 已取消的观看不能被迟到的准备事件再确认成可观看。
 		// 保留启动的 Pending，由真实 ended 清理事件最终收口。
-		if l.watch.playback != nil && l.watch.ctx.Err() != nil {
+		if l.watch.ctx.Err() != nil {
 			return nil
 		}
-		// 主循环依据首帧事件推进确认。
+		// 主循环按观看用途的实际就绪事件提交启动命令完成。
 		l.watch.prepared = true
 		for _, id := range l.watch.starts {
 			if err := l.journal.finish(id, true, "DONE"); err != nil {
@@ -1044,8 +1063,7 @@ func (l *liveCoordinator) close() {
 // resolve 按 reqId 和消息类型投递平台授权响应。
 // 取请求引用时持锁，投递使用非阻塞通道。
 // 重复或迟到响应不会拖住 MQTT 控制循环。
-// 类型与 reqId 同时匹配，直播凭据响应不能投递给回放等待者。
-// 等待者负责校验响应的目的、观看者和存储范围，此处不作宽松回退。
+// 类型与 reqId 同时匹配，封面工作者继续检查上传授权的内容。
 // 响应槽已满时丢弃重复副本，原始请求身份和重试节奏保持不变。
 func (l *liveCoordinator) resolve(e cubee.Envelope) {
 	l.requestMu.Lock()

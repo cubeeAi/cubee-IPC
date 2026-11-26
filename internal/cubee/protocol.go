@@ -91,6 +91,8 @@ type Envelope struct {
 	Timestamp *Seconds `json:"ts"`
 	// Payload 的内容约束由具体命令处理器补充校验。
 	Payload json.RawMessage `json:"payload"`
+	// MediaConnection 仅供启动观看的 cmd 使用，由观看协调器校验并在内存消费。
+	MediaConnection json.RawMessage `json:"mediaConnection,omitempty"`
 	// OK 仅用于响应；命令中携带响应字段时不会执行。
 	OK      *bool  `json:"ok,omitempty"`
 	Code    string `json:"code,omitempty"`
@@ -181,7 +183,6 @@ func ConfigResponse(e Envelope, id, requestID string) (Configuration, error) {
 	return cfg, nil
 }
 
-// Credentials are only obtained through the trusted per-viewing req/resp path.
 // SessionCredentials 表示平台对本次观看授予的短期发布凭据。
 // 会话、房间、设备身份及有效期由设备层再次核对。
 // Token 不应持久化或输出到正常日志。

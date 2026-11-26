@@ -2,7 +2,7 @@
 
 ## Cubee MQTT
 
-基础连接仍以 [服务端交接](server-handoff-20261116.md)为准；本轮候选采用用户交付模型、[#66](https://github.com/cubeeAi/AiBot/issues/66)及本次确认的差异。审查副本 [RNHLKVOHWCHQ.tsl.json](../configs/products/RNHLKVOHWCHQ.tsl.json)含 14 个属性、7 个服务、5 个事件（录像删除与格式化进度的新增定义见[删除同步方案](recording-deletion-sync-20261121.md)）；导入模型不代表后端接口已经上线。CPU / 进程内存 / MMZ 仍不属于产品遥测属性。
+基础连接仍以 [服务端交接](server-handoff-20261116.md)为准；本轮候选采用用户交付模型、[#66](https://github.com/cubeeAi/AiBot/issues/66)及本次确认的差异。审查副本 [RNHLKVOHWCHQ.tsl.json](../configs/products/RNHLKVOHWCHQ.tsl.json)包含产品属性、设备服务及事件（录像删除与格式化进度的新增定义见[删除同步方案](recording-deletion-sync-20261121.md)）；导入模型不代表后端接口已经上线。CPU / 进程内存 / MMZ 仍不属于产品遥测属性。
 
 设备连接 mqtt.cubee.chat:8883，验证 TLS 证书链与主机名；ClientId = Username = deviceId，密码为设备密钥。绑定授权码不作为 MQTT 密码，密钥不写日志。
 
@@ -20,13 +20,12 @@ ACCEPTED 表示接单，DONE 表示实际执行完成，与 MQTT PUBACK 不同�
 
 ## IPC 观看与 LiveKit 凭据
 
-服务端已经交付正式合同；本工程 MQTT TLS/getConfig 已实板验证，C 后端已实板取得真实 H.264；RTC 和按次观看状态机已有源码与主机验证，真实客户端播放已验收，含 0.1.1 主控切换后的手机复验。完整报文与 API 以服务端 [IPC 直播接入](https://github.com/cubeeAi/AiBot/blob/66ad964118c671d4c1d386d136755c88c8ba6f02/doc/接入/设备/IPC直播接入.md) 为准。
+新固件联调使用已包含并行入房实现的 Core。建会与短期凭据约定见 [AiBot #71 联调交接](https://github.com/cubeeAi/AiBot/issues/71#issuecomment-7190154267)。
 
-1. 用户在 Cubee 客户端发起观看，平台分配独立 `sessionId` 并下发 `startLive`，载荷含 `sessionId` 和可选 `supportedVideoCodecs`。
-2. 设备校验并预留容量后，对原命令回 ACCEPTED；准备中的观看也占容量，超额回 BUSY。
-3. 设备用新的设备请求 reqId 发送 startLiveSession，payload.sessionId 取自原命令，从受信任 resp 领取本次凭据。
-4. 入房、发布所选编码的 camera 轨道并交付首个可恢复 IDR 后，才对原 startLive 回 DONE；客户端收到真实视频帧才显示播放中。
-5. `stopLive` 只释放匹配的 `sessionId`。关闭摄像头许可时会结束当前观看。
+1. 客户端发起建会，Core 分配独立 `sessionId`，随建会响应交付客户端观看凭据。Core 向设备下发 `startLive`，`payload` 含 `sessionId` 和可选 `supportedVideoCodecs`，发布凭据位于 MQTT 信封顶层 `mediaConnection`。
+2. 设备核对本次会话、房间、设备身份和短期凭据。接纳并预留容量后，以原命令 `reqId` 回 `ACCEPTED`。准备中的观看占容量，超额回 `BUSY`。
+3. 设备直接加入授权房间，发布所选编码的 camera 轨道并向 SDK 交付首个可恢复 IDR 后，对原 `startLive` 回 `DONE`。客户端收到真实视频帧后显示播放。
+4. `stopLive` 只释放匹配的 `sessionId`。关闭摄像头许可时会结束当前观看。
 
 `supportedVideoCodecs` 接受最多两个小写编码名 `h264`、`h265`。包含 `h265` 时选 H.265，省略、空数组或仅声明 `h264` 时选 H.264。同一会话首次接单确定编码，同一 `reqId` 的重投沿用原回执。如果客户端声明 H.265 后协商或解码失败，结束原会话，再以 `["h264"]` 和新的会话身份重建一次。设备协议按 [Issue #3](https://github.com/cubeeAi/cubee-IPC/issues/3) 更新，上游应同步使用新的建会载荷。
 
@@ -34,7 +33,7 @@ ACCEPTED 表示接单，DONE 表示实际执行完成，与 MQTT PUBACK 不同�
 
 凭据含 sessionId、room、livekitUrl、token、identity、expiresAt，新入房有效期 120 秒，expiresAt 为 UTC ISO 8601。已连接会话不能只依赖 Token 到期回收。凭据不进入 ACK、遥测、持久状态或普通日志，设备不保存 LiveKit API Secret。
 
-手动 Token 仅用于隔离媒体库的辅助调试，正式联调采用平台预留及 req/resp 流程。视频、SDP、ICE 不经 MQTT 传输。桌面 Python demo 的 RGB 编码和默认 3 路容量不作为板端接口或资源结论。
+手动 Token 仅用于隔离媒体库的辅助调试，正式联调使用平台随建会签发的凭据。视频、SDP、ICE 不经 MQTT 传输。桌面 Python demo 的 RGB 编码和默认 3 路容量不作为板端接口或资源结论。
 
 ## 直播画质控制
 
@@ -214,9 +213,9 @@ schema 2 引入独立 recordingId、实际 AAC 标记和冻结事件。0.3.5 开
 
 事件长于卡内可保留时长时，循环覆盖最旧的已完成物理段。录像器暂留其检测索引，窗口结束时一起上报；已淘汰的视频从可播范围移除。待冻结的历史索引最多 16,384 份、合计 64 MiB；预算耗尽会报告存储错误。掉电恢复使用同一事件身份完成已持久化部分的上报。
 
-## 全时录像回放候选
+## 录像回放
 
-独立回放建会使用 startPlayback / startPlaybackSession / stopPlayback，实际播放控制走 cubee.ipc.playback.v1；设备与直播共用观看槽，不取得现场采集引用。复用 recordingId 与真实 ranges，支持无声一倍速播放、暂停、IDR 拖动和恢复。实现、取消与循环覆盖约束、完整协议入口及平台配套边界见 [设备端全时回放](playback.md)。代码接入和构建通过不等于客户端实板播放已验收。
+独立回放会话由 startPlayback / stopPlayback 管理，实际播放控制走 cubee.ipc.playback.v1；设备与直播共用观看槽，不取得现场采集引用。复用 recordingId 与真实 ranges，支持无声一倍速播放、暂停、IDR 拖动和恢复。实现、取消与循环覆盖约束、完整协议入口及平台配套边界见 [设备端全时回放](playback.md)。代码接入和构建通过不等于客户端实板播放已验收。
 ## OSD 三种模式（2026-11-18，MAIN 0.3.6 已部署）
 
 新增可读写 `osdMode`，取值 `off`（关闭两层）、`time`（仅左上角时间）、`timeLogo`（时间及右下角固定 Cubee 水印）。复用现有 `timeZone` 和 `timeFormat`：按 IANA 地区转换，`24h` 输出 `YYYY-MM-DD HH:mm:ss`，`12h` 输出 `YYYY-MM-DD hh:mm:ss AM/PM`。关闭 OSD 时修改时间设置仍保持隐藏；切换模式不改变时区、小时制、UTC 时钟或历史录像。

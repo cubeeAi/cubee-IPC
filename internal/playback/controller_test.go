@@ -113,9 +113,11 @@ func (m *memoryTransport) counts() (int, int) {
 // closeOnce 保证取消与正常结束不会重复减少活动数。
 // 样本只用于控制时序，不声称人工载荷可被标准解码器播放。
 type memoryReader struct {
-	info      recording.PlaybackInfo
-	at        time.Time
-	n         int
+	info recording.PlaybackInfo
+	at   time.Time
+	n    int
+	// firstRead 供并行入房回归确认首个 AU 已读取，默认无需通知。
+	firstRead chan struct{}
 	closeOnce sync.Once
 	onClose   func()
 }
@@ -138,6 +140,9 @@ func (r *memoryReader) Next(ctx context.Context) (recording.PlaybackFrame, error
 	flags := uint16(0)
 	if r.n == 0 {
 		flags = media.FlagKeyframe
+		if r.firstRead != nil {
+			close(r.firstRead)
+		}
 	}
 	f := recording.PlaybackFrame{Frame: media.Frame{Kind: media.H264, Flags: flags, DurationUS: 10000, Payload: []byte{1}}, At: r.at.Add(time.Duration(r.n) * 10 * time.Millisecond), Range: r.info.Range}
 	// 第一帧携带样本，使有声会话测试实际经过解码与音频发送入口。

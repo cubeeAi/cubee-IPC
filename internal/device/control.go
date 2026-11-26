@@ -470,11 +470,10 @@ func (c *controller) session(ctx context.Context, client mqtt.Client) error {
 			if err != nil {
 				continue
 			} // Never log raw input or credential payloads.
-			// startPlaybackSession 的响应与直播凭据一样按原 reqId 匹配。
-			// 分派只投递到有界等待槽，实际响应字段由所属工作者核验。
-			// 此处不记录原始授权载荷，也不从返回值更改设备固定 Topic。
-			// 响应先供按次媒体授权匹配，再尝试匹配 getConfig。
-			// 无关或失配响应不会覆盖现有平台配置。
+			// 响应分别投递给封面授权等待者和 getConfig；观看凭据只从 cmd 读取。
+			if len(e.MediaConnection) != 0 && m.Topic != c.topics.Command {
+				continue
+			}
 			if m.Topic == c.topics.Response {
 				if c.live != nil {
 					c.live.resolve(e)

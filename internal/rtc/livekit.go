@@ -8,11 +8,11 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
-	"github.com/cubeeAi/cubee-IPC/internal/audio"
 	"net/url"
 	"sync"
 	"time"
 
+	"github.com/cubeeAi/cubee-IPC/internal/audio"
 	"github.com/cubeeAi/cubee-IPC/internal/cubee"
 	"github.com/cubeeAi/cubee-IPC/internal/media"
 	lklog "github.com/livekit/protocol/logger"
@@ -137,10 +137,10 @@ func New(options Options) (Client, error) {
 	return &client{closeDone: make(chan struct{}), options: options, base: binary.LittleEndian.Uint32(seed[:]), viewers: make(map[string]struct{}), voiceInput: make(chan voicePacket, 16)}, nil
 }
 
-// validateCredentials 检查来自可信授权路径的媒体连接字段。
+// ValidateCredentials 检查来自可信启动命令的媒体连接字段。
 // 只允许 wss、有效服务主机和有界的身份、房间与 Token。
 // 凭据必须尚未到期；房间与设备的业务绑定由上层继续校验。
-func validateCredentials(c cubee.SessionCredentials) error {
+func ValidateCredentials(c cubee.SessionCredentials) error {
 	// 授权 URL 也须校验安全协议和字段边界。
 	// 可信来源不免除本地输入检查。
 	u, err := url.Parse(c.LiveKitURL)
@@ -194,7 +194,7 @@ func (c *client) updateViewer(participant *lksdk.RemoteParticipant, present bool
 // 入房后复核实际房间和本地身份，再创建并发布预编码轨道。
 // 只有 PeerConnection 已连接且轨道已绑定时才返回成功。
 func (c *client) Join(ctx context.Context, credentials cubee.SessionCredentials) error {
-	if err := validateCredentials(credentials); err != nil {
+	if err := ValidateCredentials(credentials); err != nil {
 		return err
 	}
 	// 已经取消时不创建房间或发起连接。

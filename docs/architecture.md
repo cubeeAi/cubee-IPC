@@ -18,7 +18,7 @@ C 层管理硬件和编码，Go 层传输已经编码的媒体。视频不经过
 
 已固定官方 LiveKit server-sdk-go/v2 v2.19.0/Pion，完成平台 Token 入房、预编码 H.264 发布及关键帧反馈。候选新增受 #65 控制的 Opus 发布及精确 viewer/SID 订阅，媒体执行仍由 C 独占；功能需配套部署与真实双向验收。
 
-MQTT 适配遵循正式 [服务端交接](server-handoff-20261116.md)：平台按次下发 startLive，设备预留容量并 ACCEPTED，再用 startLiveSession 获取本次房间凭据；入房/发布/首帧准备后才 DONE。每次观看独立 sessionId、房间和媒体连接，首路容量为 1，准备态占容量。自动触发 AI 语音会话不属于监控启动流程。
+按 [AiBot #71 联调交接](https://github.com/cubeeAi/AiBot/issues/71#issuecomment-7190154267)，Core 建会时分别签发双方的短期入房凭据。固件从启动命令顶层的 mediaConnection 校验本次授权，接纳后直接加入对应房间。直播首帧交给 SDK 后回 DONE。回放通过独立控制通道报告选片和媒体状态。每次观看独立 sessionId、房间和媒体连接，首路容量为 1，准备态占容量。自动触发 AI 语音会话不属于监控启动流程。
 
 网络端点只来自显式配置，样例使用不可用的 example.invalid 域名。不会内置厂商云或默认公共 STUN/TURN。通过自有 LiveKit 的 DTLS-SRTP 属于传输加密；尚未实现 E2EE，不宣称 SFU 无法接触媒体。
 

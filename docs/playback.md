@@ -1,6 +1,6 @@
 # 设备端全时录像回放
 
-本稿说明 cubee-IPC 的实际实现与联调入口。完整线协议以 AiBot 的 [IPC 录像回放接入](https://github.com/cubeeAi/AiBot/blob/develop/doc/接入/设备/IPC录像回放接入.md)为准，三个服务定义见 [增量 TSL](../configs/products/RNHLKVOHWCHQ.playback.partial.tsl.json)。添加物模型与实现、部署服务端凭据接口是不同步骤。
+本稿记录 cubee-IPC 的实现和联调入口。建会、起播及预热按 [AiBot #71 联调交接](https://github.com/cubeeAi/AiBot/issues/71#issuecomment-7190154267)执行，需使用已包含并行入房实现的 Core。回放命令见 [增量 TSL](../configs/products/RNHLKVOHWCHQ.playback.partial.tsl.json)。
 
 ## 当前范围
 
@@ -14,20 +14,18 @@
 
 ## 接入链路
 
-1. Core 下发 startPlayback，载荷为 sessionId、source=local、storageId=sd0、channel=0。
-2. 设备持久记录 ACCEPTED，通过 MQTT startPlaybackSession 申请本次凭据。
-3. 严格校验 purpose=playback、精确房间/设备/观看者、来源与两个有效期，加入独立控制房间。
-4. 控制处理器就绪后对原命令回 DONE。此时 idle，尚未发布视频。
-5. 客户端定向发送 playback.state.get，再根据已有录像索引发送 playback.open。
-6. 实际文件、IDR 与首帧交付 SDK 成功后返回 COMPLETED，状态绑定当前 generation 和真实 track SID。
-7. 平台 stopPlayback、观看者离房、MQTT/RTC 断线、到期或全局关闭均取消读取并退房；资源释放后才最终确认。
+1. Core 下发 `startPlayback`，`payload` 含 `sessionId`、`source=local`、`storageId=sd0`、`channel=0`，可附 `initialPlayback: {recordingId, positionAt}`。设备发布凭据位于 MQTT 信封顶层 `mediaConnection`。
+2. 设备校验用途、房间、设备与观看者身份、存储作用域及两个有效期，回 `ACCEPTED` 后直接入房。控制处理器和设备房间就绪后回 `DONE`。同一启动 `reqId` 重投只重放业务回执。
+3. 指定起播目标时，设备在入房期间读取录像并定位首个可解码帧。观察到本次观看者后，设备发布代次 1 的视频轨道，并通过 `playback.state` 报告实际起播位置和 Track SID 或读取失败。同一份起播目标随建会提交一次即可。
+4. 省略 `initialPlayback` 时，设备观察到本次观看者后主动发送可靠的 `playback.state`，其中包含 `generation=0`、完整 `state` 和 `capabilities`。客户端可直接在本次房间发 `playback.open`，使用 `playback.state.get` 恢复状态。
+5. 平台 `stopPlayback`、观看者离房、MQTT/RTC 断线、到期或全局关闭均取消读取并退房。停止命令在资源释放后回 `DONE`。
 
 data topic 为 cubee.ipc.playback.v1，完整 UTF-8 JSON 上限 4096 字节。视频使用录像原编码，历史音频使用独立的标准 Opus WebRTC 轨道；控制不传文件字节，语音 topic 的 1024 字节限制不变。
 
 ## C 端播放录像声音
 
-1. 调用 `POST /api/devices/{deviceId}/playback/sessions`，请求体传 `{"source":"local","storageId":"sd0","channel":0,"audioAllowed":true}`。以返回的授权为准。等 `startPlayback` 的业务状态到达 `DONE`，再用 `sessionId` 调用 `POST /api/devices/{deviceId}/playback/token`，以观看者身份加入独立的回放房间。
-2. 在 `cubee.ipc.playback.v1` 上向本设备的 LiveKit identity 定向、可靠发送 `playback.state.get`。收到 `capabilities.audio=true` 和 `capabilities.audioAllowed=true` 后，在原有 `playback.open` 信封的 payload 增加 `"audioEnabled":true`。传实际 `recordingId`、UTC 毫秒 `positionAt` 和最新 `expectedGeneration`。省略音频选项时按静音打开。
+1. 调用 `POST /api/devices/{deviceId}/playback/sessions`，请求体传 `{"source":"local","storageId":"sd0","channel":0,"audioAllowed":true}`。使用建会响应中的 `connection` 立即加入独立回放房间，同步监听建会命令的失败或超时。
+2. 从设备主动状态或 `playback.state.get` 的回执取得能力。收到 `capabilities.audio=true` 和 `capabilities.audioAllowed=true` 后，在原有 `playback.open` 信封的 payload 增加 `"audioEnabled":true`。传实际 `recordingId`、UTC 毫秒 `positionAt` 和最新 `expectedGeneration`。省略音频选项时按静音打开。
 3. 收到设备发来的 `type="ack"`、`payload.code="COMPLETED"`（`ackOf` 对应本次请求），或同步到最新 `playing` 状态后，用该代 `state.audioTrackSid` 匹配该设备发布的远端 `playback.audio`。订阅并开启本地输出，视频对应 `videoTrackSid`。轨道发布回调可能早于 ACK，保留当前 publication 并在状态改变时重新匹配。Web 在用户点击“播放声音”时调用 LiveKit 的 `room.startAudio()`，把已订阅音轨 attach 到未静音的音频元素。移动端使用 SDK 的远端音轨播放和系统媒体输出，无须申请麦克风权限。
 4. 暂停、停止或切换代次时解除旧轨绑定；恢复或拖动后按新 SID 重新订阅。若只是暂时静音，可直接静音本地输出。原本以无声选项打开的录像要开启声音，需用当前代次和位置重新发送有声 `playback.open`。
 5. `AUDIO_NOT_ALLOWED` 表示本次会话缺少历史听音授权，`NO_AUDIO_TRACK` 表示文件没有音轨，`UNSUPPORTED_AUDIO` 表示设备缺少回放解码能力。若用户选择继续看画面，用新的请求和最新代次以 `audioEnabled=false` 打开。
@@ -60,7 +58,7 @@ data topic 为 cubee.ipc.playback.v1，完整 UTF-8 JSON 上限 4096 字节。�
 
 每个开始发送的新代次创建新视频 SID，暂停取消发布，恢复与拖动重新发布。客户端只能呈现最新代次状态绑定的 SID，不能以 ACK 到达顺序推断旧 RTP 已排空。
 
-准备与清理共用接单后五秒预算；底层内核 I/O 仍未退出时保留观看容量，不把 context 超时当成资源已释放。清理失败即使来自旧代次也结束房间。结果缓存同时限制 128 条、256 KiB，保留最终结果至少六十秒；发送者序号水位保留到本会话结束。
+data 操作的准备与清理共用接单后五秒预算。建会起播的本地准备和观看者就绪后的发布各有五秒预算，首次等待观看者最多三十秒。底层内核 I/O 仍未退出时保留观看容量，不把 context 超时当成资源已释放。清理失败即使来自旧代次也结束房间。结果缓存同时限制 128 条、256 KiB，保留最终结果至少六十秒；发送者序号水位保留到本会话结束。
 
 ## 验证与上板
 

@@ -68,6 +68,8 @@ type selection struct {
 // completed 防止首帧成功后又返回失败的重复最终 ACK。
 // timedOut 防止超时取消之后的迟到 ready 反转失败结果。
 type operation struct {
+	// initial 由 MQTT 建会触发，结果通过设备状态发送，未接收 data 请求。
+	initial             bool
 	acceptedAt          time.Time // 控制循环接纳时的单调时钟，供准备工作者计算排队耗时。
 	req                 request
 	gen                 uint64
@@ -109,6 +111,8 @@ type Controller struct {
 	desired                selection
 	lastSeen, lastProgress time.Time
 	ctx                    context.Context
+	// 首份状态交给可靠 data 通道后开放初始代次。发送者关闭通道，读取者只等待。
+	initialPublish chan struct{}
 }
 
 // New 不打开文件、不入房，创建后即可安全接纳回调入队。
@@ -135,7 +139,10 @@ func New(o Options) (*Controller, error) {
 			return nil, errors.New("invalid playback viewer identity")
 		}
 	}
-	return &Controller{options: o, in: make(chan input, 16), out: make(chan output, 32), results: make(chan workerEvent, 4), fatal: make(chan error, 1), cache: make(map[string]*cached),
+	if o.Initial != (InitialPlayback{}) && !o.Initial.Valid() {
+		return nil, errors.New("invalid initial playback target")
+	}
+	return &Controller{options: o, in: make(chan input, 16), out: make(chan output, 32), results: make(chan workerEvent, 4), fatal: make(chan error, 1), cache: make(map[string]*cached), initialPublish: make(chan struct{}),
 		state: State{Phase: "idle", Source: "local", StorageID: o.StorageID, Channel: o.Channel, Rate: 1, GapPolicy: "skip"}}, nil
 }
 
@@ -225,7 +232,7 @@ func (c *Controller) message(kind, ackOf string, payload any) []byte {
 func (c *Controller) reply(r request, ok bool, code string, generation uint64, capabilities bool) {
 	payload := map[string]any{"ok": ok, "code": code, "generation": generation, "state": c.state}
 	if capabilities {
-		payload["capabilities"] = map[string]any{"video": true, "audio": c.options.OpenAudio != nil, "audioAllowed": c.options.AudioAllowed, "rates": []int{1}, "seekPrecision": "keyframe"}
+		payload["capabilities"] = c.capabilities()
 	}
 	// 入队和真正 SDK 发送分别记录，避免把本地编码当作客户端已经收到。
 	c.traceAck(r, ok, code, generation)
@@ -239,6 +246,11 @@ func (c *Controller) reply(r request, ok bool, code string, generation uint64, c
 		}
 	}
 	c.emit(data, true)
+}
+
+// capabilities 返回主动状态与查询回执共用的能力和本会话音频授权。
+func (c *Controller) capabilities() map[string]any {
+	return map[string]any{"video": true, "audio": c.options.OpenAudio != nil, "audioAllowed": c.options.AudioAllowed, "rates": []int{1}, "seekPrecision": "keyframe"}
 }
 
 // changed 可靠上报完整实际状态，不依赖客户端高频轮询。
@@ -261,8 +273,13 @@ func (c *Controller) finish(o *operation, ok bool, code string) {
 		return
 	}
 	o.completed = true
-	c.reply(o.req, ok, code, o.gen, false)
+	if !o.initial {
+		c.reply(o.req, ok, code, o.gen, false)
+	}
 }
+
+// errPlaybackAuthorizationExpired 是有效期主动结束整个观看时的固定诊断。
+var errPlaybackAuthorizationExpired = errors.New("playback authorization expired")
 
 // Run 启动一个发送者和最多一个读取工作者，取消先断房再等待清理。
 // 即使底层文件系统调用迟迟未返回，函数也不提前释放设备观看槽。
@@ -280,10 +297,44 @@ func (c *Controller) Run(parent context.Context) error {
 	if !c.started.CompareAndSwap(false, true) {
 		return errors.New("playback controller already used")
 	}
-	ctx, cancel := context.WithCancel(parent)
+	ctx, cancel := context.WithDeadlineCause(parent, c.options.ActiveUntil, errPlaybackAuthorizationExpired)
 	c.ctx = ctx
-	c.lastSeen = time.Now()
 	var sends sync.WaitGroup
+	defer func() {
+		cancel()
+		c.options.Transport.Invalidate(MaxInteger)
+		if c.active != nil {
+			c.active.cancel()
+		}
+		_ = c.options.Transport.Close()
+		if c.active != nil {
+			<-c.active.done
+		}
+		sends.Wait()
+	}()
+	if initial := c.options.Initial; initial != (InitialPlayback{}) {
+		target, _ := openingSelection(initial.RecordingID, initial.PositionAt)
+		c.accept(request{Type: "playback.open"}, target, time.Now(), true)
+	}
+	// 允许初始读取与入房重叠；收到的控制包和读取结果在就绪前留在有界队列。
+	startAfterState := c.options.Ready != nil
+	if startAfterState {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-c.options.Ready:
+		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		c.traceState()
+		c.emit(c.message("playback.state", "", map[string]any{
+			"generation": c.state.Generation, "state": c.state, "capabilities": c.capabilities(),
+		}), true)
+	} else {
+		close(c.initialPublish)
+	}
+	c.lastSeen = time.Now()
 	sends.Add(1)
 	go func() {
 		defer sends.Done()
@@ -299,31 +350,20 @@ func (c *Controller) Run(parent context.Context) error {
 					c.fail(err)
 					return
 				}
+				// 可靠通道完成首份快照的发送后，才解除冷启动媒体发布门禁。
+				if startAfterState {
+					close(c.initialPublish)
+					startAfterState = false
+				}
 			}
 		}
 	}()
-	defer func() {
-		cancel()
-		c.options.Transport.Invalidate(MaxInteger)
-		if c.active != nil {
-			c.active.cancel()
-		}
-		_ = c.options.Transport.Close()
-		if c.active != nil {
-			<-c.active.done
-		}
-		sends.Wait()
-	}()
-	until := time.NewTimer(time.Until(c.options.ActiveUntil))
-	defer until.Stop()
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
-		case <-until.C:
-			return errors.New("playback authorization expired")
+			return context.Cause(ctx)
 		case err := <-c.fatal:
 			return err
 		case p := <-c.in:
@@ -346,7 +386,7 @@ func (c *Controller) Run(parent context.Context) error {
 			}
 			// prepare 超时先撤销目标，底层读取晚返回也不能转成 COMPLETED。
 			// active 继续保留到 done，避免 context 超时制造第二个并发读取器。
-			if c.active != nil && !c.active.completed && now.After(c.active.deadline) {
+			if c.active != nil && !c.active.initial && !c.active.completed && now.After(c.active.deadline) {
 				c.active.timedOut = true
 				c.active.cancel()
 				c.state.Phase, c.state.ErrorCode = "error", "PREPARE_TIMEOUT"
@@ -491,6 +531,11 @@ func (c *Controller) handle(body []byte) {
 		c.reply(r, false, "RESOURCE_LIMIT", c.state.Generation, false)
 		return
 	}
+	c.accept(r, target, now, false)
+}
+
+// accept 为控制请求或建会起播分配新代次，同一读取器串行执行选片和替换。
+func (c *Controller) accept(r request, target selection, now time.Time, initial bool) {
 	c.state.Generation++
 	c.options.Transport.Invalidate(c.state.Generation)
 	// 任何旧请求的最终 ACK 都不能把旧 SID 标成新的有效代次。
@@ -502,7 +547,7 @@ func (c *Controller) handle(body []byte) {
 	// 最新目标覆盖的是尚未运行的意图，没有需要抢关的文件资源。
 	// 旧请求仍须得到最终结果，否则客户端会把被取代误当网络超时。
 	oldPending := c.pending
-	o := &operation{req: r, gen: c.state.Generation, target: target, kind: r.Type, done: make(chan struct{}), acceptedAt: now, deadline: now.Add(5 * time.Second)}
+	o := &operation{initial: initial, req: r, gen: c.state.Generation, target: target, kind: r.Type, done: make(chan struct{}), acceptedAt: now, deadline: now.Add(5 * time.Second)}
 	c.desired = target
 	c.state.Phase, c.state.ErrorCode, c.state.Reason = "preparing", "", ""
 	c.state.VideoTrackSID, c.state.AudioTrackSID, c.state.NextAvailableAt = nil, nil, nil
@@ -521,10 +566,22 @@ func (c *Controller) handle(body []byte) {
 	// 旧请求的最终回执也附带新意图的完整状态，不能混用旧选片与新代次。
 	c.finish(c.active, false, "SUPERSEDED")
 	c.finish(oldPending, false, "SUPERSEDED")
-	c.reply(r, true, "ACCEPTED", o.gen, false)
-	c.changed()
+	// 建会起播使用主动状态，只有实际收到的 data 请求才需要 ACCEPTED。
+	if !initial {
+		c.reply(r, true, "ACCEPTED", o.gen, false)
+		c.changed()
+	}
 	c.pending = o
 	c.launch()
+}
+
+// openingSelection 将冷启动与 data open 的必填参数归一为静音、一倍速起播目标。
+func openingSelection(id, at string) (selection, bool) {
+	position, err := parseAt(at)
+	if length := utf8.RuneCountInString(id); length < 1 || length > 64 || err != nil {
+		return selection{}, false
+	}
+	return selection{id: id, at: position, play: true, gap: "skip"}, true
 }
 
 // target 只解析意图，不猜测磁盘是否存在；磁盘失败在受理后的工作者返回。
@@ -546,19 +603,17 @@ func (c *Controller) target(kind string, p params) (selection, string) {
 		return selection{}, ""
 	}
 	if kind == "playback.open" {
-		if utf8.RuneCountInString(p.RecordingID) < 1 || utf8.RuneCountInString(p.RecordingID) > 64 {
+		opened, ok := openingSelection(p.RecordingID, p.Position)
+		if !ok {
 			return t, "BAD_PAYLOAD"
 		}
-		at, err := parseAt(p.Position)
-		if err != nil {
-			return t, "BAD_PAYLOAD"
-		}
-		t = selection{id: p.RecordingID, at: at, play: true, gap: "skip"}
+		t = opened
 		if p.End != "" {
-			t.end, err = parseAt(p.End)
-			if err != nil || !t.end.After(at) {
+			end, err := parseAt(p.End)
+			if err != nil || !end.After(t.at) {
 				return t, "BAD_PAYLOAD"
 			}
+			t.end = end
 		}
 		if p.Play != nil {
 			t.play = *p.Play

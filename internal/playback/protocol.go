@@ -58,12 +58,29 @@ type AudioEncoder interface {
 	Close()
 }
 
+// InitialPlayback 是平台在建会时指定的首个录像与 UTC 毫秒起播位置。
+type InitialPlayback struct {
+	RecordingID string `json:"recordingId"`
+	PositionAt  string `json:"positionAt"`
+}
+
+// Valid 校验逻辑录像标识与定位时间，实际可播区间由读卡工作者检查。
+func (p InitialPlayback) Valid() bool {
+	_, ok := openingSelection(p.RecordingID, p.PositionAt)
+	return ok
+}
+
 // Options 在可信建会后冻结，所有字段在创建 Controller 时校验。
-// 这里的作用域来自已验证的平台响应，不能由 data 消息替换。
+// 这里的作用域来自已验证的平台命令，不能由 data 消息替换。
 // Options 在整个观看生命周期内只读，避免逐请求回查平台。
 // 设备能力与历史音频授权分别保存，许可不会生成尚未实现的编解码器。
 // 读取器工厂只在工作者调用，控制循环不直接等待 TF。
 type Options struct {
+	// Initial 为空时预热控制房间，首次收到选片请求后才读卡。
+	Initial InitialPlayback
+	// Ready 在本设备已入房且观察到获授权观看者后关闭。等待期间可定位首个 IDR。
+	// nil 表示传输已就绪，供已建立控制连接的调用方使用。
+	Ready                               <-chan struct{}
 	DeviceID, SessionID, ViewerIdentity string
 	// 只支持 sd0、通道零的本地全时录像，不能错误映射其他存储。
 	StorageID string

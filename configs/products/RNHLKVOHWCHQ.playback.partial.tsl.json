@@ -54,182 +54,43 @@
             "min": 0,
             "max": 15
           }
+        },
+        {
+          "identifier": "initialPlayback",
+          "name": "回放起播目标",
+          "dataType": "object",
+          "required": false,
+          "specs": {
+            "children": [
+              {
+                "identifier": "recordingId",
+                "name": "录像标识",
+                "dataType": "string",
+                "required": true,
+                "specs": {
+                  "minLength": 1,
+                  "maxLength": 64
+                }
+              },
+              {
+                "identifier": "positionAt",
+                "name": "起播位置",
+                "dataType": "string",
+                "required": true,
+                "specs": {
+                  "minLength": 24,
+                  "maxLength": 24
+                },
+                "description": "采用 UTC ISO 8601 固定三位毫秒。"
+              }
+            ]
+          },
+          "description": "选片冷启动使用。预热控制房间时省略此字段。"
         }
       ],
       "outputParams": [],
-      "description": "Core 完成录像观看授权后下发。设备决定是否接纳，容量不足返回 BUSY；先回 ACCEPTED，取得回放凭据、入房且控制处理器就绪后回 DONE，此时 idle，不表示已经播放。选片、播放、暂停和 seek 使用 WebRTC cubee.ipc.playback.v1，不通过本服务传输媒体。同一 reqId 和载荷重试不重复建会；已结束 sessionId 不可恢复，不影响录像写入与循环覆盖。",
+      "description": "Core 完成录像观看授权后下发。设备决定是否接纳，容量不足返回 BUSY；设备核对 MQTT 信封顶层 mediaConnection 后回 ACCEPTED，入房且控制处理器就绪后回 DONE。回放状态单独报告起播或预热结果。选片、播放、暂停和 seek 使用 WebRTC cubee.ipc.playback.v1，不通过本服务传输媒体。同一 reqId 和载荷重试不重复建会；已结束 sessionId 不可恢复，不影响录像写入与循环覆盖。",
       "sortOrder": 60
-    },
-    {
-      "identifier": "startPlaybackSession",
-      "name": "申请录像回放发布凭据",
-      "direction": "DEVICE_TO_CLOUD",
-      "callType": "async",
-      "riskLevel": 0,
-      "requireConfirm": false,
-      "deprecated": false,
-      "inputParams": [
-        {
-          "identifier": "sessionId",
-          "name": "回放会话标识",
-          "dataType": "string",
-          "required": true,
-          "specs": {
-            "minLength": 1,
-            "maxLength": 80
-          },
-          "description": "使用平台为本次授权回放生成的 sessionId，不使用 recordingId。"
-        }
-      ],
-      "outputParams": [
-        {
-          "identifier": "sessionId",
-          "name": "回放会话标识",
-          "dataType": "string",
-          "required": true,
-          "specs": {
-            "minLength": 1,
-            "maxLength": 80
-          },
-          "description": "使用平台为本次授权回放生成的 sessionId，不使用 recordingId。"
-        },
-        {
-          "identifier": "purpose",
-          "name": "会话用途",
-          "dataType": "enum",
-          "required": true,
-          "specs": {
-            "enumItems": [
-              {
-                "value": "playback",
-                "label": "录像回放"
-              }
-            ]
-          }
-        },
-        {
-          "identifier": "room",
-          "name": "回放房间",
-          "dataType": "string",
-          "required": true,
-          "specs": {
-            "minLength": 1,
-            "maxLength": 512
-          },
-          "description": "使用平台返回值，与本次设备及 sessionId 绑定。"
-        },
-        {
-          "identifier": "livekitUrl",
-          "name": "LiveKit 连接地址",
-          "dataType": "string",
-          "required": true,
-          "specs": {
-            "minLength": 1,
-            "maxLength": 2048
-          },
-          "description": "使用平台返回的 wss 地址。"
-        },
-        {
-          "identifier": "token",
-          "name": "设备回放发布令牌",
-          "dataType": "string",
-          "required": true,
-          "specs": {
-            "minLength": 1,
-            "maxLength": 8192
-          },
-          "description": "本次回放专用短期凭据，不写入日志、遥测或状态文件。"
-        },
-        {
-          "identifier": "identity",
-          "name": "设备媒体身份",
-          "dataType": "string",
-          "required": true,
-          "specs": {
-            "minLength": 1,
-            "maxLength": 256
-          },
-          "description": "精确为 device:{deviceId}。"
-        },
-        {
-          "identifier": "viewerIdentity",
-          "name": "已授权观看者身份",
-          "dataType": "string",
-          "required": true,
-          "specs": {
-            "minLength": 1,
-            "maxLength": 256
-          },
-          "description": "精确为 viewer:{userId}:{sessionId}；设备按 LiveKit 实际发送者校验，userId 按字符串处理。"
-        },
-        {
-          "identifier": "expiresAt",
-          "name": "入房凭据到期时间",
-          "dataType": "string",
-          "required": true,
-          "specs": {
-            "minLength": 1,
-            "maxLength": 32
-          },
-          "description": "UTC ISO 8601 毫秒字符串；不表示已连接参与者自动离房。"
-        },
-        {
-          "identifier": "activeUntil",
-          "name": "回放会话最晚结束时间",
-          "dataType": "string",
-          "required": true,
-          "specs": {
-            "minLength": 1,
-            "maxLength": 32
-          },
-          "description": "UTC ISO 8601 毫秒字符串；到期须停止并释放会话，重试或心跳不延长。"
-        },
-        {
-          "identifier": "source",
-          "name": "录像来源",
-          "dataType": "enum",
-          "required": true,
-          "specs": {
-            "enumItems": [
-              {
-                "value": "local",
-                "label": "本地录像"
-              }
-            ]
-          }
-        },
-        {
-          "identifier": "storageId",
-          "name": "本地存储标识",
-          "dataType": "string",
-          "required": true,
-          "specs": {
-            "minLength": 1,
-            "maxLength": 32
-          },
-          "description": "与 storageInfo 和 recordingIndexed.media 中的本地 storageId 一致。"
-        },
-        {
-          "identifier": "channel",
-          "name": "录像视频通道",
-          "dataType": "int",
-          "required": true,
-          "specs": {
-            "min": 0,
-            "max": 15
-          }
-        },
-        {
-          "identifier": "audioAllowed",
-          "name": "历史音频播放许可",
-          "dataType": "bool",
-          "required": true,
-          "specs": {},
-          "description": "本次会话冻结的历史音频许可，不代表设备已实现历史音频播放。"
-        }
-      ],
-      "description": "仅供已接纳 startPlayback 的认证设备上行申请。设备向 cubee/{deviceId}/req 发送 type=startPlaybackSession，payload 携带原 sessionId；从 cubee/{deviceId}/resp 获取输出字段。Core 核对当前设备、观看者、作用域和有效期；同一 reqId 及载荷重试复用同一会话，不复活已结束或撤销会话。该服务不作为平台下行命令或客户端代领凭据入口。",
-      "sortOrder": 70
     },
     {
       "identifier": "stopPlayback",

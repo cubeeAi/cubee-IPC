@@ -68,8 +68,13 @@ type PlaybackTransport struct {
 	audioLast      uint64
 	closed         bool
 	done           chan struct{}
-	gen            atomic.Uint64
-	needKey        atomic.Bool
+	// viewerReady 只接纳本次授权身份；SDK 回调不等待控制或读卡工作者。
+	viewerReady chan struct{}
+	viewerOnce  sync.Once
+	// dataReady 只由唯一发送者修改，首个主动包可能触发 SDK 发布连接协商。
+	dataReady bool
+	gen       atomic.Uint64
+	needKey   atomic.Bool
 	// base/last 只在媒体工作者串行调用 Start/Write 时访问。
 	base  uint32
 	last  uint64
@@ -84,7 +89,7 @@ type PlaybackTransport struct {
 // 关闭信号提前创建，未入房就取消也能正常收口。
 func NewPlayback(options PlaybackOptions) *PlaybackTransport {
 	quietSDK.Do(func() { lksdk.SetLogger(lklog.GetDiscardLogger()); configureSignalDialer() })
-	return &PlaybackTransport{options: options, done: make(chan struct{})}
+	return &PlaybackTransport{options: options, done: make(chan struct{}), viewerReady: make(chan struct{})}
 }
 
 // Invalidate 仅写入代次，不在控制循环做网络和磁盘工作。
@@ -108,13 +113,17 @@ func (p *PlaybackTransport) Invalidate(generation uint64) { p.gen.Store(generati
 func (p *PlaybackTransport) Join(ctx context.Context, credentials cubee.SessionCredentials) error {
 	// 入房前保持 TLS 与有效期检查，不为联调放宽证书或使用明文地址。
 	// 凭据错误只返回受控诊断，不向日志回显 Token。
-	if err := validateCredentials(credentials); err != nil {
+	if err := ValidateCredentials(credentials); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	cb := lksdk.NewRoomCallback()
+	cb.OnParticipantConnected = func(participant *lksdk.RemoteParticipant) {
+		p.observeViewer(participant.Identity())
+	}
+
 	cb.OnDataPacket = func(data lksdk.DataPacket, params lksdk.DataReceiveParams) {
 		packet, ok := data.(*lksdk.UserDataPacket)
 		// 检查在上层复制前完成，其他 data topic 不占用回放队列。
@@ -139,6 +148,7 @@ func (p *PlaybackTransport) Join(ctx context.Context, credentials cubee.SessionC
 			sender = actual
 		}
 		if sender == p.options.ViewerIdentity && p.options.OnPacket != nil {
+			p.observeViewer(sender)
 			p.options.OnPacket(sender, packet.Topic, packet.Payload)
 		} else {
 			p.senderRejected.Add(1)
@@ -171,6 +181,7 @@ func (p *PlaybackTransport) Join(ctx context.Context, credentials cubee.SessionC
 	case <-ctx.Done():
 		_ = p.Close()
 		<-done
+		room.Disconnect()
 		return ctx.Err()
 	case err := <-done:
 		if err != nil {
@@ -190,8 +201,22 @@ func (p *PlaybackTransport) Join(ctx context.Context, credentials cubee.SessionC
 	}
 	// 在发布第一条轨道前限定订阅者；观看者身份来自后端本次授权。
 	room.LocalParticipant.SetSubscriptionPermission(&livekit.SubscriptionPermission{TrackPermissions: []*livekit.TrackPermission{{ParticipantIdentity: p.options.ViewerIdentity, AllTracks: true}}})
+	// 观看端可能先入房；补查当前参与者以覆盖已经完成的入房。
+	if viewer := room.GetParticipantByIdentity(p.options.ViewerIdentity); viewer != nil {
+		p.observeViewer(viewer.Identity())
+	}
 	return nil
 }
+
+// observeViewer 以 SDK 身份唤醒本次控制和起播，重复回调无需排队。
+func (p *PlaybackTransport) observeViewer(identity string) {
+	if identity == p.options.ViewerIdentity {
+		p.viewerOnce.Do(func() { close(p.viewerReady) })
+	}
+}
+
+// ViewerReady 在 SDK 观察到已授权观看者后关闭，调用方仍须等待本端完成 Join。
+func (p *PlaybackTransport) ViewerReady() <-chan struct{} { return p.viewerReady }
 
 // Start 从实际首帧构造编码能力，发布新 SID 并等待传输真正可写。
 // 首帧由本方法交付 SDK，返回成功不等于观看端已经显示。
@@ -460,7 +485,7 @@ func (p *PlaybackTransport) Stop() error {
 // 正文已经过完整包长度校验，不再次解释业务参数。
 // 定向目标固定为已授权观看者，不能广播给其他设备。
 // 可靠与可丢模式由消息类型决定，不替代业务 ACK。
-// SDK 发布在唯一辅助调用中执行，并受一秒发送预算限制。
+// SDK 首次主动发送含发布侧协商，预算五秒，后续发送仍限制为一秒。
 // 超时或取消先断房，使 SDK 等待解除，再等待该调用返回。
 // 不能用返回 context 错误的方式遗留后台 PublishDataPacket。
 func (p *PlaybackTransport) Send(ctx context.Context, body []byte, reliable bool) error {
@@ -475,7 +500,11 @@ func (p *PlaybackTransport) Send(ctx context.Context, body []byte, reliable bool
 	go func() {
 		done <- room.LocalParticipant.PublishDataPacket(lksdk.UserData(body), lksdk.WithDataPublishReliable(reliable), lksdk.WithDataPublishDestination([]string{p.options.ViewerIdentity}), lksdk.WithDataPublishTopic(playback.Topic))
 	}()
-	timer := time.NewTimer(time.Second)
+	budget := time.Second
+	if !p.dataReady {
+		budget = 5 * time.Second
+	}
+	timer := time.NewTimer(budget)
 	defer timer.Stop()
 	select {
 	case err := <-done:
@@ -484,6 +513,7 @@ func (p *PlaybackTransport) Send(ctx context.Context, body []byte, reliable bool
 			p.traceDataFailure(room, "sdk_publish_error", started)
 			return errors.New("playback data publication failed")
 		}
+		p.dataReady = true
 		return nil
 	case <-ctx.Done():
 		_ = p.Close()

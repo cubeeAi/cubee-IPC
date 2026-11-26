@@ -120,7 +120,8 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 		last := stage
 		advance("")
 		code := result.code
-		if !success && (errors.Is(prepare.Err(), context.DeadlineExceeded) || !time.Now().Before(o.deadline)) {
+		deadline, _ := prepare.Deadline()
+		if !success && (errors.Is(prepare.Err(), context.DeadlineExceeded) || !time.Now().Before(deadline)) {
 			code = "PREPARE_TIMEOUT"
 		}
 		queueTime := time.Duration(0)
@@ -134,7 +135,7 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 			"directory_ms", reads.Directory.Milliseconds(), "lookup_ms", reads.Lookup.Milliseconds(),
 			"index_ms", reads.Index.Milliseconds(), "initialization_ms", reads.Initialization.Milliseconds(),
 			"first_gop_ms", reads.FirstGOP.Milliseconds(), "first_au_ms", durations["read_first_frame"].Milliseconds(),
-			"audio_prepare_ms", durations["decode_audio"].Milliseconds(), "publish_audio_ms", durations["publish_audio"].Milliseconds(),
+			"viewer_wait_ms", durations["wait_viewer"].Milliseconds(), "audio_prepare_ms", durations["decode_audio"].Milliseconds(), "publish_audio_ms", durations["publish_audio"].Milliseconds(),
 			"video_start_ms", durations["publish_video"].Milliseconds())
 	}
 	defer func() {
@@ -194,6 +195,20 @@ func (c *Controller) work(ctx context.Context, o *operation) {
 		report(true)
 		c.notify(ctx, workerEvent{op: o, ready: true, info: info})
 		return
+	}
+	// 建会起播先持有已验证的首帧，等待本次观看者；等待期由会话上下文约束。
+	// 读卡和发布各自有界，重叠的入房时间不会提前耗尽发布预算。
+	if o.initial {
+		advance("wait_viewer")
+		cancelPrepare()
+		select {
+		case <-ctx.Done():
+			result.err = ctx.Err()
+			return
+		case <-c.initialPublish:
+		}
+		prepare, cancelPrepare = context.WithTimeout(ctx, 5*time.Second)
+		defer cancelPrepare()
 	}
 	// 从非零媒体时钟起点发送，避免第一帧与未初始化状态混淆。
 	// 历史 UTC 仍保存在 At，绝不替换成这个传输相对值。

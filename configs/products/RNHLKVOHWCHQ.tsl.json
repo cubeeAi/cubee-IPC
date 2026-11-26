@@ -873,76 +873,6 @@
   ],
   "services": [
     {
-      "identifier": "startLiveSession",
-      "name": "申请直播发布凭据",
-      "callType": "async",
-      "inputParams": [
-        {
-          "name": "观看会话标识",
-          "specs": {
-            "maxLength": 80
-          },
-          "dataType": "string",
-          "identifier": "sessionId",
-          "description": "使用 startLive 下发的 sessionId。"
-        }
-      ],
-      "outputParams": [
-        {
-          "name": "观看会话标识",
-          "specs": {
-            "maxLength": 80
-          },
-          "dataType": "string",
-          "identifier": "sessionId",
-          "description": null
-        },
-        {
-          "name": "直播房间",
-          "specs": {},
-          "dataType": "string",
-          "identifier": "room",
-          "description": null
-        },
-        {
-          "name": "LiveKit 连接地址",
-          "specs": {},
-          "dataType": "string",
-          "identifier": "livekitUrl",
-          "description": null
-        },
-        {
-          "name": "设备发布令牌",
-          "specs": {},
-          "dataType": "string",
-          "identifier": "token",
-          "description": "仅用于本次房间的短期发布凭据，不写入遥测或日志。"
-        },
-        {
-          "name": "设备媒体身份",
-          "specs": {},
-          "dataType": "string",
-          "identifier": "identity",
-          "description": null
-        },
-        {
-          "name": "凭据到期时间",
-          "specs": {},
-          "dataType": "string",
-          "identifier": "expiresAt",
-          "description": "UTC ISO 8601 格式。"
-        }
-      ],
-      "description": "设备接纳观看请求后，通过 cubee/{deviceId}/req 发送 type=startLiveSession，payload 携带 sessionId；从 cubee/{deviceId}/resp 获取房间及发布凭据。同一请求重试保持 reqId 和 payload 不变。",
-      "riskLevel": 0,
-      "riskDescription": null,
-      "requireConfirm": false,
-      "confirmText": null,
-      "deprecated": false,
-      "replacementPropertyIdentifier": null,
-      "sortOrder": 0
-    },
-    {
       "identifier": "startLive",
       "name": "申请观看直播",
       "callType": "async",
@@ -986,7 +916,7 @@
         }
       ],
       "outputParams": [],
-      "description": "申请本次观看，由设备根据可用资源决定是否接纳；容量不足返回BUSY，服务端不配置或计算观看人数上限。同一reqId重复请求不新增观看。执行成功表示设备已完成本次观看准备，房间地址和观看Token由平台授权接口交付。",
+      "description": "申请本次观看，由设备根据可用资源决定是否接纳；容量不足返回BUSY，服务端不配置或计算观看人数上限。同一reqId重复请求不新增观看。设备从 MQTT 信封顶层 mediaConnection 读取本次发布凭据。DONE 表示已入房并向 SDK 交付首个可恢复帧。建会接口同时向客户端交付观看凭据。",
       "riskLevel": 0,
       "riskDescription": null,
       "requireConfirm": false,

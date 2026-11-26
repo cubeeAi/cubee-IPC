@@ -5,125 +5,23 @@ package device
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"log/slog"
-	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/cubeeAi/cubee-IPC/internal/audio"
-	"github.com/cubeeAi/cubee-IPC/internal/cubee"
 	"github.com/cubeeAi/cubee-IPC/internal/media"
-	"github.com/cubeeAi/cubee-IPC/internal/mqtt"
 	"github.com/cubeeAi/cubee-IPC/internal/rtc"
 )
 
-// requestCredentials 为本次 session 请求平台短期发布凭据。
-// 单个请求使用一个随机 reqId，最多发送三次且复用同一报文。
-// 请求表容量为一，响应还须匹配房间、设备身份与三分钟有效期。
-// 返回前总会移除请求表条目，迟到响应无法延长授权生命周期。
-func (l *liveCoordinator) requestCredentials(ctx context.Context, client mqtt.Client, session string) (cubee.SessionCredentials, error) {
-	// 每次新授权生成独立请求身份。
-	// 同次重试继续复用它。
-	var random [16]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		return cubee.SessionCredentials{}, err
-	}
-	// 请求标识不包含设备密钥。
-	// 使用固定长度便于关联响应。
-	id := hex.EncodeToString(random[:])
-	// 授权请求只携带本次 sessionId。
-	// 不通过 MQTT 转发 SDP 或 ICE。
-	packet, err := json.Marshal(struct {
-		Schema    int    `json:"schemaVersion"`
-		ID        string `json:"reqId"`
-		Kind      string `json:"type"`
-		Timestamp int64  `json:"ts"`
-		Payload   struct {
-			Session string `json:"sessionId"`
-		} `json:"payload"`
-	}{1, id, "startLiveSession", time.Now().Unix(), struct {
-		Session string `json:"sessionId"`
-	}{session}})
-	if err != nil {
-		return cubee.SessionCredentials{}, err
-	}
-	// 先登记响应入口，再发 MQTT 请求，避免快速响应先于等待注册。
-	// 请求表由主循环与观看后台共享，所有增删都使用同一把锁。
-	request := &liveRequest{kind: "startLiveSession", response: make(chan cubee.Envelope, 1)}
-	l.requestMu.Lock()
-	// 限制同时在途授权为一个。
-	// 不能让等待中的短期 Token 请求无限增长。
-	credentialPending := false
-	for _, pending := range l.requests {
-		credentialPending = credentialPending || pending.kind == "startLiveSession"
-	}
-	if len(l.requests) >= 2 || credentialPending {
-		l.requestMu.Unlock()
-		return cubee.SessionCredentials{}, errors.New("media credential request capacity exhausted")
-	}
-	// 完成注册后才发送请求。
-	// 锁外网络操作不占用请求表锁。
-	l.requests[id] = request
-	l.requestMu.Unlock()
-	// 成功、拒绝、超时与取消都移除等待身份。
-	// 迟到响应随后会被忽略。
-	defer func() { l.requestMu.Lock(); delete(l.requests, id); l.requestMu.Unlock() }()
-	// 每次等待最多十秒，同时受观看准备上下文限制。
-	// 发布失败直接返回，超时重试不会生成新的操作身份。
-	for attempt := 0; attempt < 3; attempt++ {
-		// QoS 1 成功只代表请求送达。
-		// 仍需等待匹配的业务 DONE。
-		if err := client.Publish(ctx, mqtt.Message{Topic: l.topics.Request, Payload: packet, QoS: 1}); err != nil {
-			return cubee.SessionCredentials{}, err
-		}
-		// 单轮等待受十秒与准备总预算共同约束。
-		// 定时器在提前返回时停止。
-		timer := time.NewTimer(10 * time.Second)
-		select {
-		// 停止观看立即取消取凭据等待。
-		// 不为了重试继续占用平台授权资源。
-		case <-ctx.Done():
-			timer.Stop()
-			return cubee.SessionCredentials{}, ctx.Err()
-		// 通道内容还要重新检查成功条件。
-		// 分派匹配不能替代业务校验。
-		case response := <-request.response:
-			timer.Stop()
-			if response.RequestID != id || response.Type != "startLiveSession" || response.OK == nil || !*response.OK || response.Code != "DONE" {
-				return cubee.SessionCredentials{}, errors.New("media admission request refused")
-			}
-			// 授权载荷严格解码，不接受未知扩展字段。
-			// 失败错误不回显可能包含 Token 的内容。
-			var credentials cubee.SessionCredentials
-			if err := cubee.DecodeJSON(response.Payload, &credentials); err != nil {
-				return credentials, errors.New("invalid media admission response")
-			}
-			// 仅接受当前设备、当前 session 与正式房间命名的凭据。
-			// 过期或过长授权窗口都拒绝，Token 只作长度及结构边界检查。
-			// 真正的签名和房间权限仍由 LiveKit 服务验证。
-			expires, err := time.Parse(time.RFC3339, credentials.ExpiresAt)
-			if err != nil || !expires.After(time.Now()) || expires.After(time.Now().Add(3*time.Minute)) || credentials.SessionID != session || credentials.Room != "ipc/"+l.id+"/"+session || credentials.Identity != "device:"+l.id || len(credentials.Token) > 8192 || strings.Count(credentials.Token, ".") != 2 {
-				return cubee.SessionCredentials{}, errors.New("media admission response does not match this viewing")
-			}
-			// 校验只授予当前调用者本次使用。
-			// 不得保存为后续观看的长期身份。
-			return credentials, nil
-		case <-timer.C:
-		}
-	}
-	return cubee.SessionCredentials{}, context.DeadlineExceeded
-}
-
 // runWatch 管理单次观看的采集、授权和媒体传输。
+// 入房授权在接单时已经核验，准备期间如有会话截止时间则一并约束资源寿命。
 // 准备阶段总预算 45 秒；首帧发出后转入观看生命周期。
 // 所有返回路径都先关闭消费链路、释放观看采集引用，再关闭 done。
 // 仍有录像引用时保持同一 C/MPP 通道运行，最后一位消费者负责停机。
 // 通过 prepared 和 ended 事件通知控制循环，后台不直接写日志状态。
-func (l *liveCoordinator) runWatch(client mqtt.Client, w *liveWatch) {
+func (l *liveCoordinator) runWatch(w *liveWatch, connection mediaConnection) {
 	// 异常路径默认媒体失败。
 	// 只有明确取消或超时才改成对应终态。
 	code := "MEDIA_ERROR"
@@ -168,11 +66,11 @@ func (l *liveCoordinator) runWatch(client mqtt.Client, w *liveWatch) {
 		case <-l.root.Done():
 		}
 	}()
-	// 准备时限覆盖采集、授权、入房和首帧。
+	// 准备时限覆盖采集、入房和首帧。
 	// 不让每个阶段各自追加完整预算。
 	prepare, cancelPrepare := context.WithTimeout(w.ctx, 45*time.Second)
 	defer cancelPrepare()
-	// 先确认真实采集能力，再请求平台发布资格。
+	// 先确认真实采集和编码能力，SDK 才能发布匹配实际格式的轨道。
 	// Start 本身等待有效关键帧。
 	var err error
 	capture, err = l.camera.Acquire(prepare, media.Viewer)
@@ -182,26 +80,10 @@ func (l *liveCoordinator) runWatch(client mqtt.Client, w *liveWatch) {
 		}
 		return
 	}
-	// 阶段只用于诊断，不作为授权依据。
-	// 实际凭据仍来自可信 req/resp。
-	phase = "credentials"
-	// 取 Token 期间监听尚未开始，暂时没有需要消费的主录像帧。
-	// 关闭本会话的排队，避免排队溢出时对 TF 主路额外请求 IDR。
-	// 持有主路引用用于必要的 UHD 复用，但凭据准备不需要排队录像 AU。
+	// 主路引用用于必要的 UHD 复用；准备期停用录像 AU 排队，避免额外请求主路 IDR。
 	capture.SelectPrimaryVideo(false)
-	// 平台拒绝或取凭据超时都会结束本观看。
-	// 不回退到设备自行签 Token。
-	credentials, err := l.requestCredentials(prepare, client, w.session)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			code = "TIMEOUT"
-		}
-		return
-	}
-	// 日志将凭据拒绝与副路没有出帧区分开，分辨率失败不会写出 Token。
 	phase = "video_source"
-	// 取凭据成功再占用 VPSS 副路，避免在 MQTT 重试中持续增加编码负担。
-	// 从首帧验证后的主路规格判断板级能力，旧文件选项可自然保留。
+	// 从首帧验证后的主路规格判断板级能力。
 	mainFormat := l.camera.VideoFormat()
 	video = &liveVideo{camera: l.camera, lease: capture, multistream: mainFormat.Width == 2560 && mainFormat.Height == 1440, codec: w.codec}
 	// 默认标准。只在已经选好经校验的源后才为它建立 SDP 和视频轨道。
@@ -262,7 +144,9 @@ func (l *liveCoordinator) runWatch(client mqtt.Client, w *liveWatch) {
 	// 入房使用同一准备上下文。
 	// 网络超时不能留下无限期观看。
 	phase = "join"
-	if err = transport.Join(prepare, credentials); err != nil {
+	err = transport.Join(prepare, connection.SessionCredentials)
+	connection = mediaConnection{} // SDK 入房结束后即丢弃凭据引用。
+	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			code = "TIMEOUT"
 		}
@@ -271,10 +155,6 @@ func (l *liveCoordinator) runWatch(client mqtt.Client, w *liveWatch) {
 	slog.Info("LiveKit publisher connected", "session_id", w.session)
 	// 成功写首帧之前 MQTT 并未报告观看准备完成。
 	phase = "first_frame"
-	// Do not retain the short-lived token in coordinator state or normal logs.
-	// 完成 Join 后立即清空本地凭据引用。
-	// 正常协调状态只保留 session 等非秘密字段。
-	credentials = cubee.SessionCredentials{}
 	// 入房前的 IDR 只用于声明格式。等本源的新 IDR 再开始发送和确认建会。
 	first, err = video.startFrame(prepare)
 	if err != nil {

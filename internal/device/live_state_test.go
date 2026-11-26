@@ -51,6 +51,36 @@ func liveCommand(id, kind, payload string) cubee.Envelope {
 	return cubee.Envelope{Timestamp: &stamp, SchemaVersion: 1, RequestID: id, Type: kind, Payload: json.RawMessage(payload)}
 }
 
+// viewingCommand 构造具备顶层凭据的测试命令，使用固定虚构 Token 并绑定本地测试设备。
+func viewingCommand(id, kind, payload string) cubee.Envelope {
+	e := liveCommand(id, kind, payload)
+	var scope struct {
+		SessionID string `json:"sessionId"`
+		Source    string `json:"source"`
+		StorageID string `json:"storageId"`
+		Channel   *int   `json:"channel"`
+	}
+	_ = json.Unmarshal(e.Payload, &scope)
+	conn := testMediaConnection(scope.SessionID)
+	if kind == "startPlayback" {
+		audioAllowed := false
+		conn.Purpose, conn.ViewerIdentity = "playback", "viewer:123:"+scope.SessionID
+		conn.ActiveUntil = time.Now().Add(30 * time.Minute).UTC().Format(mediaUTCMillis)
+		conn.Source, conn.StorageID, conn.Channel, conn.AudioAllowed = scope.Source, scope.StorageID, scope.Channel, &audioAllowed
+	}
+	e.MediaConnection, _ = json.Marshal(conn)
+	return e
+}
+
+// testMediaConnection 返回只能用于字段校验的虚构凭据，测试不会用它连接 LiveKit。
+func testMediaConnection(session string) mediaConnection {
+	return mediaConnection{SessionCredentials: cubee.SessionCredentials{
+		SessionID: session, Room: "ipc/fixture/" + session, LiveKitURL: "wss://example.invalid",
+		Token: "header.payload.signature", Identity: "device:fixture",
+		ExpiresAt: time.Now().Add(2 * time.Minute).UTC().Format(mediaUTCMillis),
+	}}
+}
+
 // testLive 创建临时日志和无硬件协调器。
 // enabled 只用于控制状态机测试。
 // 不会启动真实摄像头或 LiveKit。
@@ -115,7 +145,7 @@ func TestLiveBusyReplayAndMatchingStop(t *testing.T) {
 	defer cancel()
 	l.watch = &liveWatch{session: "one", codec: media.CodecH264, ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	f := &liveCaptureClient{}
-	e := liveCommand("second", "startLive", `{"sessionId":"two","supportedVideoCodecs":["h264"]}`)
+	e := viewingCommand("second", "startLive", `{"sessionId":"two","supportedVideoCodecs":["h264"]}`)
 	// 重复提交另一观看的同一命令。
 	// 两次 BUSY 必须拥有同一确认字节。
 	for i := 0; i < 2; i++ {
@@ -168,19 +198,19 @@ func TestLiveJournalCapacityFailsBeforeMutation(t *testing.T) {
 // TestLiveResponseRequiresBothCorrelationFields 验证响应分派。
 // 错误 reqId 或错误类型均不入等待通道。
 // 两者都匹配时只投递一次。
-// 避免配置响应被当成媒体授权。
+// 避免配置响应被当成封面上传授权。
 func TestLiveResponseRequiresBothCorrelationFields(t *testing.T) {
 	l := testLive(t)
-	request := &liveRequest{kind: "startLiveSession", response: make(chan cubee.Envelope, 1)}
+	request := &liveRequest{kind: "getMediaUploadUrl", response: make(chan cubee.Envelope, 1)}
 	l.requests["expected"] = request
 	// 依次注入旧身份和错误类型。
 	// 任何一个字段不匹配都不能进入授权等待。
-	l.resolve(cubee.Envelope{RequestID: "old", Type: "startLiveSession"})
+	l.resolve(cubee.Envelope{RequestID: "old", Type: "getMediaUploadUrl"})
 	l.resolve(cubee.Envelope{RequestID: "expected", Type: "getConfig"})
 	if len(request.response) != 0 {
 		t.Fatal("unrelated response accepted")
 	}
-	l.resolve(cubee.Envelope{RequestID: "expected", Type: "startLiveSession"})
+	l.resolve(cubee.Envelope{RequestID: "expected", Type: "getMediaUploadUrl"})
 	// 正确关联仍须可靠投递。
 	// 过滤不能把所有响应都丢弃。
 	if len(request.response) != 1 {
@@ -249,7 +279,7 @@ func TestLiveCodecSelectionAndSameSessionReplay(t *testing.T) {
 	defer cancel()
 	l.watch = &liveWatch{session: "one", codec: media.CodecH265, ctx: ctx, cancel: cancel}
 	f := &liveCaptureClient{}
-	first := liveCommand("same", "startLive", `{"sessionId":"one","supportedVideoCodecs":["h264"]}`)
+	first := viewingCommand("same", "startLive", `{"sessionId":"one","supportedVideoCodecs":["h264"]}`)
 	// 接单后原包重复只重发原 ACK。换载荷的新意图不能占用已有 reqId。
 	requireLiveCommand(t, l, f, first, "ACCEPTED")
 	original := f.sent[len(f.sent)-1].Payload

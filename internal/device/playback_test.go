@@ -44,12 +44,12 @@ func TestPlaybackAdmissionUsesSharedWatchSlot(t *testing.T) {
 	l, f := testLive(t), &liveCaptureClient{}
 	w := playbackWatch(l, "ps-one")
 	defer w.cancel()
-	requireLiveCommand(t, l, f, liveCommand("matching", "startPlayback", `{"sessionId":"ps-one","source":"local","storageId":"sd0","channel":0}`), "ACCEPTED")
+	requireLiveCommand(t, l, f, viewingCommand("matching", "startPlayback", `{"sessionId":"ps-one","source":"local","storageId":"sd0","channel":0}`), "ACCEPTED")
 	if len(w.starts) != 1 || w.started {
 		t.Fatal("existing playback started another worker")
 	}
-	requireLiveCommand(t, l, f, liveCommand("other", "startPlayback", `{"sessionId":"ps-two","source":"local","storageId":"sd0","channel":0}`), "BUSY")
-	requireLiveCommand(t, l, f, liveCommand("live", "startLive", `{"sessionId":"ls-other"}`), "BUSY")
+	requireLiveCommand(t, l, f, viewingCommand("other", "startPlayback", `{"sessionId":"ps-two","source":"local","storageId":"sd0","channel":0}`), "BUSY")
+	requireLiveCommand(t, l, f, viewingCommand("live", "startLive", `{"sessionId":"ls-other"}`), "BUSY")
 	requireLiveCommand(t, l, f, liveCommand("missing-channel", "startPlayback", `{"sessionId":"ps-one","source":"local","storageId":"sd0"}`), "BAD_PAYLOAD")
 	requireLiveCommand(t, l, f, liveCommand("wrong-channel", "startPlayback", `{"sessionId":"ps-one","source":"local","storageId":"sd0","channel":1}`), "UNSUPPORTED")
 	requireLiveCommand(t, l, f, liveCommand("wrong-storage", "startPlayback", `{"sessionId":"ps-one","source":"local","storageId":"sd1","channel":0}`), "STORAGE_ABSENT")
@@ -60,7 +60,7 @@ func TestPlaybackAdmissionUsesSharedWatchSlot(t *testing.T) {
 	if l.journal.find("matching").Pending || !w.prepared {
 		t.Fatal("prepared playback did not finish admission")
 	}
-	requireLiveCommand(t, l, f, liveCommand("ready-again", "startPlayback", `{"sessionId":"ps-one","source":"local","storageId":"sd0","channel":0}`), "DONE")
+	requireLiveCommand(t, l, f, viewingCommand("ready-again", "startPlayback", `{"sessionId":"ps-one","source":"local","storageId":"sd0","channel":0}`), "DONE")
 }
 
 // TestPlaybackStopWaitsForCleanup 验证 stopPlayback 不能提前释放观看槽。
@@ -150,7 +150,7 @@ func TestPlaybackClosedCameraAndRestart(t *testing.T) {
 }
 
 // TestPlaybackCredentialsFreezeScope 验证响应不能借用直播凭据或换资源。
-// 所有 Token 为无签名的演示字符串，只测试可信 req/resp 后的字段边界。
+// 所有 Token 为无签名的演示字符串，只测试 MQTT 顶层凭据的字段边界。
 // 有效样例只含演示 Token，设备不验证或生成平台签名。
 // 输入绑定当前真实设备、正式房间和当前 session。
 // 两个时间字段采用规范 UTC 毫秒，不与控制秒级字段混用。
@@ -168,25 +168,31 @@ func TestPlaybackCredentialsFreezeScope(t *testing.T) {
 	w := playbackWatch(l, "ps-one")
 	defer w.cancel()
 	channel, audio := 0, false
-	valid := playbackCredentials{SessionCredentials: cubee.SessionCredentials{SessionID: w.session, Room: "ipc/fixture/ps-one", LiveKitURL: "wss://example.invalid", Token: "header.payload.signature", Identity: "device:fixture", ExpiresAt: time.Now().Add(2 * time.Minute).UTC().Format("2006-01-02T15:04:05.000Z")}, Purpose: "playback", ViewerIdentity: "viewer:123:ps-one", ActiveUntil: time.Now().Add(30 * time.Minute).UTC().Format("2006-01-02T15:04:05.000Z"), Source: "local", StorageID: "sd0", Channel: &channel, AudioAllowed: &audio}
-	if err := l.validatePlaybackCredentials(valid, w); err != nil {
-		t.Fatal(err)
+	valid := mediaConnection{SessionCredentials: cubee.SessionCredentials{SessionID: w.session, Room: "ipc/fixture/ps-one", LiveKitURL: "wss://example.invalid", Token: "header.payload.signature", Identity: "device:fixture", ExpiresAt: time.Now().Add(2 * time.Minute).UTC().Format("2006-01-02T15:04:05.000Z")}, Purpose: "playback", ViewerIdentity: "viewer:123:ps-one", ActiveUntil: time.Now().Add(30 * time.Minute).UTC().Format("2006-01-02T15:04:05.000Z"), Source: "local", StorageID: "sd0", Channel: &channel, AudioAllowed: &audio}
+	verify := func(conn mediaConnection) bool {
+		e := liveCommand("start", "startPlayback", `{"sessionId":"ps-one","source":"local","storageId":"sd0","channel":0}`)
+		e.MediaConnection, _ = json.Marshal(conn)
+		validated, code := l.commandMediaConnection(e, w.session)
+		return code == "" && validated.matchesPlayback(*w.playback)
 	}
-	for name, change := range map[string]func(*playbackCredentials){
-		"live-purpose":             func(c *playbackCredentials) { c.Purpose = "live" },
-		"other-room":               func(c *playbackCredentials) { c.Room = "ipc/other/ps-one" },
-		"other-viewer-session":     func(c *playbackCredentials) { c.ViewerIdentity = "viewer:123:ps-other" },
-		"missing-audio-permission": func(c *playbackCredentials) { c.AudioAllowed = nil },
-		"missing-channel":          func(c *playbackCredentials) { c.Channel = nil },
-		"other-storage":            func(c *playbackCredentials) { c.StorageID = "sd1" },
-		"expired-session": func(c *playbackCredentials) {
+	if !verify(valid) {
+		t.Fatal("valid top-level playback authorization refused")
+	}
+	for name, change := range map[string]func(*mediaConnection){
+		"live-purpose":             func(c *mediaConnection) { c.Purpose = "live" },
+		"other-room":               func(c *mediaConnection) { c.Room = "ipc/other/ps-one" },
+		"other-viewer-session":     func(c *mediaConnection) { c.ViewerIdentity = "viewer:123:ps-other" },
+		"missing-audio-permission": func(c *mediaConnection) { c.AudioAllowed = nil },
+		"missing-channel":          func(c *mediaConnection) { c.Channel = nil },
+		"other-storage":            func(c *mediaConnection) { c.StorageID = "sd1" },
+		"expired-session": func(c *mediaConnection) {
 			c.ActiveUntil = time.Now().Add(-time.Second).UTC().Format("2006-01-02T15:04:05.000Z")
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			changed := valid
 			change(&changed)
-			if err := l.validatePlaybackCredentials(changed, w); err == nil {
+			if verify(changed) {
 				t.Fatal("mismatched playback credentials accepted")
 			}
 		})
@@ -201,7 +207,7 @@ func TestCanceledPlaybackIgnoresLatePrepared(t *testing.T) {
 	l, f := testLive(t), &liveCaptureClient{}
 	w := playbackWatch(l, "ps-one")
 	defer w.cancel()
-	requireLiveCommand(t, l, f, liveCommand("start-pending", "startPlayback", `{"sessionId":"ps-one","source":"local","storageId":"sd0","channel":0}`), "ACCEPTED")
+	requireLiveCommand(t, l, f, viewingCommand("start-pending", "startPlayback", `{"sessionId":"ps-one","source":"local","storageId":"sd0","channel":0}`), "ACCEPTED")
 	w.cancel()
 	if err := l.handle(context.Background(), f, liveEvent{kind: "prepared", session: w.session}); err != nil {
 		t.Fatal(err)

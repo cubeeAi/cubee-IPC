@@ -215,7 +215,7 @@ func (j *liveJournal) save() error {
 	return nil
 }
 
-// liveFingerprint 为命令类型和压缩 JSON 载荷生成 SHA-256 摘要。
+// liveFingerprint 为命令类型、载荷和入房授权生成摘要，日志不保存原始凭据。
 // 压缩消除无意义空白，但不会重新排序对象键。
 // 类型与载荷之间加入零字节，避免拼接边界产生歧义。
 func liveFingerprint(e cubee.Envelope) string {
@@ -224,6 +224,12 @@ func liveFingerprint(e cubee.Envelope) string {
 	// 无效 JSON 无法形成有效指纹。
 	if err := json.Compact(&compact, e.Payload); err != nil {
 		return ""
+	}
+	if len(e.MediaConnection) != 0 {
+		compact.WriteByte(0)
+		if err := json.Compact(&compact, e.MediaConnection); err != nil {
+			return ""
+		}
 	}
 	hash := sha256.Sum256(append([]byte(e.Type+"\x00"), compact.Bytes()...))
 	return hex.EncodeToString(hash[:])
