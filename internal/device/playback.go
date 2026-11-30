@@ -39,7 +39,7 @@ type playbackAdmission struct {
 // 没有匹配会话的停止幂等完成，不会关掉后来开始的观看。
 // 相同 sessionId 但用途不同必须拒绝，避免直播与回放串控制。
 // 停止先持久接单再取消，done 之前继续占用观看槽。
-// 启动前检查摄像头全局许可，但回放本身不改变该许可。
+// 回放凭平台授权读取历史文件，设备摄像头许可仅约束现场采集。
 // 只实现 sd0/零通道，其他合法枚举明确返回未支持或存储缺失。
 // 已结束身份不能靠不同 reqId 重新启动。
 // 属性变更和观看准备共享接纳边界，不能绕过已有串行操作。
@@ -107,11 +107,6 @@ func (l *liveCoordinator) playbackCommand(ctx context.Context, client mqtt.Clien
 	// 重新观看必须从平台取得新的会话与短期凭据。
 	if l.journal.isClosed(params.SessionID) {
 		return l.final(ctx, client, e, params.SessionID, false, "SESSION_ENDED")
-	}
-	// 按当前物模型关闭摄像功能会停止所有观看，历史回放也遵守。
-	// 回放请求不能通过纯文件读取的实现绕过该全局许可。
-	if !l.enabled {
-		return l.final(ctx, client, e, params.SessionID, false, "CAMERA_DISABLED")
 	}
 	if l.changing || l.propertyChanging || l.microphoneChanging {
 		return l.final(ctx, client, e, params.SessionID, false, "BUSY")

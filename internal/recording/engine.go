@@ -386,7 +386,7 @@ func (e *Engine) Close() error {
 }
 
 // Finish 提交最后有效参考链并结束文件，但不释放目录与排他锁。
-// 只有正常配置交接调用此方法，失败后仍须 Close 释放存储。
+// 正常停录或切换策略都可保留 Store，失败后仍须关闭存储。
 // 音频没有覆盖尾部时，最后的有效视频参考链仍独立提交。
 func (e *Engine) Finish(reason string) error {
 	if err := e.finishSamples(); err != nil {

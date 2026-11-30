@@ -200,7 +200,7 @@ func (e *Engine) startEvent(h eventHit) error {
 	return nil
 }
 
-// extendEvent 使用最后有效活动更新延录。750ms 与分析器允许一次漏检的在场判定相同。
+// extendEvent 使用最后有效活动更新延录，事件录制窗口的最短延录为 750 毫秒。
 // 关闭提前结束时还要到达目标最后出现时所在物理段的目标边界。
 func (e *Engine) extendEvent(h eventHit, key bool) {
 	w := e.event

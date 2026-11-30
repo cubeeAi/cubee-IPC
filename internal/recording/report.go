@@ -105,6 +105,8 @@ type indexSource struct {
 	Source string `json:"source"`
 	// Storage 当前固定 sd0，用来识别设备槽位而非卷路径。
 	Storage string `json:"storageId"`
+	// VolumeID 取自录像写入时的索引，缺少原始归属的旧报告继续省略。
+	VolumeID string `json:"volumeId,omitempty"`
 	// VideoCodec 来自源索引，未声明的历史包保持原始字段布局。
 	VideoCodec media.VideoCodec `json:"videoCodec,omitempty"`
 	// Ranges 每包至多三十二段；真实缺口不能被总边界覆盖。
@@ -185,7 +187,7 @@ func buildReportsWithPrecision(index Index, stamp int64, mergeRounding bool) ([]
 		lo, hi := part*32, (part+1)*32
 		sources := []indexSource{}
 		if lo < len(ranges) {
-			sources = append(sources, indexSource{Source: "local", Storage: "sd0", VideoCodec: index.VideoCodec, Ranges: ranges[lo:min(hi, len(ranges))]})
+			sources = append(sources, indexSource{Source: "local", Storage: "sd0", VolumeID: index.VolumeID, VideoCodec: index.VideoCodec, Ranges: ranges[lo:min(hi, len(ranges))]})
 		}
 		detections := marks[min(lo, len(marks)):min(hi, len(marks))]
 		params := indexParams{index.RecordingID, 0, "continuous", utcMillis(index.StartUTCUS), utcMillis(index.EndUTCUS),
@@ -517,6 +519,8 @@ func readReport(dir directory, id string) (reportFile, error) {
 	seen := make(map[string]bool)
 	var commonStart, commonEnd, commonMode string
 	var commonStamp int64
+	// 同一发件箱中的来源分片应沿用同一卷，空串表示所有媒体分片均未声明。
+	var commonVolumeID string
 	var commonCodec media.VideoCodec // 同一来源的所有媒体包共享同一实际编码。
 	var previousEnd time.Time        // 同一磁盘条目内的范围跨 MQTT 包也须保持时间顺序。
 	for n, packet := range saved.Packets {
@@ -563,7 +567,10 @@ func readReport(dir directory, id string) (reportFile, error) {
 		if codec != media.CodecH264 && codec != media.CodecH265 || commonCodec != "" && codec != commonCodec {
 			return saved, errors.New("invalid recording outbox video codec")
 		}
-		commonCodec = codec
+		if src.VolumeID != "" && !storage.ValidVolumeID(src.VolumeID) || commonCodec != "" && src.VolumeID != commonVolumeID {
+			return saved, errors.New("invalid recording outbox volume identity")
+		}
+		commonCodec, commonVolumeID = codec, src.VolumeID
 		if src.Source != "local" || src.Storage != "sd0" || len(src.Ranges) < 1 || len(src.Ranges) > 32 {
 			return saved, errors.New("invalid local report ranges")
 		}

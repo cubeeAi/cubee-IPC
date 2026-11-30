@@ -45,6 +45,8 @@ const (
 type Options struct {
 	// Catalog 由设备协调器共享。独立写者在打开目录时建立自己的工作状态。
 	Catalog *Catalog
+	// Standby 可选，由设备存储侧持有已恢复的空闲写者。
+	Standby *StandbyStore
 	// Detection 独立于拍摄和录像许可，只对当前录像工作者生效。
 	Detection DetectionConfig
 	// recoveryContext 仅由 Runner 传递本代退出意图，普通查询不携带此字段。
@@ -60,9 +62,13 @@ type Options struct {
 
 	// Storage 必须指向已挂载、已准备的真实录像目录。
 	Storage storage.Options
-	// AutoMount 是独立的显式授权；仅 Runner 可在自己的存储工作者中执行准备。
+	// AutoMount 是独立的显式授权；设备启动观察者和 Runner 共用准备事务。
 	// OpenStore、Query 和 Locate 不依据该字段产生挂载或目录写入。
 	AutoMount *storage.MountIdentity
+	// ResolveMountIdentity 替换同一张已登记卡完成格式化后的卷号，其他挂载约束保留。
+	ResolveMountIdentity func(storage.MountIdentity) storage.MountIdentity
+	// PrepareStorage 可与设备开机观察者共享 FAT 检查结果；独立 Runner 默认仅挂载。
+	PrepareStorage func(context.Context, storage.Options, storage.MountIdentity) (bool, error)
 	// Mode 不能同时取两个值，也不接受未约定的第三种模式。
 	Mode string
 	// Event 保存已经通过协议范围校验的预录、延录和窗口结束条件。

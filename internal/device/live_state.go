@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/cubeeAi/cubee-IPC/internal/cubee"
+	"github.com/cubeeAi/cubee-IPC/internal/storage"
 )
 
 var errControlState = errors.New("durable control state unavailable")
@@ -45,6 +46,10 @@ type savedLiveCommand struct {
 	Updated int64 `json:"updated"`
 	// Ack 是可原样重放的最新业务确认。
 	Ack json.RawMessage `json:"ack"`
+	// Deletion 保留录像删除清单及未确认的进度报文，后台任务结束并发送后才清除。
+	Deletion *recordingDeletionJob `json:"deletion,omitempty"`
+	// Format 保留格式化任务和未确认的实际结果，避免重试再次擦除介质。
+	Format *storageFormatJob `json:"format,omitempty"`
 }
 
 // liveJournal 是受版本和容量约束的持久控制状态。
@@ -67,7 +72,9 @@ type liveJournal struct {
 	RetiredThrough int64 `json:"retiredThrough,omitempty"`
 	// LegacyRetired 保护没有平台时间的旧格式命令身份。
 	LegacyRetired []string `json:"legacyRetired,omitempty"`
-	path          string
+	// FormattedMount 记录实际完成格式化介质的新卷身份，供重启重新核验。
+	FormattedMount *storage.MountIdentity `json:"formattedMount,omitempty"`
+	path           string
 }
 
 // loadLiveJournal 从绝对路径有界恢复控制日志。
@@ -316,7 +323,7 @@ func (j *liveJournal) replacement(e cubee.Envelope) (int, error) {
 	for i, c := range j.Commands {
 		// 在途与未确认结果都保留其幂等记录。
 		// 新命令不能比被淘汰项更旧。
-		if c.Pending || unconfirmed[c.ID] || c.IssuedAt >= int64(*e.Timestamp) {
+		if c.Pending || c.Deletion != nil || c.Format != nil || unconfirmed[c.ID] || c.IssuedAt >= int64(*e.Timestamp) {
 			continue
 		}
 		// DONE means publishing is ready, not that this viewing has ended.
@@ -363,6 +370,16 @@ func (j *liveJournal) pendingCount() int {
 // 只有文件成功提交后才替换当前内存日志。
 // 失败时不得把尚未落盘的接单结果当作已授权执行。
 func (j *liveJournal) record(e cubee.Envelope, session string, ok bool, code string) error {
+	return j.recordWithDeletion(e, session, ok, code, nil)
+}
+
+// recordWithDeletion 让接单回执与删除清单作为同一原子提交落在卡外。
+func (j *liveJournal) recordWithDeletion(e cubee.Envelope, session string, ok bool, code string, job *recordingDeletionJob) error {
+	return j.recordStorageJob(e, session, ok, code, job, nil)
+}
+
+// recordStorageJob 原子提交接单确认以及相应的卡外任务。
+func (j *liveJournal) recordStorageJob(e cubee.Envelope, session string, ok bool, code string, job *recordingDeletionJob, format *storageFormatJob) error {
 	old := j.find(e.RequestID)
 	// 只有成功 ACCEPTED 才占未来最终结果预算。
 	// 同步拒绝和已完成结果不预留异步动作。
@@ -429,6 +446,12 @@ func (j *liveJournal) record(e cubee.Envelope, session string, ok bool, code str
 		return err
 	}
 	old.Ack = ack
+	if job != nil {
+		old.Deletion = job
+	}
+	if format != nil {
+		old.Format = format
+	}
 	old.Pending = pending
 	old.Updated = time.Now().Unix()
 	data, err := json.Marshal(&next)
@@ -441,6 +464,18 @@ func (j *liveJournal) record(e cubee.Envelope, session string, ok bool, code str
 	// 额外保留结束会话标识的编码空间。
 	reservedBytes := reserved * (2*maxLiveAckBytes + 260)
 	for _, c := range next.Commands {
+		if c.Format != nil {
+			reservedBytes += storageFormatEventBudget
+			for _, packet := range c.Format.Reports {
+				reservedBytes -= len(packet)
+			}
+		}
+		if c.Deletion != nil {
+			reservedBytes += deletionProgressBudget
+			for _, packet := range c.Deletion.Reports {
+				reservedBytes -= len(packet)
+			}
+		}
 		if (c.Kind == "startLive" || c.Kind == "startPlayback") && !c.Pending && !next.isClosed(c.Session) {
 			reservedBytes += 260
 		}

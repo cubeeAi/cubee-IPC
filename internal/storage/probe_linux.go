@@ -1,5 +1,5 @@
 // Package storage 核对录像介质，所有容量来自实际内核与设备。
-// Probe 始终只读；Prepare 仅按显式身份授权挂载及准备目录，从不格式化或修复。
+// Probe 始终只读；开机修复只在已登记卡未挂载并由启动检查独占时执行。
 // 检查是当时快照；后续写入者仍须持有目录描述符并处理拔卡。
 package storage
 
@@ -39,6 +39,10 @@ type Report struct {
 	Signature string `json:"signature,omitempty"`
 	// Filesystem 来自实际挂载表，未挂载时保持为空。
 	Filesystem string `json:"filesystem,omitempty"`
+	// VolumeID 只报告已由引导扇区和挂载目录共同确认的 FAT 卷序列。
+	VolumeID string `json:"volumeId,omitempty"`
+	// mountID 绑定本次卷号观测，打开写入目录时只复用同一挂载代际的结果。
+	mountID string
 	// TotalBytes 和 AvailableBytes 使用实际块大小，后者扣除了保留块。
 	UsedBytes      uint64 `json:"usedBytes,omitempty"`
 	TotalBytes     uint64 `json:"totalBytes,omitempty"`
@@ -196,6 +200,14 @@ func Probe(o Options) (Report, error) {
 	report.UsedBytes = uint64(capacity.Blocks-capacity.Bfree) * block
 	report.TotalBytes = uint64(capacity.Blocks) * block
 	report.AvailableBytes = uint64(capacity.Bavail) * block
+	// 使用当前目录的文件系统类型和描述符核实卷号。卡满时仍可报告已确认的标识。
+	if capacity.Type == unix.MSDOS_SUPER_MAGIC {
+		if volumeID := mountedFATVolumeID(directory, sector[:]); volumeID != "" {
+			if mountID, mountErr := descriptorMountID(directory); mountErr == nil {
+				report.VolumeID, report.mountID = volumeID, mountID
+			}
+		}
+	}
 	// 这里只拒绝完全无空间；未来录像器还须施加片段与保留余量预算。
 	// 本工具不会为了通过检查而删除最旧文件。
 	if report.AvailableBytes == 0 {

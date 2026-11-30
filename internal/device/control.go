@@ -354,6 +354,19 @@ func (c *controller) session(ctx context.Context, client mqtt.Client) error {
 			return err
 		}
 	}
+	var deletionErrors <-chan error
+	if c.live != nil && c.live.deletions != nil {
+		// 只在本次 MQTT 连接发送，重连必须等待旧发送者退出。
+		deleteCtx, deleteCancel := context.WithCancel(ctx)
+		result := make(chan error, 1)
+		done := make(chan struct{})
+		deletionErrors = result
+		go func() {
+			defer close(done)
+			result <- c.live.deletions.sendPending(deleteCtx, client, c.topics)
+		}()
+		defer func() { deleteCancel(); <-done }()
+	}
 	if err := c.reportsFresh(); err != nil {
 		return err
 	}
@@ -399,6 +412,8 @@ func (c *controller) session(ctx context.Context, client mqtt.Client) error {
 			return ctx.Err()
 		case err := <-client.Errors():
 			return err
+		case err := <-deletionErrors:
+			return err // 传输失败触发重连，卡外原包等待下一连接。
 		// 三次尝试耗尽后保留当前或默认周期。
 		// 不中断已健康的控制连接。
 		case <-retry.C:
@@ -432,6 +447,20 @@ func (c *controller) session(ctx context.Context, client mqtt.Client) error {
 			ordinary.network = network.snapshot()
 			if err := ordinary.publish(ctx, client, c.topics.Telemetry, c.live, true); err != nil {
 				return err
+			}
+			// 在普通快照后通过可靠遥测声明完整文件发送能力，重连后重新发布。
+			if firstFull && c.live != nil && c.live.exportAvailable {
+				data, err := json.Marshal(struct {
+					Schema int   `json:"schemaVersion"`
+					TS     int64 `json:"ts"`
+					Export int   `json:"recordingExportVersion"`
+				}{1, time.Now().Unix(), recordingExportVersion})
+				if err != nil {
+					return err
+				}
+				if err := c.reliable(ctx, client, mqtt.Message{Topic: c.topics.Telemetry, Payload: data, QoS: 1}); err != nil {
+					return err
+				}
 			}
 			// 每连接只记录一次包含网口快照的全量发送成功，不记录地址、载荷或平台凭据。
 			if firstFull && ordinary.network != nil {

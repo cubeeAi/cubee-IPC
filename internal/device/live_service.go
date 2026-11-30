@@ -12,6 +12,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"iter"
 	"log/slog"
 	"os"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"github.com/cubeeAi/cubee-IPC/internal/media"
 	"github.com/cubeeAi/cubee-IPC/internal/mqtt"
 	"github.com/cubeeAi/cubee-IPC/internal/recording"
+	"github.com/cubeeAi/cubee-IPC/internal/storage"
 )
 
 // liveEvent 是后台工作向控制循环提交的状态通知。
@@ -103,6 +105,11 @@ type liveCoordinator struct {
 	zoneCache displayZone
 	// catalog 在录像写者、上报任务和所有回放会话间共享同一张卡的有界元数据。
 	catalog recording.Catalog
+	// standbyStore 让停录和连续删除共用同一挂载下已恢复的目录。
+	standbyStore recording.StandbyStore
+	// exportAvailable 由本机存储配置决定。export 只由控制循环交接。
+	exportAvailable bool
+	export          *recordingExportJob
 
 	// 普通属性共用同一个按顶层字段比较的发送基线，只由控制循环修改。
 	ordinaryTelemetry
@@ -128,6 +135,8 @@ type liveCoordinator struct {
 	propertyDone chan struct{}
 	// storageSnapshot 由采样工作者复制到事件，主循环发布真实容量事实。
 	storageSnapshot []storageProperty
+	// storageStartup 让开机观察者和录像工作者共享同一个挂载与修复事务。
+	storageStartup *storage.StartupCheck
 
 	// 音频引用与全局许可会被观看后台读取，使用明确的原子和操作锁。
 	audio      atomic.Pointer[audio.Controller]
@@ -151,6 +160,9 @@ type liveCoordinator struct {
 	topics cubee.Topics
 	// 所有业务阶段使用同一持久日志。
 	journal *liveJournal
+	// deletions 有独立卡外日志，已启动的删除不随 MQTT 重连中止。
+	deletions      *deletionService
+	deletionCancel context.CancelFunc
 	// 摄像头只由这一管理器接管。
 	// recording 独立于某次观看和 MQTT 连接，仅由全局许可与根上下文收口。
 	recording atomic.Pointer[recording.Runner]
@@ -244,7 +256,13 @@ func newLiveCoordinator(ctx context.Context, cfg config.Config) (*liveCoordinato
 	if err = saveProperties(live.propertiesPath, live.properties); err != nil {
 		return nil, err
 	}
-	// 存储检查独立于 MQTT 和视频回调，最多一个工作者。
+	// 先加载卡外存储任务和格式化后卷号，再启动依赖它们的工作者。
+	live.deletions, err = loadDeletionService(cfg.ControlStateFile + ".deletions")
+	if err != nil {
+		return nil, err
+	}
+	live.storageStartup = storage.NewStartupCheck(cfg.ControlStateFile + ".fat-repair")
+	// 存储检查独立于 MQTT 和视频回调，摄像头关闭时同样可准备登记介质。
 	go live.captureCovers(ctx)
 	go live.observeStorage(ctx)
 	initialDisplay := live.properties
@@ -297,6 +315,44 @@ func newLiveCoordinator(ctx context.Context, cfg config.Config) (*liveCoordinato
 			return nil, err
 		}
 	}
+	// 录像许可关闭时仍允许用户管理已有录像。卡探测由后台执行。
+	deleteOptions, deleteErr := live.recordingConfig.Options(live.recordingRoot)
+	live.exportAvailable = deleteErr == nil
+	deleteOptions.Catalog = &live.catalog
+	deleteOptions.Standby = &live.standbyStore
+	live.deletions.preflight = func(volume string) string {
+		if deleteErr != nil {
+			return "STORAGE_UNAVAILABLE"
+		}
+		return recording.CheckDeletionVolume(deleteOptions.Storage, volume)
+	}
+	live.deletions.execute = func(ctx context.Context, volume string, ids []string) iter.Seq[string] {
+		return recording.DeleteRecordings(ctx, deleteOptions, live.recording.Load(), volume, ids)
+	}
+	live.deletions.executeFormat = func(ctx context.Context, progress func(string, storage.MountIdentity) error) error {
+		if deleteErr != nil {
+			return deleteErr
+		}
+		return live.withFormatStorage(ctx, func(ctx context.Context) (storage.Report, error) {
+			var configured *storage.MountIdentity
+			if deleteOptions.AutoMount != nil {
+				identity := live.deletions.currentMount(*deleteOptions.AutoMount)
+				configured = &identity
+			}
+			return storage.Format(ctx, deleteOptions.Storage, configured, progress)
+		})
+	}
+	live.deletions.verifyFormat = func(ctx context.Context, identity storage.MountIdentity) error {
+		if deleteErr != nil {
+			return deleteErr
+		}
+		return live.withFormatStorage(ctx, func(ctx context.Context) (storage.Report, error) {
+			return storage.VerifyFormatted(ctx, deleteOptions.Storage, identity)
+		})
+	}
+	deleteCtx, cancelDelete := context.WithCancel(ctx)
+	live.deletionCancel = cancelDelete
+	go live.deletions.run(deleteCtx)
 	return live, nil
 }
 
@@ -427,9 +483,26 @@ func (l *liveCoordinator) command(ctx context.Context, client mqtt.Client, e cub
 			err = client.Publish(ctx, mqtt.Message{Topic: l.topics.CommandAck, Payload: ack, QoS: 1})
 		}
 	}()
+	// 介质维护命令及其阶段使用独立的卡外持久日志。
+	if (e.Type == "deleteRecording" || e.Type == "formatStorage") && l.deletions != nil {
+		if e.OK != nil || e.Code != "" || e.Message != "" {
+			return true, nil
+		}
+		busy := l.changing || l.propertyChanging || l.microphoneChanging || l.exportBusy() || (l.watch != nil && l.watch.playback != nil)
+		code, err := l.deletions.registerStorage(e, busy)
+		if err != nil || code == "" {
+			return true, err
+		}
+		ack, err := l.journal.ackBytes(e.RequestID, false, code)
+		if err != nil {
+			return true, err
+		}
+		return true, client.Publish(ctx, mqtt.Message{Topic: l.topics.CommandAck, Payload: ack, QoS: 1})
+	}
 	// 只处理已实现的直播、回放和属性操作。
 	// 其他命令交回公共拒绝路径。
-	if e.Type != "startLive" && e.Type != "stopLive" && e.Type != "startPlayback" && e.Type != "stopPlayback" && e.Type != "writeProperty" {
+	if e.Type != "startLive" && e.Type != "stopLive" && e.Type != "startPlayback" && e.Type != "stopPlayback" &&
+		e.Type != "startRecordingExport" && e.Type != "writeProperty" {
 		return false, nil
 	}
 	// 响应字段出现时不把消息当成操作。
@@ -460,6 +533,13 @@ func (l *liveCoordinator) command(ctx context.Context, client mqtt.Client, e cub
 			return true, err
 		}
 		return true, l.flush(ctx, client)
+	}
+	if e.Type == "startRecordingExport" {
+		return true, l.exportCommand(ctx, client, e)
+	}
+	// 格式化期间允许直播和停止观看，阻止新的回放及会改变录像工作者的配置。
+	if (e.Type == "startPlayback" || e.Type == "writeProperty") && l.deletions.formatting() {
+		return true, l.final(ctx, client, e, "", false, "BUSY")
 	}
 	// 只有启动命令允许附带发布凭据。
 	if len(e.MediaConnection) != 0 && e.Type != "startLive" && e.Type != "startPlayback" {
@@ -691,10 +771,11 @@ func (l *liveCoordinator) property(ctx context.Context, client mqtt.Client, e cu
 	// 没有完成信号就不能安全启动下一轮。
 	l.cameraWork = cancelOperation
 	l.cameraDone = opDone
-	// 后台借用本次捕获的观看对象。
-	// 不直接读取可能被主循环替换的 watch 字段。
-	watch := l.watch
-	if !enabled && watch != nil {
+	// 关闭摄像头只收回现场直播。历史回放从 TF 读数据，继续持有原会话。
+	// 后台只等待这里捕获的直播，不读取控制循环可替换的观看槽。
+	var watch *liveWatch
+	if !enabled && l.watch != nil && l.watch.playback == nil {
+		watch = l.watch
 		watch.cancel()
 	}
 	// 耗时工作只使用提前捕获的观看和操作上下文。
@@ -708,7 +789,7 @@ func (l *liveCoordinator) property(ctx context.Context, client mqtt.Client, e cu
 			result = l.recording.Load().SetAllowed(stop, false)
 			cancel()
 		}
-		if watch != nil && !enabled && watch.started {
+		if watch != nil && watch.started {
 			// 关闭许可先等观看自行回收传输与采集。
 			// 十秒后仍未完成则报告媒体错误。
 			timer := time.NewTimer(10 * time.Second)
@@ -765,6 +846,17 @@ func (l *liveCoordinator) property(ctx context.Context, client mqtt.Client, e cu
 // 取消后迟到的回放 prepared 不能把已停止会话重新确认成就绪。
 // ended 由后台完成资源清理后提交，只有此时才能释放观看容量。
 func (l *liveCoordinator) handle(ctx context.Context, client mqtt.Client, event liveEvent) error {
+	// 导出启动只在工作者确认实际入房后结算，后续导出结果留在 RTC 房间。
+	if event.kind == "export-start" {
+		// 断线收口可先于后台事件，已经完成或淘汰的命令不再写回。
+		if saved := l.journal.find(event.request); saved == nil || !saved.Pending || saved.Kind != "startRecordingExport" {
+			return nil
+		}
+		if err := l.journal.finish(event.request, event.code == "DONE", event.code); err != nil {
+			return err
+		}
+		return l.flush(ctx, client)
+	}
 	if event.kind == "storage" {
 		l.storageSnapshot = event.storage
 		return l.status(ctx, client)
@@ -924,6 +1016,9 @@ func (l *liveCoordinator) finishWatch(code string) error {
 // 断线不停止独立全时录像，摄像头全局关闭仍按原属性结果处理。
 // 最终日志更新失败同样交还上层，不能跳过持久确认继续接单。
 func (l *liveCoordinator) controlLost() error {
+	if err := l.stopRecordingExport(); err != nil {
+		return err
+	}
 	// 已接单的持久属性不因 MQTT 断线撤销；等其有界完成再补存最终结果。
 	// 此等待不取消本地录像的根上下文。
 	if l.propertyDone != nil {
@@ -1035,6 +1130,14 @@ func (l *liveCoordinator) controlLost() error {
 // 最终停止使用独立的五秒上下文，避免父上下文取消导致无法清理。
 // 该路径尽力释放资源，控制丢失的严格错误处理由运行循环完成。
 func (l *liveCoordinator) close() {
+	if l.deletionCancel != nil {
+		l.deletionCancel()
+		select {
+		case <-l.deletions.done:
+		case <-time.After(5 * time.Second):
+			slog.Warn("recording deletion shutdown incomplete")
+		}
+	}
 	if l.propertyCancel != nil {
 		l.propertyCancel()
 		select {
@@ -1054,6 +1157,9 @@ func (l *liveCoordinator) close() {
 			slog.Warn("recording shutdown incomplete", "error", err)
 		}
 		cancel()
+	}
+	if err := l.standbyStore.Close(); err != nil {
+		slog.Warn("recording standby store shutdown incomplete", "error", err)
 	}
 	stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

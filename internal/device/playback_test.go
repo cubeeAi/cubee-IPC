@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cubeeAi/cubee-IPC/internal/cubee"
+	"github.com/cubeeAi/cubee-IPC/internal/media"
 )
 
 // playbackWatch 在唯一观看槽放入已存在的测试回放，不启动后台。
@@ -104,27 +105,20 @@ func TestPlaybackStopWaitsForCleanup(t *testing.T) {
 	requireLiveCommand(t, l, f, liveCommand("reopen", "startPlayback", `{"sessionId":"ps-one","source":"local","storageId":"sd0","channel":0}`), "SESSION_ENDED")
 }
 
-// TestPlaybackClosedCameraAndRestart 验证全局许可与重启均不授权自动续播。
-// 已完成的建会结果可重放，但 session 必须保持关闭。
-// 全局摄像许可关闭时，建会在启动任何后台前被拒绝。
-// 当前未接纳的请求不能在 watch 中留下半初始化对象。
-// 另建一条已完成接纳记录，模拟重启前控制房间曾就绪。
-// 真实落盘并重新读取，避免只验证内存关闭标志。
-// recoverPending 必须同时覆盖直播与回放的会话身份。
-// 已完成的建会 ACK 保持原结果，不重写历史事实。
-// 即使该 ACK 可重放，也不代表会话拥有恢复运行的权利。
-// 重连或重启后观看必须经平台生成新的 sessionId。
-// 测试不恢复采集、不签发凭据，也不连接任何服务。
-// 最终结果与重放边界分别断言。
-// 摄像头许可只影响接纳，不被回放偷偷改回开启。
-// 测试结束临时日志自动回收，未操作板卡持久状态。
-func TestPlaybackClosedCameraAndRestart(t *testing.T) {
+// TestPlaybackWithClosedCameraAndRestart 验证摄像头关闭仍接受合规回放。
+// 复用已准备的会话可验证接纳门禁，无需启动网络或现场采集。
+// 重启后仍不能凭原会话续播，已提交的 ACK 保持原结果。
+func TestPlaybackWithClosedCameraAndRestart(t *testing.T) {
 	l, f := testLive(t), &liveCaptureClient{}
 	l.enabled = false
-	start := liveCommand("start", "startPlayback", `{"sessionId":"ps-one","source":"local","storageId":"sd0","channel":0}`)
-	requireLiveCommand(t, l, f, start, "CAMERA_DISABLED")
-	if l.watch != nil {
-		t.Fatal("disabled camera admitted playback")
+	w := playbackWatch(l, "ps-one")
+	defer w.cancel()
+	w.prepared = true
+	start := viewingCommand("start", "startPlayback", `{"sessionId":"ps-one","source":"local","storageId":"sd0","channel":0}`)
+	requireLiveCommand(t, l, f, start, "DONE")
+	requireLiveCommand(t, l, f, viewingCommand("live-disabled", "startLive", `{"sessionId":"ls-one"}`), "CAMERA_DISABLED")
+	if l.watch != w || l.enabled {
+		t.Fatal("playback changed the camera permission or the existing session")
 	}
 	accepted := liveCommand("accepted", "startPlayback", `{"sessionId":"ps-two","source":"local","storageId":"sd0","channel":0}`)
 	if err := l.journal.record(accepted, "ps-two", true, "ACCEPTED"); err != nil {
@@ -146,6 +140,36 @@ func TestPlaybackClosedCameraAndRestart(t *testing.T) {
 	var ack cubee.CommandAck
 	if err = json.Unmarshal(journal.find("accepted").Ack, &ack); err != nil || !ack.OK || ack.Code != "DONE" {
 		t.Fatal("restart rewrote original completion")
+	}
+}
+
+// TestCameraCloseOnlyCancelsLiveWatch 驱动真实属性命令，以空闲采集管理器完成停止。
+// 已授权回放的上下文在回执后仍有效，直播上下文则被撤销。
+func TestCameraCloseOnlyCancelsLiveWatch(t *testing.T) {
+	for _, kind := range []string{"playback", "live"} {
+		t.Run(kind, func(t *testing.T) {
+			l, f := testLive(t), &liveCaptureClient{}
+			l.camera = &media.Process{}
+			w := playbackWatch(l, "current")
+			defer w.cancel()
+			if kind == "live" {
+				w.playback = nil
+			}
+			cmd := liveCommand("close-camera", "writeProperty", `{"identifier":"cameraEnabled","value":false}`)
+			requireLiveCommand(t, l, f, cmd, "ACCEPTED")
+			select {
+			case event := <-l.events:
+				if err := l.handle(t.Context(), f, event); err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("camera stop did not complete")
+			}
+			requireLiveCommand(t, l, f, cmd, "DONE")
+			if l.enabled || (w.ctx.Err() != nil) != (kind == "live") {
+				t.Fatal("camera stop changed the wrong viewing session")
+			}
+		})
 	}
 }
 

@@ -52,6 +52,8 @@ type testDirectory struct {
 	root *os.File
 	// availableLimit 非零时注入可用空间不足，不伪造生产探测结果。
 	availableLimit uint64
+	// volumeID 注入已确认卷号，普通临时目录的默认值仍是未知。
+	volumeID string
 }
 
 // newTestDirectory 打开已经创建的临时目录，不负责创建任何介质或挂载。
@@ -97,10 +99,11 @@ func (d *testDirectory) Rename(old, new string, replace bool) error {
 // 测试结束由 testing 管理目录寿命，不能掩盖 Store 的清理缺陷。
 func (d *testDirectory) Remove(name string) error { return os.Remove(filepath.Join(d.path, name)) }
 
-// Names 对临时小目录返回快照以保证故障断言稳定。
-// 生产的固定批次遍历与挂载保护另在 storage 测试覆盖。
-// 回调错误立即返回，避免将预算耗尽误当作扫描成功。
+// Identity 用私有临时目录模拟同一次挂载代际。
 func (d *testDirectory) Identity() string { return d.path }
+
+// VolumeID 返回该测试目录模拟的已核实卷号。
+func (d *testDirectory) VolumeID() string { return d.volumeID }
 
 // Names 枚举临时测试目录的当前名字。
 func (d *testDirectory) Names(callback func(string) error) error {
@@ -302,6 +305,8 @@ func TestRecoveryUsesOnlyDurableIndex(t *testing.T) {
 	options.SegmentSeconds = 60
 	options.SyncInterval = 30 * time.Second
 	store := openTestStore(t, path, options)
+	const originalVolume = "01AB32CD"
+	store.dir.(*testDirectory).volumeID = originalVolume
 	begin := time.Now().UnixMicro()
 	init := testInit(t)
 	if err := store.WriteGOP(init, 1000000, begin, testSamples(128)); err != nil {
@@ -329,7 +334,14 @@ func TestRecoveryUsesOnlyDurableIndex(t *testing.T) {
 	store.file.Close()
 	store.lock.Close()
 	store.dir.Close()
-	recovered := openTestStore(t, path, options)
+	// 模拟恢复时读取的卷号与录像首次提交时不同。
+	recoveryDir := newTestDirectory(t, path)
+	recoveryDir.volumeID = "1122ABCD"
+	recovered, err := openStore(recoveryDir, options)
+	if err != nil {
+		recoveryDir.Close()
+		t.Fatal(err)
+	}
 	if err := recovered.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -346,6 +358,11 @@ func TestRecoveryUsesOnlyDurableIndex(t *testing.T) {
 	index, err := readIndex(dir, id)
 	if err != nil || !index.Complete || index.Reason != "recovered" || len(index.Fragments) != 1 {
 		t.Fatal(index, err)
+	}
+	// 已冻结的报告与本地索引均须保留实际录制的卷号。
+	if index.VolumeID != originalVolume || len(index.Reports) != 1 ||
+		!bytes.Contains(index.Reports[0], []byte(originalVolume)) {
+		t.Fatal("recovery changed the original recording volume")
 	}
 	// 已提交时刻应能定位，未提交第二段时刻必须明确返回缺口。
 	// 此断言把截尾恢复和用户未来回看范围联系起来，不只检查文件存在。

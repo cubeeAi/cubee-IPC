@@ -1,4 +1,4 @@
-// 观看后台依次完成真实采集、平台按次授权、入房和首帧发布。
+// 观看后台在按次授权后并行准备真实采集和认证入房，随后发布首帧。
 // 后台拥有传输对象与帧订阅，清理后再通知控制循环释放观看容量。
 // 日志只记录阶段与统计，不记录短期凭据和媒体内容。
 package device
@@ -25,7 +25,8 @@ func (l *liveCoordinator) runWatch(w *liveWatch, connection mediaConnection) {
 	// 异常路径默认媒体失败。
 	// 只有明确取消或超时才改成对应终态。
 	code := "MEDIA_ERROR"
-	phase := "capture"
+	phase := "rtc_setup"
+	started := time.Now()
 	slog.Info("viewing preparation started", "session_id", w.session)
 	defer func() {
 		slog.Info("viewing resources released", "session_id", w.session, "last_phase", phase, "code", code)
@@ -35,7 +36,7 @@ func (l *liveCoordinator) runWatch(w *liveWatch, connection mediaConnection) {
 	var audioControl *audio.Controller
 	var transport rtc.Client
 	var capture *media.Lease
-	var video *liveVideo
+	video := &liveVideo{camera: l.camera, codec: w.codec}
 	lifetime := make(chan struct{})
 	// 清理顺序先断开消费链路，再释放本观看的媒体生产引用。
 	// 独立清理上下文允许在观看已经取消后继续回收 SDK 资源。
@@ -50,9 +51,7 @@ func (l *liveCoordinator) runWatch(w *liveWatch, connection mediaConnection) {
 			l.audio.CompareAndSwap(audioControl, nil)
 		}
 		// 视频源清理先关副路 Unix，再释放共用摄像头引用，保证 C 不在副路取流时退出。
-		if video != nil {
-			video.close()
-		}
+		video.close()
 		stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if capture != nil {
 			if err := capture.Release(stop); err != nil {
@@ -70,38 +69,6 @@ func (l *liveCoordinator) runWatch(w *liveWatch, connection mediaConnection) {
 	// 不让每个阶段各自追加完整预算。
 	prepare, cancelPrepare := context.WithTimeout(w.ctx, 45*time.Second)
 	defer cancelPrepare()
-	// 先确认真实采集和编码能力，SDK 才能发布匹配实际格式的轨道。
-	// Start 本身等待有效关键帧。
-	var err error
-	capture, err = l.camera.Acquire(prepare, media.Viewer)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			code = "TIMEOUT"
-		}
-		return
-	}
-	// 主路引用用于必要的 UHD 复用；准备期停用录像 AU 排队，避免额外请求主路 IDR。
-	capture.SelectPrimaryVideo(false)
-	phase = "video_source"
-	// 从首帧验证后的主路规格判断板级能力。
-	mainFormat := l.camera.VideoFormat()
-	video = &liveVideo{camera: l.camera, lease: capture, multistream: mainFormat.Width == 2560 && mainFormat.Height == 1440, codec: w.codec}
-	// 默认标准。只在已经选好经校验的源后才为它建立 SDP 和视频轨道。
-	first, err := video.open(prepare, media.QualityStandard)
-	if err != nil {
-		if prepare.Err() == context.DeadlineExceeded {
-			code = "TIMEOUT"
-		}
-		slog.Warn("standard live video source unavailable", "session_id", w.session)
-		return
-	}
-	// 轨道能力取自实际首个 AU。远程能力声明只用于选择编码器。
-	key, profile, err := media.InspectVideo(first)
-	if err != nil || !key {
-		return
-	}
-	format := media.VideoFormat{Codec: media.VideoCodecForKind(first.Kind), Profile: profile, Width: first.Width, Height: first.Height, DurationUS: first.DurationUS}
-	slog.Info("real camera ready", "video_codec", format.Codec, "width", first.Width, "height", first.Height)
 	// SDK 回调只投递有限事件或设置原子故障标志。
 	// 硬件 IDR 请求也只入队，由媒体控制线程实际执行。
 	// 这样避免在回调中等待网络、磁盘或硬件。
@@ -112,10 +79,11 @@ func (l *liveCoordinator) runWatch(w *liveWatch, connection mediaConnection) {
 	// 断开回调与观看后台并发访问故障标志。
 	// 原子值区分正常停止和传输断开。
 	var failed atomic.Bool
+	var err error
 	transport, err = rtc.New(rtc.Options{Audio: &rtc.AudioOptions{Context: w.ctx, DeviceID: l.id, Open: l.sharedAudio.Open, OnController: func(control *audio.Controller) error {
 		audioControl = control
 		return l.attachAudio(control)
-	}}, Video: format, OnKeyframeRequest: video.requestIDR,
+	}}, OnKeyframeRequest: video.requestIDR,
 		OnLiveData: func(sender string, body []byte) {
 			select {
 			case controls <- liveQualityPacket{sender, body}:
@@ -141,22 +109,72 @@ func (l *liveCoordinator) runWatch(w *liveWatch, connection mediaConnection) {
 		case <-lifetime:
 		}
 	}(transport)
-	// 入房使用同一准备上下文。
-	// 网络超时不能留下无限期观看。
-	phase = "join"
-	err = transport.Join(prepare, connection.SessionCredentials)
-	connection = mediaConnection{} // SDK 入房结束后即丢弃凭据引用。
+	// 两项准备共用时限。成功拿到首个 AU 和已验证房间后，才协商实际视频轨道。
+	phase = "prepare"
+	var format media.VideoFormat
+	err = prepareLive(prepare, func(ctx context.Context) error {
+		joinStarted := time.Now()
+		if err := transport.Join(ctx, connection.SessionCredentials); err != nil {
+			return err
+		}
+		joined := time.Now()
+		slog.Info("LiveKit room joined", "session_id", w.session,
+			"elapsed_ms", joined.Sub(started).Milliseconds(), "room_join_ms", joined.Sub(joinStarted).Milliseconds())
+		return nil
+	}, func(ctx context.Context) error {
+		captureStarted := time.Now()
+		var err error
+		capture, err = l.camera.Acquire(ctx, media.Viewer)
+		if err != nil {
+			return err
+		}
+		captured := time.Now()
+		// 主路引用用于必要的 UHD 复用。准备期停用主路 Viewer 队列，减少额外 IDR 请求。
+		capture.SelectPrimaryVideo(false)
+		mainFormat := l.camera.VideoFormat()
+		video.lease = capture
+		video.multistream = mainFormat.Width == 2560 && mainFormat.Height == 1440
+		first, err := video.open(ctx, media.QualityStandard)
+		if err != nil {
+			slog.Warn("standard live video source unavailable", "session_id", w.session)
+			return err
+		}
+		// 取实际 AU 的规格，客户端能力只用于选择编码器。
+		key, profile, err := media.InspectVideo(first)
+		if err != nil || !key {
+			return errors.New("standard live video is missing a recoverable IDR")
+		}
+		format = media.VideoFormat{Codec: media.VideoCodecForKind(first.Kind), Profile: profile, Width: first.Width, Height: first.Height, DurationUS: first.DurationUS}
+		ready := time.Now()
+		slog.Info("real camera ready", "session_id", w.session, "video_codec", format.Codec, "width", first.Width, "height", first.Height,
+			"elapsed_ms", ready.Sub(started).Milliseconds(), "capture_ms", captured.Sub(captureStarted).Milliseconds(),
+			"video_source_ms", ready.Sub(captured).Milliseconds())
+		return nil
+	})
+	connection = mediaConnection{} // 入房工作已退出，可以丢弃短期凭据。
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			code = "TIMEOUT"
 		}
 		return
 	}
-	slog.Info("LiveKit publisher connected", "session_id", w.session)
-	// 成功写首帧之前 MQTT 并未报告观看准备完成。
+
+	phase = "video_track"
+	publishStarted := time.Now()
+	if err := transport.StartVideo(prepare, format); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			code = "TIMEOUT"
+		}
+		return
+	}
+	bound := time.Now()
+	videoSID := transport.VideoSID()
+	slog.Info("LiveKit publisher connected", "session_id", w.session, "video_track_sid", videoSID,
+		"elapsed_ms", bound.Sub(started).Milliseconds(), "video_track_setup_ms", bound.Sub(publishStarted).Milliseconds())
+	// 初始 IDR 只用于声明格式。绑定后请求本源的新 IDR，再确认建会。
 	phase = "first_frame"
-	// 入房前的 IDR 只用于声明格式。等本源的新 IDR 再开始发送和确认建会。
-	first, err = video.startFrame(prepare)
+	keyframeStarted := time.Now()
+	first, err := video.startFrame(prepare)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			code = "TIMEOUT"
@@ -164,14 +182,18 @@ func (l *liveCoordinator) runWatch(w *liveWatch, connection mediaConnection) {
 		slog.Warn("live fresh keyframe unavailable", "session_id", w.session, "error", err)
 		return
 	}
+	keyframeReady := time.Now()
 	if err := transport.PublishVideo(prepare, first); err != nil {
 		slog.Warn("live first frame publish failed", "session_id", w.session, "error", err)
 		return
 	}
-	// 取消局部计时而非观看 lifetime，房间与副路继续受 w.ctx 统一约束。
+	transmitted := time.Now()
+	// 首帧写入耗时到 SDK 返回为止，观看 lifetime 继续统一约束房间和副路。
 	cancelPrepare()
 	phase = "streaming"
-	slog.Info("first real video sample transmitted", "session_id", w.session, "frame_bytes", len(first.Payload))
+	slog.Info("first real video sample transmitted", "session_id", w.session, "video_track_sid", videoSID, "frame_bytes", len(first.Payload),
+		"elapsed_ms", transmitted.Sub(started).Milliseconds(), "keyframe_wait_ms", keyframeReady.Sub(keyframeStarted).Milliseconds(),
+		"first_frame_write_ms", transmitted.Sub(keyframeReady).Milliseconds())
 	select {
 	case l.events <- liveEvent{kind: "prepared", session: w.session}:
 	case <-w.ctx.Done():
@@ -180,7 +202,7 @@ func (l *liveCoordinator) runWatch(w *liveWatch, connection mediaConnection) {
 	}
 	// 首条轨道和标准档一起提交，为后续切档及失败回执保留实际状态。
 	var state liveQualityState
-	state.update(first, media.QualityStandard, transport.VideoSID())
+	state.update(first, media.QualityStandard, videoSID)
 	// 新观看的序号、水位与缓存均为本次实例。
 	// 同一硬件过往观看的档位不会被自动继承。
 	qualityControl := liveQualityControl{state: state, viewers: make(map[string]uint64, 8), replies: make(map[[2]string]liveQualityReply, 32)}
@@ -248,6 +270,28 @@ func (l *liveCoordinator) runWatch(w *liveWatch, connection mediaConnection) {
 			sending.observe(w.session, qualityControl.state, frame, started)
 		}
 	}
+}
+
+// prepareLive 并行完成认证入房和视频源准备，调用方仍持有已取得的资源。
+// 任一分支失败会取消另一分支；保留先发生的错误用于区分超时和媒体失败。
+// 返回前收口入房任务，外层可以安全回收房间、摄像头引用与凭据。
+func prepareLive(ctx context.Context, join, prepareVideo func(context.Context) error) error {
+	// 拆出仅供并行准备使用的子上下文，成功返回时不取消后续发帧。
+	prepare, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	// 采集仍在观看工作者内执行，已取得的 Lease 无需跨协程交接。
+	joined := make(chan struct{})
+	go func() {
+		defer close(joined)
+		if err := join(prepare); err != nil {
+			cancel(err)
+		}
+	}()
+	if err := prepareVideo(prepare); err != nil {
+		cancel(err)
+	}
+	<-joined
+	return context.Cause(prepare)
 }
 
 // liveSendStats 由观看工作者维护，按当前档位比较尝试送达 SDK 的帧率与名义帧率。

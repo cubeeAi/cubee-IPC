@@ -21,6 +21,7 @@ import (
 	"strconv"
 
 	"github.com/cubeeAi/cubee-IPC/internal/media"
+	"github.com/cubeeAi/cubee-IPC/internal/storage"
 )
 
 // businessID 独立于物理文件名，只携带随机代际，不泄漏本地目录。
@@ -55,6 +56,8 @@ type Index struct {
 	Marks []detectionMark `json:"marks,omitempty"`
 	// RecordingID 是独立业务身份，与物理名称无关且覆盖后也不复用。
 	RecordingID string `json:"recordingId,omitempty"`
+	// VolumeID 随物理段首次提交持久化，恢复和补报均沿用原始写入卷。
+	VolumeID string `json:"volumeId,omitempty"`
 	// Reports 保存完成全时段的冻结包。事件段按同一身份收口后写入独立发件箱。
 	Reports    []json.RawMessage `json:"reports,omitempty"`
 	ReportedAt int64             `json:"reportedAt,omitempty"`
@@ -103,8 +106,12 @@ func (index Index) Validate(id string) error {
 	if index.SchemaVersion >= 2 && !businessID.MatchString(index.RecordingID) {
 		return errors.New("invalid recording business identity")
 	}
-	if index.SchemaVersion == 1 && (index.Audio || index.VideoCodec != "" || index.RecordingID != "" || len(index.Reports) > 0) {
+	if index.SchemaVersion == 1 && (index.Audio || index.VideoCodec != "" || index.RecordingID != "" || index.VolumeID != "" || len(index.Reports) > 0) {
 		return errors.New("new recording fields require index schema 2")
+	}
+	// 历史索引缺少卷标识时保持未知。新索引只能保存协议允许的 FAT 序列。
+	if index.VolumeID != "" && !storage.ValidVolumeID(index.VolumeID) {
+		return errors.New("invalid recording index volume identity")
 	}
 	if codec := effectiveVideoCodec(index.VideoCodec); codec != media.CodecH264 && codec != media.CodecH265 {
 		return errors.New("invalid recording index video codec")

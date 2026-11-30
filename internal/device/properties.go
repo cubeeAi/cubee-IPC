@@ -53,11 +53,15 @@ import (
 // 容量未知时省略，不能以零值伪装已读取到容量。
 type storageProperty struct {
 	// ID 固定为本板 TF 槽位，不随卷标和挂载路径变化。
-	ID    string   `json:"storageId"`
-	State string   `json:"state"`
-	Total *float64 `json:"totalMiB,omitempty"`
-	Used  *float64 `json:"usedMiB,omitempty"`
-	Free  *float64 `json:"freeMiB,omitempty"`
+	ID string `json:"storageId"`
+	// VolumeID 每次采样取当前挂载已核实的 FAT 序列，缺卡或未知时省略。
+	VolumeID string   `json:"volumeId,omitempty"`
+	State    string   `json:"state"`
+	Total    *float64 `json:"totalMiB,omitempty"`
+	Used     *float64 `json:"usedMiB,omitempty"`
+	Free     *float64 `json:"freeMiB,omitempty"`
+	// Reason 只报告有稳定语义的 FAT 自检失败，不传设备路径、文件名或系统错误。
+	Reason string `json:"reason,omitempty"`
 }
 
 // inspectTimeZone 只识别实际系统配置，不使用浏览器或固定偏移猜测。
@@ -181,6 +185,13 @@ func (o *ordinaryTelemetry) publish(ctx context.Context, client mqtt.Client, top
 			fields[name] = data
 		}
 	}
+	// 全量快照同时包含默认通知模式和已启用的导出协议能力。
+	if full {
+		fields["notificationMode"] = json.RawMessage(`"off"`)
+		if l != nil && l.exportAvailable {
+			fields["recordingExportVersion"], _ = json.Marshal(recordingExportVersion)
+		}
+	}
 	if len(fields) == 0 {
 		return nil
 	}
@@ -200,8 +211,8 @@ func (o *ordinaryTelemetry) publish(ctx context.Context, client mqtt.Client, top
 // observeStorage 独占慢速预检，以固定间隔投递完整快照。
 // 工作在设备根上下文内，离线不积压采样，也不会触发格式化。
 // 工作者数量与设备实例绑定。
-// 配置转换只选择明确登记的 TF 目标。
-// Probe 不执行格式化、修复或挂载。
+// 自动准备只选择已登记的 TF 身份。
+// Probe 始终只读。启动入口可以在任何录像、回放或删除持有卷之前准备介质。
 // 状态事件包含完整数组，供主循环整体替换。
 // 容量计算使用 MiB 而不是十进制 MB。
 // 已用块与可用块各按内核事实计算。
@@ -219,20 +230,19 @@ func (l *liveCoordinator) observeStorage(ctx context.Context) {
 	defer ticker.Stop()
 	for {
 		report, probeErr := storage.Probe(options.Storage)
-		value := storageProperty{ID: "sd0", State: "error"}
-		if errors.Is(probeErr, os.ErrNotExist) {
-			value.State = "absent"
+		if options.AutoMount != nil && !l.deletions.formatting() &&
+			(report.Reason == "device_not_mounted" || errors.Is(probeErr, os.ErrNotExist)) {
+			identity := l.deletions.currentMount(*options.AutoMount)
+			_, prepareErr := l.prepareStartupStorage(ctx, options.Storage, identity)
+			var fatErr *storage.FATCheckError
+			if errors.As(prepareErr, &fatErr) {
+				probeErr = prepareErr
+			} else {
+				// 即使录像工作者抢先完成挂载，也上报本次重新核实的结果。
+				report, probeErr = storage.Probe(options.Storage)
+			}
 		}
-		// Used 使用总块减 Bfree，可用量使用 Bavail，两者可能因保留块不相加。
-		// 因此不能用 total-free 伪造已用容量，也不能把预留空间报成用户数据。
-		// 非就绪状态不携带容量指针，读取失败和真实零值分别表达。
-		if probeErr == nil && report.Ready {
-			value.State = "ready"
-			total := float64(report.TotalBytes) / (1024 * 1024)
-			used := float64(report.UsedBytes) / (1024 * 1024)
-			free := float64(report.AvailableBytes) / (1024 * 1024)
-			value.Total, value.Used, value.Free = &total, &used, &free
-		}
+		value := storageTelemetry(report, probeErr)
 		select {
 		case l.events <- liveEvent{kind: "storage", storage: []storageProperty{value}}:
 		case <-ctx.Done():
@@ -241,13 +251,16 @@ func (l *liveCoordinator) observeStorage(ctx context.Context) {
 		// 停录的历史卡没有 Store 恢复流程，利用已有观察者在会话开始前建立寻址表。
 		// 已登记代际只核对挂载，换卡时才解析历史；观察者与根上下文一起退出。
 		runner := l.recording.Load()
-		if value.State != "ready" || (runner != nil && !runner.Idle()) {
+		if value.State != "ready" || l.deletions.formatting() || (runner != nil && !runner.Idle()) {
 			warmed = false
 		} else if !warmed {
-			if err := l.catalog.WarmPlayback(ctx, options.Storage); err != nil && ctx.Err() == nil {
-				slog.Debug("historical recording catalog unavailable")
-			} else if err == nil {
-				warmed = true // 关录像且卡持续在线时，后续健康检查无需重复建表。
+			if warm, cancel := l.deletions.allowStorageWarmup(ctx); warm != nil {
+				err := l.catalog.WarmPlayback(warm, options.Storage)
+				warmed = err == nil && warm.Err() == nil
+				cancel()
+				if err != nil && ctx.Err() == nil {
+					slog.Debug("historical recording catalog unavailable")
+				}
 			}
 		}
 		select {
@@ -256,6 +269,31 @@ func (l *liveCoordinator) observeStorage(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// storageTelemetry 以单次介质探测生成完整卡槽快照，换卡后不沿用旧字段。
+// 已用和可用分别取 Bfree 与 Bavail 对应的空间，非就绪时省略容量。
+func storageTelemetry(report storage.Report, err error) storageProperty {
+	value := storageProperty{ID: "sd0", State: "error"}
+	if err != nil {
+		var fatErr *storage.FATCheckError
+		if errors.As(err, &fatErr) {
+			value.Reason = fatErr.Reason
+		} else if errors.Is(err, os.ErrNotExist) {
+			value.State = "absent"
+		}
+		return value
+	}
+	// 已确认的卷即使写满，也仍是当前卡槽的挂载卷。
+	value.VolumeID = report.VolumeID
+	if report.Ready {
+		value.State = "ready"
+		total := float64(report.TotalBytes) / (1024 * 1024)
+		used := float64(report.UsedBytes) / (1024 * 1024)
+		free := float64(report.AvailableBytes) / (1024 * 1024)
+		value.Total, value.Used, value.Free = &total, &used, &free
+	}
+	return value
 }
 
 // extendedProperty 校验支持范围后才持久接单，耗时工作只占一个槽位。
@@ -470,7 +508,22 @@ func (l *liveCoordinator) recordingOptions(settings recording.Settings) (recordi
 	options.OpenAudio = l.sharedAudio.Open
 	options.OnRecording = l.queueCover
 	options.Catalog = &l.catalog
+	options.Standby = &l.standbyStore
+	if l.deletions != nil {
+		options.ResolveMountIdentity = l.deletions.currentMount
+	}
+	if l.storageStartup != nil {
+		options.PrepareStorage = l.prepareStartupStorage
+	}
 	return options, nil
+}
+
+// prepareStartupStorage 在格式化任务持有介质时不发起挂载或检查。
+func (l *liveCoordinator) prepareStartupStorage(ctx context.Context, options storage.Options, identity storage.MountIdentity) (bool, error) {
+	if l.deletions.formatting() {
+		return false, errors.New("recording storage is formatting")
+	}
+	return l.storageStartup.Prepare(ctx, options, identity)
 }
 
 // applyRecording 先收口旧写入器，再按完整策略准备唯一新写入器。
@@ -502,18 +555,13 @@ func (l *liveCoordinator) applyRecording(ctx context.Context, settings recording
 			return errors.Join(fmt.Errorf("pause previous recording: %w", err), l.rollbackRecording(previous, nil, wasAllowed))
 		}
 	}
-	// 无需马上开启时释放目录锁，不让停用或摄像头关闭持有闲置介质。
-	// 下次从暂停恢复时执行正常存储检查，不能借旧描述符跳过拔卡恢复。
-	// 禁用状态不应长期占住 TF 写入锁，也不能仅为预备新设置启动传感器。
-	// 摄像头之后获准开启时走正常恢复，重新检查同名挂载是否仍为原介质。
-	// 配置保存的是明确意图，实际采集就绪由后续真实媒体路径独立确认。
+	// 停录保持已验证的历史摘要供删除使用。复用前仍核对当前挂载，
+	// 下一次录制和删除在同一排他锁下择一接管。
 	if !settings.Enabled || !cameraAllowed {
-		if carried != nil {
-			if err = carried.Close(); err != nil {
-				return errors.Join(fmt.Errorf("release previous recording store: %w", err), l.rollbackRecording(previous, nil, wasAllowed))
-			}
-			carried = nil
+		if err = l.standbyStore.Park(carried); err != nil {
+			return errors.Join(fmt.Errorf("park previous recording store: %w", err), l.rollbackRecording(previous, nil, wasAllowed))
 		}
+		carried = nil
 	}
 	if !settings.Enabled {
 		return nil

@@ -29,7 +29,7 @@ func (s *Store) eventIndexes(ctx context.Context, parts []eventPart) iter.Seq2[I
 				index, err = readIndex(s.dir, p.id)
 			}
 			if err == nil && (!index.Complete || index.Mode != "events" || index.RecordingID != s.eventID ||
-				index.StartUTCUS != p.start || index.EndUTCUS != p.end || index.VideoCodec != p.codec || i > 0 && parts[i-1].end-p.start >= 1000) { // 回拨达到协议时间精度后不能用同一 UTC 轴解释两段。
+				index.StartUTCUS != p.start || index.EndUTCUS != p.end || index.VideoCodec != p.codec || index.VolumeID != p.volumeID || i > 0 && parts[i-1].end-p.start >= 1000) { // 回拨达到协议时间精度后不能用同一 UTC 轴解释两段。
 				err = errors.New("inconsistent event recording segment")
 			}
 			if !yield(index, err) || err != nil { // 消费者停止时不再打开下一份索引。
@@ -131,12 +131,17 @@ func (s *Store) eventPages(ctx context.Context, parts []eventPart) iter.Seq2[ind
 	return func(yield func(indexParams, error) bool) {
 		// 同一逻辑录像的本地来源只能含一种编码。缺省值保留给历史冻结报文。
 		var codec media.VideoCodec
+		var volumeID string
 		for i, part := range parts {
 			if i == 0 {
-				codec = part.codec
+				codec, volumeID = part.codec, part.volumeID
 			} else if effectiveVideoCodec(codec) != effectiveVideoCodec(part.codec) {
 				yield(indexParams{}, errors.New("event contains mixed video codecs"))
 				return
+			}
+			// 只有所有成员的原始归属一致才声明卷，未知成员不能用现挂载卷补齐。
+			if part.volumeID != volumeID {
+				volumeID = ""
 			}
 		}
 		indexes := s.eventIndexes(ctx, parts)                     // 两个视图复用相同的成员校验与恢复上下文。
@@ -172,7 +177,7 @@ func (s *Store) eventPages(ctx context.Context, parts []eventPart) iter.Seq2[ind
 				ranges = append(ranges, span)
 			}
 			if len(ranges) != 0 {
-				params.Media = []indexSource{{Source: "local", Storage: "sd0", VideoCodec: codec, Ranges: ranges}} // 一块本地卡在同包只占一个来源。
+				params.Media = []indexSource{{Source: "local", Storage: "sd0", VolumeID: volumeID, VideoCodec: codec, Ranges: ranges}} // 一块本地卡在同包只占一个来源。
 			}
 			for range 32 { // 检测与区间各有独立的条目上限。
 				mark, err, ok := nextMark()

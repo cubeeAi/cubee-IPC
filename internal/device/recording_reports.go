@@ -40,6 +40,10 @@ func (l *liveCoordinator) sendRecordingReports(ctx context.Context, client mqtt.
 			return
 		case <-ticker.C:
 		}
+		if l.deletions.formatting() {
+			cursor = ""
+			continue
+		}
 		scan, cancel := context.WithTimeout(ctx, 3*time.Second)
 		batch, next, err := l.catalog.ScanReports(scan, options.Storage, cursor)
 		cancel()
@@ -50,6 +54,9 @@ func (l *liveCoordinator) sendRecordingReports(ctx context.Context, client mqtt.
 	reports:
 		for _, item := range batch {
 			for part := item.Part; part < len(item.Packets); part++ {
+				if l.deletions.formatting() {
+					break reports
+				}
 				send, cancel := context.WithTimeout(ctx, 5*time.Second)
 				err = client.Publish(send, mqtt.Message{Topic: l.topics.Event, Payload: item.Packets[part], QoS: 1})
 				cancel()

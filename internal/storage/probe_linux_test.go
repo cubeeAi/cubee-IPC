@@ -3,6 +3,7 @@
 package storage
 
 import (
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
@@ -185,5 +186,37 @@ func TestBootSignatureReportsOnlyType(t *testing.T) {
 	copy(sector[82:90], "FAT32   ")
 	if signature(sector) != "fat32" || signature(sector[:100]) != "unknown" {
 		t.Fatal("fat32 signature")
+	}
+}
+
+// TestFATVolumeSerial 验证不同 FAT 扩展头的偏移和零值，损坏或未知格式均省略。
+func TestFATVolumeSerial(t *testing.T) {
+	const expected uint32 = 0x01AB32CD
+	for _, test := range []struct {
+		filesystem           string
+		idOffset, typeOffset int
+	}{{"FAT12", 39, 54}, {"FAT16", 39, 54}, {"FAT32", 67, 82}} {
+		t.Run(test.filesystem, func(t *testing.T) {
+			var sector [512]byte
+			copy(sector[test.typeOffset:], test.filesystem+"   ")
+			sector[510], sector[511] = 0x55, 0xaa
+			sector[test.idOffset-1] = 0x29
+			binary.LittleEndian.PutUint32(sector[test.idOffset:], expected)
+			if got, ok := fatVolumeSerial(sector[:]); !ok || got != expected {
+				t.Fatalf("read %s serial = %08X, known = %v", test.filesystem, got, ok)
+			}
+			// 全零仍是合法序列，是否已知取决于签名和挂载核对。
+			binary.LittleEndian.PutUint32(sector[test.idOffset:], 0)
+			if got, ok := fatVolumeSerial(sector[:]); !ok || got != 0 {
+				t.Fatalf("read zero serial = %08X, known = %v", got, ok)
+			}
+			sector[test.idOffset-1] = 0
+			if _, ok := fatVolumeSerial(sector[:]); ok {
+				t.Fatal("accepted serial without extended BPB signature")
+			}
+		})
+	}
+	if _, ok := fatVolumeSerial(make([]byte, 511)); ok {
+		t.Fatal("accepted truncated boot sector")
 	}
 }

@@ -455,19 +455,94 @@ func TestDetectionObservationBoundary(t *testing.T) {
 	}
 }
 
-// TestDetectionPresenceTimeout 固定 750 ms 容忍间隔的两侧，检查缺样恢复时的过程身份。
+// TestDetectionPresenceTimeout 核对各类别在场区间在续接窗口两侧的身份和时间。
 func TestDetectionPresenceTimeout(t *testing.T) {
-	tl := newTimeline(DetectionConfig{Enabled: true}) // 现场空规则时仍持续跟踪类别在场。
-	const start = 9000000
-	tl.observe(detectionFixture(t, start, 2, 4300, 5600))
-	first := tl.active[2].ID
-	tl.observe(start+333333, nil)                                // 一帧空场可来自短暂遮挡。
-	tl.observe(detectionFixture(t, start+750000, 2, 4650, 5600)) // 恰好到达边界仍沿用身份。
-	if first == "" || tl.active[2].ID != first || len(tl.facts) != 0 {
-		t.Fatal("short occlusion split presence")
+	for _, test := range []struct {
+		target byte
+		gapUS  uint64
+	}{{1, 3_000_000}, {2, 750_000}, {3, 750_000}, {4, 750_000}} {
+		t.Run(targetNames[test.target], func(t *testing.T) {
+			tl := newTimeline(DetectionConfig{Enabled: true})
+			const start = 9_000_000
+			boxes := []detectBox{{target: test.target}}
+			tl.observe(start, boxes)
+			first := tl.active[test.target].ID
+			tl.observe(start+test.gapUS-1, nil) // 漏检只推进采样水位，活动区间仍停在原命中时刻。
+			if tl.active[test.target].Last != start {
+				t.Fatal("empty observation extended presence")
+			}
+			resumed := start + test.gapUS
+			tl.observe(resumed, boxes) // 恰好到达边界，保留原始身份并以真实命中更新结束时间。
+			active := tl.active[test.target]
+			if first == "" || active.ID != first || active.First != start || active.Last != resumed || len(tl.facts) != 0 {
+				t.Fatal("short occlusion split presence", active)
+			}
+
+			tl.observe(resumed+test.gapUS+1, nil) // 超时以最后一次真实命中为准，而非过程起点。
+			tl.observe(resumed+test.gapUS+2, boxes)
+			if len(tl.facts) != 1 || tl.active[test.target].ID == first || tl.facts[0].Last != resumed {
+				t.Fatal("distinct presence joined across gap")
+			}
+		})
 	}
-	tl.observe(detectionFixture(t, start+1500001, 2, 4800, 5600)) // 多一微秒即结束旧过程，再建立新观察。
-	if len(tl.facts) != 1 || tl.active[2].ID == first || tl.facts[0].Last != start+750000 {
-		t.Fatal("distinct presence joined across gap")
+}
+
+// TestPersonResumesAcrossSealedSegment 验证遮挡跨段时，已冻结包保持字节不变，后续段接回原人形身份。
+func TestPersonResumesAcrossSealedSegment(t *testing.T) {
+	s := openTestStore(t, t.TempDir(), testOptions())
+	defer s.Close()
+	tl := newTimeline(DetectionConfig{Enabled: true})
+	s.detector = tl
+	const base uint64 = 10_000_000
+	const utc int64 = 1794880800000000
+	init := testInit(t)
+
+	// 第一段冻结时仍处于遮挡中。该段只报告截止当时实际确认的时间。
+	tl.observe(detectionFixture(t, base+200_000, 1, 4450, 6000))
+	tl.observe(base+900_000, nil)
+	if err := s.writeAV(init, base, utc, testSamples(30), nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	firstID := s.index.ID
+	if err := s.Finish("rotation"); err != nil {
+		t.Fatal(err)
+	}
+	first, err := readReport(s.dir, firstID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 第二段的人形在 750 毫秒之后、3 秒之内重新确认，沿用同一检测过程。
+	tl.observe(base+1_533_333, nil)
+	tl.observe(detectionFixture(t, base+1_866_666, 1, 4450, 6000))
+	if err = s.writeAV(init, base+1_000_000, utc+1_000_000, testSamples(30), nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	secondID := s.index.ID
+	if err = s.Finish("stop"); err != nil {
+		t.Fatal(err)
+	}
+	second, err := readReport(s.dir, secondID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozen, err := readReport(s.dir, firstID)
+	if err != nil || !sameReportPackets(first.Packets, frozen.Packets) {
+		t.Fatal("resume changed the frozen previous report", err)
+	}
+	var a, b indexEvent
+	if err = json.Unmarshal(first.Packets[0], &a); err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(second.Packets[0], &b); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.Params.Detections) != 1 || len(b.Params.Detections) != 1 {
+		t.Fatal("expected one person presence mark per segment")
+	}
+	previous, resumed := a.Params.Detections[0], b.Params.Detections[0]
+	if previous.ID != resumed.ID || previous.End != utcMillis(utc+200_000) ||
+		resumed.Start != utcMillis(utc+1_000_000) || resumed.End != utcMillis(utc+1_866_666) {
+		t.Fatal("incorrect person presence identity or interval", previous, resumed)
 	}
 }

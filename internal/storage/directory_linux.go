@@ -39,6 +39,8 @@ type Directory struct {
 	options Options
 	// mountID 区分同一设备号上的重新挂载或另一张卡。
 	mountID string
+	// volumeID 是与该挂载代际绑定的 FAT 序列。无法核实时留空。
+	volumeID string
 	// device 保存目录自身 st_dev；它不能用设备节点所在的 st_dev 替代。
 	device uint64
 	// identity 绑定挂载、设备及目录 inode，供进程内派生目录状态辨认换卡与目录替换。
@@ -49,6 +51,16 @@ type Directory struct {
 // 缺失目录保持缺失；调用者不能通过此函数绕过介质准备。
 // 返回对象只属于当前挂载，重新插卡必须重新打开。
 func OpenDirectory(options Options) (*Directory, error) {
+	return openCheckedDirectory(options, false)
+}
+
+// OpenDeletionDirectory 允许在已确认可写但没有空闲簇的卷上回收文件。
+func OpenDeletionDirectory(options Options) (*Directory, error) {
+	return openCheckedDirectory(options, true)
+}
+
+// openCheckedDirectory 固定同一挂载代际。仅删除入口可继续处理满卷。
+func openCheckedDirectory(options Options, allowFull bool) (*Directory, error) {
 	// 第一次 Probe 排除未挂载、错分区、只读及软链接等配置问题。
 	// 这只是快照，接下来必须固定描述符并再次核对挂载代际。
 	// 本入口不创建目录，介质准备与实际写入授权在调用之前完成。
@@ -56,7 +68,7 @@ func OpenDirectory(options Options) (*Directory, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !report.Ready {
+	if !report.Ready && !(allowFull && report.Reason == "no_available_space") {
 		return nil, fmt.Errorf("recording storage not ready: %s", report.Reason)
 	}
 	// 逐级 O_NOFOLLOW 确保任一祖先目录都不能用链接跳到其他卷。
@@ -83,12 +95,19 @@ func OpenDirectory(options Options) (*Directory, error) {
 		directory.Close()
 		return nil, err
 	}
+	// 探测和固定写入目录之间可能换卡。同一代际才允许把探测到的卷号交给录像索引。
+	if directory.mountID == report.mountID {
+		directory.volumeID = report.VolumeID
+	}
 	directory.identity = fmt.Sprintf("%s:%d:%d", directory.mountID, stat.Dev, stat.Ino)
 	return directory, nil
 }
 
 // Identity 返回已固定目录的身份，业务读取仍逐次执行挂载复核。
 func (d *Directory) Identity() string { return d.identity }
+
+// VolumeID 返回打开时确认的卷号，调用者仍须遵守目录生命周期和挂载检查。
+func (d *Directory) VolumeID() string { return d.volumeID }
 
 // descriptorMountID 从 fdinfo 读取描述符实际所属挂载。
 // 不根据 /dev 路径推断，设备号复用也不能复用旧目录对象。
@@ -348,6 +367,28 @@ func (d *Directory) Lock() (*os.File, error) {
 		return nil, errors.New("recording directory already owned")
 	}
 	return file, nil
+}
+
+// FileStamp 是已完成文件的轻量变更依据，不含重挂载后可能变化的 inode。
+type FileStamp struct {
+	Size     int64 `json:"size"`
+	Modified int64 `json:"mtimeNs"`
+}
+
+// FileStamp 在固定根描述符上读取文件元数据。它只用于发现快照是否需要重读索引。
+// 调用方须先打开并核对当前挂载；实际读写仍走完整的存储检查。
+func (d *Directory) FileStamp(name string) (FileStamp, error) {
+	if !safeLeaf(name) {
+		return FileStamp{}, errors.New("invalid recording file name")
+	}
+	var stat unix.Stat_t
+	if err := unix.Fstatat(int(d.root.Fd()), name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return FileStamp{}, err
+	}
+	if stat.Mode&unix.S_IFMT != unix.S_IFREG {
+		return FileStamp{}, errors.New("recording object is not a regular file")
+	}
+	return FileStamp{Size: stat.Size, Modified: stat.Mtim.Nano()}, nil
 }
 
 // Writable 只重新打开本应用已有的未提交文件，不能创建或截断新目标。

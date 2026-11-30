@@ -746,6 +746,11 @@ func scanPlaybackIndexes(ctx context.Context, dir directory) (playbackPaths, err
 	paths := make(playbackPaths) // 只常驻身份字符串，每份完整索引只在本次迭代内借用。
 	members := 0                 // 后续还要单独限制全目录扫描量。
 	scanned := 0                 // 总预算包含非本程序的文件，异常目录不会一直占用准备线程。
+	stamps, canReuse := dir.(historyStampSource)
+	var cached map[string]closedClip
+	if canReuse {
+		cached = loadHistorySnapshot(ctx, dir, maxPlaybackMembers)
+	}
 	err := dir.Names(func(name string) error {
 		if err := ctx.Err(); err != nil { // 先检查取消，再进行可能阻塞的单文件访问。
 			return err
@@ -756,6 +761,14 @@ func scanPlaybackIndexes(ctx context.Context, dir directory) (playbackPaths, err
 		}
 		key, ok := strings.CutSuffix(name, ".idx") // 只有正式 idx 可代表一个对外可见的提交。
 		if !ok || !recordID.MatchString(key) {
+			return nil
+		}
+		if clip, ok := cached[key]; ok && clip.stillPublished(stamps) {
+			paths.add(clip.logical, clip.id, clip.event)
+			members++
+			if members > maxPlaybackMembers {
+				return &PlaybackError{"RESOURCE_LIMIT"}
+			}
 			return nil
 		}
 		index, err := readIndex(dir, key)   // 严格校验版本、片段边界和冻结报告后才登记。

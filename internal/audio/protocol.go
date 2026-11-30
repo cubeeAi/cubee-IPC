@@ -180,19 +180,25 @@ type ControlEnvelope struct {
 	Target  string          `json:"target"`
 	Seq     json.RawMessage `json:"seq"`
 	TS      json.RawMessage `json:"ts"`
+	AckOf   json.RawMessage `json:"ackOf"`
 	Expires json.RawMessage `json:"expiresAt"`
 	Payload json.RawMessage `json:"payload"`
 }
 
 // DecodeControlEnvelope 校验共同信封和 UTF-8 JSON 边界，调用方仍需核对 SDK 发送者与当前会话。
 func DecodeControlEnvelope(packet []byte) (ControlEnvelope, bool) {
+	return DecodeControlEnvelopeForTopic(packet, Topic)
+}
+
+// DecodeControlEnvelopeForTopic 复用 IPC 信封校验，调用者提供本会话唯一的控制主题。
+func DecodeControlEnvelopeForTopic(packet []byte, topic string) (ControlEnvelope, bool) {
 	// 限制先于正文反序列化，可独立被多个 IPC 控制入口复用。
 	var wire ControlEnvelope
 	if len(packet) == 0 || len(packet) > MaxPacket || !utf8.Valid(packet) || !uniqueJSON(packet) {
 		return wire, false
 	}
 	// 主题和方向必须与 IPC 一致，服务端或其他房间的 AI 信封不能走此入口。
-	if json.Unmarshal(packet, &wire) != nil || wire.Schema != 1 || wire.Topic != Topic ||
+	if json.Unmarshal(packet, &wire) != nil || wire.Schema != 1 || wire.Topic != topic ||
 		wire.Source != "viewer" || wire.Target != "device" || len(wire.ID) < 1 || len(wire.ID) > 39 {
 		return wire, false
 	}
@@ -203,12 +209,17 @@ func DecodeControlEnvelope(packet []byte) (ControlEnvelope, bool) {
 func (wire ControlEnvelope) RequestTiming() (uint64, float64, float64, bool) {
 	// JavaScript 安全整数水位与 RTC 回放一致。
 	// 调用方仍负责处理真实场景中的时钟同步和重试缓存。
-	sequence, err := strconv.ParseUint(string(wire.Seq), 10, 64)
-	timestamp, tsOK := number(wire.TS)
+	sequence, timestamp, timingOK := wire.SequenceTime()
 	expires, expOK := number(wire.Expires)
-	valid := err == nil && sequence > 0 && sequence <= MaxSequence && tsOK && expOK &&
-		math.Abs(expires-timestamp-5) <= 0.000001
+	valid := timingOK && expOK && math.Abs(expires-timestamp-5) <= 0.000001
 	return sequence, timestamp, expires, valid
+}
+
+// SequenceTime 检查请求与事实共用的正安全整数序号和 Unix 秒时间。
+func (wire ControlEnvelope) SequenceTime() (uint64, float64, bool) {
+	sequence, err := strconv.ParseUint(string(wire.Seq), 10, 64)
+	timestamp, valid := number(wire.TS)
+	return sequence, timestamp, err == nil && sequence > 0 && sequence <= MaxSequence && valid
 }
 
 // Parse 检查 SDK topic、会话、来源及参数，返回可安全关联的错误码。

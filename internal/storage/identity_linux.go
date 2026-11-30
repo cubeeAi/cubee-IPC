@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -83,6 +84,55 @@ func (identity MountIdentity) Validate(options Options) error {
 	return nil
 }
 
+// ValidVolumeID 检查协议中的 FAT 卷序列是否为八位 ASCII 十六进制。
+func ValidVolumeID(value string) bool {
+	if len(value) != 8 {
+		return false
+	}
+	for _, c := range value {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// fatVolumeSerial 从标准 FAT 扩展 BPB 识别卷序列。
+// 扇区或扩展签名缺失时归属未知，不能上报未确认的四字节值。
+func fatVolumeSerial(sector []byte) (uint32, bool) {
+	if len(sector) != 512 || sector[510] != 0x55 || sector[511] != 0xaa {
+		return 0, false
+	}
+	offset := 0
+	switch {
+	case signature(sector) == "fat32":
+		offset = 67
+	case signature(sector) == "fat16" || string(sector[54:62]) == "FAT12   ":
+		offset = 39
+	}
+	if offset == 0 || sector[offset-1] != 0x29 {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint32(sector[offset : offset+4]), true
+}
+
+// mountedFATVolumeID 用挂载目录描述符核实引导扇区中的卷号。
+// 同一块设备号可能被重新使用，只有引导扇区和目录实际所属 FAT 超级块一致才报告。
+func mountedFATVolumeID(fd int, sector []byte) string {
+	expected, known := fatVolumeSerial(sector)
+	if !known {
+		return ""
+	}
+	// Linux ARMv7 和主机使用 _IOR('r', 0x13, __u32)，结果写入固定宽度的本机整数。
+	const fatGetVolumeID = 0x80047213
+	var serial uint32
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), fatGetVolumeID, uintptr(unsafe.Pointer(&serial)))
+	if errno != 0 || serial != expected {
+		return ""
+	}
+	return fmt.Sprintf("%08X", serial)
+}
+
 // readKernelValue 只读取一个短 sysfs 属性，失败不使用上一次启动的缓存。
 // 路径由可信内核设备号构造，不接受卡内文件或平台下发的任意路径。
 func readKernelValue(path string) (string, error) {
@@ -104,40 +154,11 @@ func readKernelValue(path string) (string, error) {
 // FD 在整个准备事务内保持打开；sysfs 查询使用其实际 major:minor，而非同名猜测。
 // 最后读取同一描述符的 FAT 头，避免卡身份与另一分区内容混用。
 func verifyCardIdentity(file *os.File, options Options, identity MountIdentity, device uint64) error {
-	link := fmt.Sprintf("/sys/dev/block/%d:%d", unix.Major(device), unix.Minor(device))
-	// major:minor 来自已打开对象的 st_rdev，不能用设备节点所在的 st_dev 替代。
-	// 只解析 sysfs 的受信内核链接，不跟随卡内提供的路径。
-	// 设备号复用仍需后面的 CID、边界和卷序列再次确认。
-	actual, err := filepath.EvalSymlinks(link)
-	if err != nil {
-		return fmt.Errorf("resolve recording partition identity: %w", err)
-	}
-	// 路径末级名称、真实父块设备和登记分区号都必须一致。
-	// 这也排除 loop、U 盘或手工创建同名设备节点映射到其他块对象的情况。
-	names := mmcPartition.FindStringSubmatch(options.Device)
-	if names == nil || filepath.Base(actual) != filepath.Base(options.Device) || filepath.Base(filepath.Dir(actual)) != names[1] {
-		return errors.New("recording device is not the configured MMC partition")
-	}
-	// 属性均来自已解析的内核对象，不能从 /dev/ 的字符串拼出另一个磁盘路径。
-	cid, err := readKernelValue(filepath.Join(filepath.Dir(actual), "device/cid"))
+	a, err := readCardAttributes(options, device)
 	if err != nil {
 		return err
 	}
-	partition, err := readKernelValue(filepath.Join(actual, "partition"))
-	if err != nil {
-		return err
-	}
-	start, err := readKernelValue(filepath.Join(actual, "start"))
-	if err != nil {
-		return err
-	}
-	sectors, err := readKernelValue(filepath.Join(actual, "size"))
-	if err != nil {
-		return err
-	}
-	// 所有属性读完后一起比较，读取或解析失败不能部分放行。
-	// 准备事务在 mount 前后再次执行此函数，以缩小卡移除或更换的交错窗口。
-	if err = matchCardAttributes(identity, cid, partition, names[2], start, sectors); err != nil {
+	if err = matchCardAttributes(identity, a.cid, a.partition, a.expectedPartition, a.start, a.sectors); err != nil {
 		return err
 	}
 	// 只读取已打开分区的首扇区；内容只用于校验，不把原始引导数据写日志。
@@ -148,6 +169,47 @@ func verifyCardIdentity(file *os.File, options Options, identity MountIdentity, 
 		return fmt.Errorf("read recording FAT identity: %w", err)
 	}
 	return verifyFAT32Identity(sector[:], identity)
+}
+
+// cardAttributes 保存内核报告的块分区数据。格式化和自动挂载用同一份命名与设备映射检查。
+type cardAttributes struct {
+	cid, partition, expectedPartition, start, sectors string
+}
+
+// readCardAttributes 从已打开对象的设备号读取实际卡和分区的 sysfs 属性。
+func readCardAttributes(options Options, device uint64) (cardAttributes, error) {
+	link := fmt.Sprintf("/sys/dev/block/%d:%d", unix.Major(device), unix.Minor(device))
+	// major:minor 来自已打开对象的 st_rdev，不能用设备节点所在的 st_dev 替代。
+	// 只解析 sysfs 的受信内核链接，不跟随卡内提供的路径。
+	// 设备号复用仍需后面的 CID、边界和卷序列再次确认。
+	actual, err := filepath.EvalSymlinks(link)
+	if err != nil {
+		return cardAttributes{}, fmt.Errorf("resolve recording partition identity: %w", err)
+	}
+	// 路径末级名称、真实父块设备和登记分区号都必须一致。
+	// 这也排除 loop、U 盘或手工创建同名设备节点映射到其他块对象的情况。
+	names := mmcPartition.FindStringSubmatch(options.Device)
+	if names == nil || filepath.Base(actual) != filepath.Base(options.Device) || filepath.Base(filepath.Dir(actual)) != names[1] {
+		return cardAttributes{}, errors.New("recording device is not the configured MMC partition")
+	}
+	// 属性均来自已解析的内核对象，不能从 /dev/ 的字符串拼出另一个磁盘路径。
+	cid, err := readKernelValue(filepath.Join(filepath.Dir(actual), "device/cid"))
+	if err != nil {
+		return cardAttributes{}, err
+	}
+	partition, err := readKernelValue(filepath.Join(actual, "partition"))
+	if err != nil {
+		return cardAttributes{}, err
+	}
+	start, err := readKernelValue(filepath.Join(actual, "start"))
+	if err != nil {
+		return cardAttributes{}, err
+	}
+	sectors, err := readKernelValue(filepath.Join(actual, "size"))
+	if err != nil {
+		return cardAttributes{}, err
+	}
+	return cardAttributes{cid, partition, names[2], start, sectors}, nil
 }
 
 // matchCardAttributes 是纯校验，供边界回归使用，不会返回伪造硬件数据。

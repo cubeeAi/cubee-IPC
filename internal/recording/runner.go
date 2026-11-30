@@ -61,6 +61,8 @@ type Runner struct {
 	mu sync.Mutex
 	// job 表示当前一代工作者，即使正在退出也不能并行建立下一代。
 	job *recordJob
+	// deletion 只在当前 Store 由录制循环独占时可用，交接前先撤销入口。
+	deletion *deletePort
 	// desired 保存关闭后立即重开时的最新意图，旧工作收口后再兑现。
 	desired bool
 	// carriedStore 已经完成上一文件的提交，尚未被新 job 接管。
@@ -109,11 +111,8 @@ func (r *Runner) adoptStore(carried *Store) error {
 	if carried == nil {
 		return nil
 	}
-	old, options := carried.options, r.options
-	if carried.failed || carried.file != nil || carried.eventID != "" || old.Storage != options.Storage ||
-		old.MaxBytes != options.MaxBytes || old.ReserveBytes != options.ReserveBytes ||
-		old.UsagePercent != options.UsagePercent || old.MaxSegments != options.MaxSegments ||
-		old.SyncInterval != options.SyncInterval {
+	options := r.options
+	if !carried.canHandoff(options) {
 		return errors.New("recording store cannot be handed to these options")
 	}
 	// 历史摘要和已用容量仍有效，只替换下一段所用配置与提交回调。
@@ -121,6 +120,15 @@ func (r *Runner) adoptStore(carried *Store) error {
 	carried.onCommit = nil
 	r.carriedStore = carried
 	return nil
+}
+
+// canHandoff 检查已完成的 Store 能否继续服务相同的介质配置和目录预算。
+func (s *Store) canHandoff(options Options) bool {
+	old := s.options
+	return !s.failed && s.file == nil && s.eventID == "" && old.Storage == options.Storage &&
+		old.MaxBytes == options.MaxBytes && old.ReserveBytes == options.ReserveBytes &&
+		old.UsagePercent == options.UsagePercent && old.MaxSegments == options.MaxSegments &&
+		old.SyncInterval == options.SyncInterval
 }
 
 // RestoreAfter 为已暂停的旧工作者准备回滚。失败候选尚未退出时，旧工作只登记意图。
@@ -248,11 +256,8 @@ func (r *Runner) SetAllowed(ctx context.Context, allowed bool) error {
 		carried := r.carriedStore
 		r.carriedStore = nil
 		r.mu.Unlock()
-		// 未启动的候选也可能持有交接句柄，取消必须释放其排他锁。
-		if carried != nil {
-			return carried.Close()
-		}
-		return nil
+		// 未启动的候选也可能持有已完成的交接对象。
+		return r.options.Standby.Park(carried)
 	}
 	// 先取消输入循环，再在锁内取得当前引用副本，释放本身是幂等操作。
 	// 即使工作者正阻塞于 TF 同步，控制面仍能单独撤销采集订阅。
@@ -369,8 +374,26 @@ func (r *Runner) once(job *recordJob) error {
 	store := r.carriedStore
 	r.carriedStore = nil
 	r.mu.Unlock()
+	if store == nil {
+		store = r.options.Standby.take(r.options)
+		if store != nil {
+			// 拔卡或挂载代际变化后关闭旧描述符，再按配置准备当前介质。
+			if _, _, err := store.dir.Capacity(); err != nil {
+				closeParkedStore(store)
+				store = nil
+			}
+		}
+	}
 	if store == nil && r.options.AutoMount != nil {
-		mounted, err := storage.Prepare(job.ctx, r.options.Storage, *r.options.AutoMount)
+		identity := *r.options.AutoMount
+		if r.options.ResolveMountIdentity != nil {
+			identity = r.options.ResolveMountIdentity(identity)
+		}
+		prepare := r.options.PrepareStorage
+		if prepare == nil {
+			prepare = storage.Prepare
+		}
+		mounted, err := prepare(job.ctx, r.options.Storage, identity)
 		if err != nil {
 			return fmt.Errorf("prepare recording storage: %w", err)
 		}
@@ -492,6 +515,10 @@ func (r *Runner) once(job *recordJob) error {
 	checkStandby := engine.event != nil
 	slog.Info("recording source acquired")
 	var runErr error
+	deletion := &deletePort{requests: make(chan deleteRequest), done: make(chan struct{})}
+	r.mu.Lock()
+	r.deletion = deletion
+	r.mu.Unlock()
 	// 存储写入与恢复都在此工作者中执行，SDK 回调只提供编码 AU。
 	// 通道关闭、根退出或写入错误均进入同一回收路径。
 	// 单次 Engine.Push 的内核磁盘等待不可强杀，但控制面可以并发释放引用。
@@ -501,6 +528,18 @@ loop:
 		case <-job.ctx.Done():
 			runErr = job.ctx.Err()
 			break loop
+		case req := <-deletion.requests:
+			// 异步轮转必须先还回 Store，然后才能删除已完成的历史成员。
+			if err = engine.waitRotation(); err != nil {
+				req.result <- "IO_ERROR"
+				runErr = err
+				break loop
+			}
+			req.result <- store.deleteRecording(req.ctx, req.volume, req.id)
+			if store.failed {
+				runErr = errors.New("recording deletion transaction interrupted")
+				break loop
+			}
 		case result := <-audioOperation:
 			audioOperation = nil
 			if result.err != nil && job.ctx.Err() == nil {
@@ -560,6 +599,10 @@ loop:
 			}
 		}
 	}
+	r.mu.Lock()
+	r.deletion = nil
+	close(deletion.done)
+	r.mu.Unlock()
 	cancelAudio()
 	r.mu.Lock()
 	if job.lease == lease {
@@ -584,13 +627,16 @@ loop:
 	// 此后只涉及 TF 文件，不能再次获取硬件或提交网络控制请求。
 	// 清理结果由 done 发布给关闭请求；正常取消也不能掩盖实际关闭错误。
 	r.mu.Lock()
-	keep := job.keepStore && r.root.Err() == nil && errors.Is(runErr, context.Canceled) && releaseErr == nil
+	explicitHandoff := job.keepStore
 	r.mu.Unlock()
 	var closeErr error
-	if keep {
-		closeErr = engine.Finish("reconfigure")
-		// Finish 完成之前 Pause 可能超时或根可能退出，发布前必须再次核对。
-		// 未转交的对象仍归本工作者，随后按正常关闭释放 flock。
+	if (explicitHandoff || r.options.Standby != nil) && r.root.Err() == nil && errors.Is(runErr, context.Canceled) && releaseErr == nil {
+		reason := "stop"
+		if explicitHandoff {
+			reason = "reconfigure"
+		}
+		closeErr = engine.Finish(reason)
+		// Pause 可能已超时；尚未交给调用方的健康 Store 可留给停录后的删除。
 		r.mu.Lock()
 		if closeErr == nil && job.keepStore && r.root.Err() == nil {
 			store.detector = nil
@@ -599,7 +645,11 @@ loop:
 		}
 		r.mu.Unlock()
 		if store != nil {
-			closeErr = errors.Join(closeErr, store.Close())
+			if closeErr == nil && r.root.Err() == nil {
+				closeErr = r.options.Standby.Park(store)
+			} else {
+				closeErr = errors.Join(closeErr, store.Close())
+			}
 		}
 	} else {
 		closeErr = engine.Close()

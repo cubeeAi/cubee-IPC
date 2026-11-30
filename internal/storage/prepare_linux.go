@@ -1,15 +1,15 @@
-// 自动准备只在显式启用录像、登记完整卡身份之后由唯一录像工作者调用。
-// 它不运行外部程序，不格式化、修复、重新分区或自动卸载任何现有卷。
+// 自动准备先核对完整的登记卡身份。设备的开机观察者和录像工作者共用启动检查。
+// 普通 Prepare 只挂载；启动入口可对未挂载的登记 FAT32 卷执行保守检查和修复。
 // 只读查询和 Probe 不调用这里，查看录像不会产生挂载或目录创建副作用。
 // 准备事务只发生在取得存储写入对象之前，不与当前录像文件交错。
-// 卡缺失、错误格式或身份不符沿唯一工作者退避重试，不引入另一套常驻进程。
+// 卡缺失或身份不符时返回诊断，由原有录像退避和存储观察者重新核对。
 // 现有挂载只能安全复用或明确拒绝，不自动 remount 为可写。
 // 新挂载使用固定分区和空挂载点描述符，禁止解析成其他绝对路径。
 // 挂载成功后重新打开可见卷根，设备和权限核对通过才创建录像子目录。
 // 所有权和挂载代际逐级确认，避免路径替换使文件写入回退到 NAND。
 // 挂载点本身位于 NAND，但仅允许空目录，不在未挂载时创建 cubee/recordings。
 // 正常写入与只读查询继续走 Directory，复用每批操作的真实挂载检查。
-// 这里不执行 fsck，也不保证脏 FAT 卷在物理断电后一定可以恢复。
+// 检查未挂载卷时发现影响已有文件的故障，只保留现场并返回原因。
 // 系统调用失败需保留并上报，不能清空现有数据来让下一次尝试通过。
 // context 限制步骤之间的继续执行，不能中断内核卡 I/O；控制面仍可取消采集意图。
 // 发布录像与时间索引属于 Store，Prepare 成功不冒充实际录像已经提交。
@@ -30,9 +30,16 @@ import (
 
 // Prepare 核对已登记专用卡，必要时挂载 FAT32，再准备私有录像子目录。
 // 返回 mounted 仅表示本次确实新建挂载，不代表已经有录像帧持久提交。
-// 所有磁盘操作均在录像工作者执行；卡 I/O 阻塞不能被 context 强杀。
-// 上层必须保留单工作者约束，不能在超时后另建第二套并行挂载任务。
-func Prepare(ctx context.Context, options Options, identity MountIdentity) (mounted bool, result error) {
+// 调用者在后台工作者中执行；卡 I/O 阻塞不能被 context 强杀。
+// 上层必须串行化同卡挂载与修复，超时后需等当前磁盘操作返回。
+func Prepare(ctx context.Context, options Options, identity MountIdentity) (bool, error) {
+	return prepare(ctx, options, identity, nil)
+}
+
+// prepare 在挂载前为启动工作者保留一个已验证身份的检查点。格式化结果验证
+// 使用普通 Prepare，避免改变格式化确认的事务语义。
+func prepare(ctx context.Context, options Options, identity MountIdentity,
+	check func(context.Context, Options, MountIdentity, *os.File, uint64) error) (mounted bool, result error) {
 	// 纯参数校验和取消检查先于设备打开，不允许损坏配置触发挂载动作。
 	// 有效身份只授予本次指定分区的准备权限，不扩大为通用磁盘管理接口。
 	// root 检查限制生产副作用入口，单元测试只直接验证纯校验与局部目录辅助函数。
@@ -108,6 +115,27 @@ func Prepare(ctx context.Context, options Options, identity MountIdentity) (moun
 		}
 		if err = verifyCardIdentity(partition, options, identity, device); err != nil {
 			return false, err
+		}
+		if check != nil {
+			if err = check(ctx, options, identity, partition, device); err != nil {
+				return false, err
+			}
+			if err = ctx.Err(); err != nil {
+				return false, err
+			}
+			if err = verifyCardIdentity(partition, options, identity, device); err != nil {
+				return false, err
+			}
+			mounts, err = recordingMounts()
+			if err != nil {
+				return false, err
+			}
+			if existing, err = preparedMount(mounts, options, device); err != nil || existing {
+				if err == nil {
+					err = errors.New("recording mount changed during FAT check; retry required")
+				}
+				return false, err
+			}
 		}
 		// proc FD 路径引用已经打开的内核对象，采用标准 mount 系统调用。
 		// 不运行 shell、mount 命令或隐式模块加载工具，不把配置字符串当作脚本执行。

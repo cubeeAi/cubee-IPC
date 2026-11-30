@@ -192,7 +192,7 @@ func (c *client) ReplaceVideo(ctx context.Context, first media.Frame) error {
 	key, profile, err := media.InspectVideo(first)
 	format := media.VideoFormat{Width: first.Width, Height: first.Height, Codec: media.VideoCodecForKind(first.Kind),
 		DurationUS: first.DurationUS, Profile: profile}
-	if err != nil || !key || format.Codec != c.options.Video.Codec ||
+	if err != nil || !key ||
 		first.TimestampUS == 0 || first.DurationUS == 0 || !media.SupportedLiveSize(first.Width, first.Height) {
 		return errors.New("invalid first video sample for live quality change")
 	}
@@ -200,11 +200,15 @@ func (c *client) ReplaceVideo(ctx context.Context, first media.Frame) error {
 	// 锁内取得旧轨和房间引用，避免与 Close 变更所有权交错。
 	// 新发布必然发生在本来就可用的观看房间内。
 	room, oldTrack, oldSID := c.room, c.track, c.videoSID
-	ready := !c.closed && c.joined
+	ready := !c.closed && oldTrack != nil
+	codec := c.videoFormat.Codec
 	c.mu.Unlock()
 	// 已经断开的客户不能请求新轨或修改原视频时钟。
 	if !ready {
 		return ErrDisconnected
+	}
+	if format.Codec != codec {
+		return errors.New("invalid first video sample for live quality change")
 	}
 	// 先建立新轨，随后才撤销旧轨，保留编码准备失败时的原 SID。
 	// 固定一份临时轨道使资源上界独立于切换请求次数。
@@ -262,7 +266,7 @@ func (c *client) VideoSID() string {
 func (c *client) LiveViewerPresent(identity string) bool {
 	c.mu.Lock()
 	room := c.room
-	allowed := !c.closed && c.joined && audio.ValidViewer(identity, c.session)
+	allowed := !c.closed && c.track != nil && audio.ValidViewer(identity, c.session)
 	c.mu.Unlock()
 	// 先经过连接状态门禁，未 Join 的 Room 或旧房间不能凭缓存参与者继续接受控制。
 	return allowed && room.GetParticipantByIdentity(identity) != nil
@@ -276,7 +280,7 @@ func (c *client) SendLiveData(ctx context.Context, to string, payload []byte) er
 	room := c.room
 	// 同一个检查阻止异房间目的地和已撤销房间发包。
 	// 真正目标路由设置为单一参与者 identity。
-	allowed := !c.closed && c.joined && audio.ValidViewer(to, c.session)
+	allowed := !c.closed && c.track != nil && audio.ValidViewer(to, c.session)
 	c.mu.Unlock()
 	// 校验整个控制包大小，不单独给新媒体字段扩容。
 	if !allowed || len(payload) == 0 || len(payload) > audio.MaxPacket {

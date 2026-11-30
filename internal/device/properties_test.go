@@ -23,7 +23,9 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/cubeeAi/cubee-IPC/internal/config"
+	"github.com/cubeeAi/cubee-IPC/internal/cubee"
 	"github.com/cubeeAi/cubee-IPC/internal/recording"
+	"github.com/cubeeAi/cubee-IPC/internal/storage"
 	"os"
 	"path/filepath"
 	"testing"
@@ -379,5 +381,62 @@ func TestEventPropertyWhileCameraOff(t *testing.T) {
 	got, err := loadProperties(l.propertiesPath, config.Config{})
 	if err != nil || got.Recording != want || l.recording.Load() == nil || l.recording.Load().Allowed() {
 		t.Fatal(got.Recording, err)
+	}
+}
+
+// TestStorageTelemetryVolume 验证卡槽快照变化后，未知卷或缺卡省略上一卷的标识。
+func TestStorageTelemetryVolume(t *testing.T) {
+	report := storage.Report{Ready: true, VolumeID: "01AB32CD", TotalBytes: 64 << 20, AvailableBytes: 1 << 20}
+	first := storageTelemetry(report, nil)
+	if first.ID != "sd0" || first.State != "ready" || first.VolumeID != report.VolumeID || first.Total == nil || *first.Total != 64 {
+		t.Fatalf("unexpected ready snapshot: %+v", first)
+	}
+	// 只有实际报告过卷号的槽位才产生属性，空白值不能覆盖成另一个序列。
+	data, err := json.Marshal(first)
+	if err != nil || !bytes.Contains(data, []byte(`"volumeId":"01AB32CD"`)) {
+		t.Fatalf("ready snapshot missing volumeId: %s, %v", data, err)
+	}
+	for _, snapshot := range []storageProperty{
+		storageTelemetry(storage.Report{Ready: true}, nil),
+		storageTelemetry(report, os.ErrNotExist),
+	} {
+		data, err := json.Marshal(snapshot)
+		if err != nil || bytes.Contains(data, []byte(`"volumeId"`)) {
+			t.Fatalf("unknown or missing card advertised a volume: %s, %v", data, err)
+		}
+	}
+}
+
+// TestStorageTelemetryFATFailure 验证设备遥测携带固定原因，且状态恢复后移除旧原因。
+func TestStorageTelemetryFATFailure(t *testing.T) {
+	const reason = "fat_file_truncation_required"
+	l := &liveCoordinator{
+		topics: cubee.DeviceTopics("test-device"),
+		storageSnapshot: []storageProperty{storageTelemetry(storage.Report{}, &storage.FATCheckError{
+			Reason: reason, Err: errors.New("local detail"),
+		})},
+	}
+	client := &liveCaptureClient{}
+	if err := l.publishOrdinary(t.Context(), client, true); err != nil {
+		t.Fatal(err)
+	}
+	type wirePacket struct {
+		Storage []storageProperty `json:"storageInfo"`
+	}
+	var report wirePacket
+	if len(client.sent) != 1 {
+		t.Fatalf("sent %d telemetry messages", len(client.sent))
+	}
+	if err := json.Unmarshal(client.sent[0].Payload, &report); err != nil ||
+		len(report.Storage) != 1 || report.Storage[0].State != "error" || report.Storage[0].Reason != reason ||
+		bytes.Contains(client.sent[0].Payload, []byte("local detail")) {
+		t.Fatalf("unexpected error telemetry: %s, %v", client.sent[0].Payload, err)
+	}
+	l.storageSnapshot = []storageProperty{storageTelemetry(storage.Report{Ready: true}, nil)}
+	if err := l.publishOrdinary(t.Context(), client, false); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.sent) != 2 || bytes.Contains(client.sent[1].Payload, []byte("reason")) {
+		t.Fatal("current ready snapshot retained the FAT error")
 	}
 }

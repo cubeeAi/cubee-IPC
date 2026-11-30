@@ -59,15 +59,15 @@ CubeeIPC 当前会在一段录像完成后上报 `recordingIndexed`，卡满时�
 
 ### 异步格式化与进度事件
 
-**命令。** 沿用 `formatStorage` 的参数 `storageId`、用户确认和执行完成后回 `DONE` 的约定。设备可以后台执行，接单时在 15 秒应答窗口内回 `ACCEPTED`，结束后回实际执行结果。服务端跟踪进行中的任务；等待 `DONE` 超时只表示本次等待结束。重复命令复用原操作。
+**命令。** 远程 `formatStorage(storageId=sd0)` 在卡外持久接单后回 `ACCEPTED`。后台取得任务后回 `DONE`，随后用进度事件报告实际执行和终态。重复命令重放原确认。重启时仅恢复已登记的新卷验证，执行结果不明时报告失败。
 
 **上报。** 设备向 `cubee/{deviceId}/event` 发布 `storageFormatProgress`，QoS 1。`operationId` 对于远程操作取原命令 `reqId`，对于本地操作由设备生成。每条事件带 `storageId`、`stage`，已识别旧卷时带 `oldVolumeId`。`progressPercent` 为可选的 0～100 整数，仅在设备有真实进度时填写。
 
 | `stage` | 设备上报时机 | 服务端处理 |
 | --- | --- | --- |
-| `formatting` | 已开始格式化目标卷 | 显示“格式化中”，保留旧卷事件。 |
+| `formatting` | 停录后记录旧卷与清理截止点，进入正常卸载与格式化 | 显示“格式化中”，保留旧卷事件。 |
 | `verifying` | 格式化工具已结束，正在挂载并检查新卷 | 显示“正在检查存储卡”，保留旧卷事件。 |
-| `succeeded` | 已验证新卷可用，附 `newVolumeId` 并上报实际 `storageInfo` | 只清理该设备、该卡槽、该旧卷的录像关联，显示完成。 |
+| `succeeded` | 已验证新卷可用，附 `newVolumeId` 并上报实际 `storageInfo` | 只清理该设备、该卡槽、该旧卷中严格早于 `formatCutoffAt` 的录像关联，显示完成。 |
 | `failed` | 格式化或新卷验证失败，必填 `failureReason` 并上报实际存储状态 | 显示失败并保留旧卷事件。 |
 
 两类进度事件复用现有事件信封 `eventId`、`messageId`、`eventType=info`、`timestamp`（Unix 毫秒）和 `params`。设备在离线时保存待发包，格式化结果存放在卡外。按现有 QoS 1 策略补发时重用原 `messageId`、时间与内容，PUBACK 确认到达 Broker。服务端按认证设备与 `messageId` 幂等入库，成功终态与清理旧卷一并提交。旧卷身份未知时只更新任务状态。终态不会被迟到的中间阶段回退。

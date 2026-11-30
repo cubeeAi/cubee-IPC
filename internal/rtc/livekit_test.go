@@ -25,7 +25,7 @@ import (
 // room 仍为空，证明未创建网络房间。
 // 该测试不连接真实 LiveKit。
 func TestCanceledJoinDoesNotStartNetwork(t *testing.T) {
-	c, err := New(Options{Video: media.VideoFormat{Codec: media.CodecH264, Profile: "42001f", Width: 1280, Height: 720}})
+	c, err := New(Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,6 +37,22 @@ func TestCanceledJoinDoesNotStartNetwork(t *testing.T) {
 	err = c.Join(ctx, cubee.SessionCredentials{LiveKitURL: "wss://fixture.invalid", Token: "fictional", Identity: "device:fixture", Room: "fixture", ExpiresAt: time.Now().Add(time.Minute).UTC().Format(time.RFC3339)})
 	if !errors.Is(err, context.Canceled) || c.(*client).room != nil {
 		t.Fatal("canceled join started a room")
+	}
+}
+
+// TestStartVideoRequiresAuthenticatedRoom 验证分开入房和发布后，未入房的客户端不能启动轨道。
+func TestStartVideoRequiresAuthenticatedRoom(t *testing.T) {
+	c, err := New(Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	format := media.VideoFormat{Codec: media.CodecH264, Profile: "42001f", Width: 1280, Height: 720}
+	if err := c.StartVideo(context.Background(), format); !errors.Is(err, ErrDisconnected) {
+		t.Fatalf("StartVideo without join: %v", err)
+	}
+	if c.VideoSID() != "" || c.(*client).startingVideo {
+		t.Fatal("StartVideo changed publication state before join")
 	}
 }
 

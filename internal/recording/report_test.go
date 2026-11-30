@@ -29,7 +29,7 @@ import (
 // TestReportPartsAndIdentity 验证缺口保持、32 区间分包与稳定业务身份。
 // 文件名与业务 recordingId 使用不同值，防止绑定到物理名称。
 func TestReportPartsAndIdentity(t *testing.T) {
-	index := Index{ID: "rec-00001794880800000000-1111111111111111", RecordingID: "rec-22222222222222222222222222222222", StartUTCUS: 1794880800000000, EndUTCUS: 1794880870000000, Complete: true}
+	index := Index{ID: "rec-00001794880800000000-1111111111111111", RecordingID: "rec-22222222222222222222222222222222", StartUTCUS: 1794880800000000, EndUTCUS: 1794880870000000, VolumeID: "01AB32CD", Complete: true}
 	for i := 0; i < 35; i++ {
 		index.Fragments = append(index.Fragments, Fragment{StartUS: uint64(i) * 2000000, EndUS: uint64(i)*2000000 + 1000000})
 	}
@@ -45,6 +45,10 @@ func TestReportPartsAndIdentity(t *testing.T) {
 		}
 		if event.Params.Part != n || event.Params.Count != 2 || event.Params.RecordingID != index.RecordingID || len(event.Params.Detections) != 0 || len(event.Params.Media) != 1 {
 			t.Fatal("event contract changed")
+		}
+		// 超长录像的每个本地来源分片都继承同一持久卷号。
+		if event.Params.Media[0].VolumeID != index.VolumeID {
+			t.Fatalf("part %d lost the recording volume", n)
 		}
 		if len(event.Params.Media[0].Ranges) > 32 || len(packet) > 16384 {
 			t.Fatal("packet budget exceeded")
@@ -87,6 +91,10 @@ func TestReliableReportSurvivesVideoRemoval(t *testing.T) {
 	saved, err := readReport(dir, index.ID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// 历史发件箱沿用原字节，保持旧报告未声明卷归属的事实。
+	if bytes.Contains(saved.Packets[0], []byte("volumeId")) {
+		t.Fatal("legacy report acquired a volume ID")
 	}
 	if !bytes.Equal(saved.Packets[0], index.Reports[0]) {
 		t.Fatal("outbox rewrote frozen report")

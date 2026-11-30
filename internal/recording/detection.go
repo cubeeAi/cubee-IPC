@@ -94,6 +94,13 @@ type detectionEvent struct {
 
 var targetNames = [...]string{"", "person", "vehicle", "pet", "motion"} // 零号保留供数组索引使用，不对应可发布的目标。
 
+const (
+	// defaultPresenceGapUS 是车、宠物和通用移动的在场标记续接窗口。
+	defaultPresenceGapUS = 750_000
+	// personPresenceGapUS 允许已确认的人形在短暂遮挡后接回原在场标记。
+	personPresenceGapUS = 3_000_000
+)
+
 // validDetection 对磁盘及发件箱使用同一套类别和规则身份检查。
 func validDetection(id, target, behavior, rule string) bool {
 	if !ruleID.MatchString(id) || (target != "person" && target != "vehicle" && target != "pet" && target != "motion") {
@@ -415,9 +422,13 @@ func (t *detectionTimeline) observe(pts uint64, boxes []detectBox) {
 	}
 	t.tracks = next // 同一历史候选不能在之后数帧中反复触发。
 	for target := byte(1); target < byte(len(targetNames)); target++ {
-		// 允许缺一次采样后续接；间隔超过 750 ms 要使用新的检测过程 ID。
+		// 只为人形在场合并较长的短暂漏检，窗口从最后一次确认命中开始计算。
+		gap := uint64(defaultPresenceGapUS)
+		if targetNames[target] == "person" {
+			gap = personPresenceGapUS
+		}
 		a := &t.active[target]
-		if a.ID != "" && pts-a.Last > 750000 { // 超时结算使用最后一次真的看见目标的时刻。
+		if a.ID != "" && pts-a.Last > gap { // 超时结算使用最后一次真的看见目标的时刻。
 			t.facts = append(t.facts, *a) // 使用结束时的值副本，释放活动槽不会抹去待提交事实。
 			*a = detectionMark{}          // 下一次见到该类时创建新过程 ID。
 		}

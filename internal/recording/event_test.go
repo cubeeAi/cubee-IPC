@@ -136,6 +136,8 @@ func TestEventRotationReportAndPlayback(t *testing.T) {
 func TestEventRecoveryBetweenCommits(t *testing.T) {
 	path := t.TempDir()
 	s := eventStore(t, path, new(Catalog)) // 第一次开卡的目录状态不会参与后续恢复。
+	const originalVolume = "01AB32CD"
+	s.dir.(*testDirectory).volumeID = originalVolume
 	id, err := s.BeginEvent()
 	requireEventOK(t, err)
 	writeEventGOP(t, s, MinUTCUS, 0) // 第一个 GOP 将在第二次写入时完成物理轮转。
@@ -148,6 +150,12 @@ func TestEventRecoveryBetweenCommits(t *testing.T) {
 	saved, err := readReport(s.dir, last) // 正式读取器同时验证整个报告信封。
 	if err != nil || saved.RecordingID != id || len(saved.Packets) != 1 || len(s.history) != 2 {
 		t.Fatal("interrupted event did not recover", err)
+	}
+	// 新打开的目录没有卷号，跨两个物理文件的补报仍应从原始索引取归属。
+	var report indexEvent
+	requireEventOK(t, json.Unmarshal(saved.Packets[0], &report))
+	if len(report.Params.Media) != 1 || report.Params.Media[0].VolumeID != originalVolume {
+		t.Fatal("recovered event lost its original volume")
 	}
 	requireEventOK(t, s.Close()) // 以下故障镜像都在关闭写锁后构造。
 	// 复现报告 rename 完成而活动标记删除前的磁盘镜像。

@@ -60,6 +60,8 @@ import (
 type directory interface {
 	// Identity 绑定同一个挂载与目录，防止换卡沿用配额或寻址结果。
 	Identity() string
+	// VolumeID 是当前固定挂载的已验证 FAT 序列，未知时为空。
+	VolumeID() string
 	// Open 的创建模式必须排他且不跟随链接；返回句柄由调用者关闭。
 	Open(string, bool) (*os.File, error)
 	// Writable 仅为已验证 partial 的截尾恢复提供写句柄，不得自动创建。
@@ -93,6 +95,10 @@ type closedClip struct {
 	start int64
 	// bytes 计入媒体与索引逻辑字节，实际簇占用另由可用空间约束。
 	bytes uint64
+	// 快照只复用文件元数据吻合的已完成片段，也记录可靠上报是否已经冻结。
+	indexStamp storage.FileStamp
+	mediaStamp storage.FileStamp
+	reports    bool
 }
 
 // Store 独占目录锁、当前文件和有界历史目录。
@@ -126,6 +132,8 @@ type Store struct {
 	quota uint64
 	// history 只收录已发布文件；当前 partial 不能进入循环删除集合。
 	history []closedClip
+	// historyChanges 控制快照写入频率。变更先提交实际媒体和索引。
+	historyChanges int
 	// used 随已完成文件加入和删除推进，不重复计算当前写入前缀。
 	used uint64
 	// 当前媒体及索引只归写入工作者所有。
@@ -198,6 +206,7 @@ func openStore(dir directory, options Options) (*Store, error) {
 			err = store.recover()
 		}
 		if err == nil {
+			store.checkpointHistory(options.recoveryContext)
 			// 历史索引已在恢复中逐份核过，直接发布轻量映射，不再第二次打开整卡。
 			paths := make(playbackPaths, len(store.history))
 			for _, clip := range store.history {
@@ -348,7 +357,7 @@ func (s *Store) begin(init []byte, utc int64, capture uint64) error {
 	if mode == "events" || s.detector != nil && s.detector.enabled.Load() { // 事件即使没有命中标记也采用支持检测的索引版本。
 		schema = 3
 	}
-	s.index = Index{RecordingID: logical, Audio: s.options.Audio, VideoCodec: codec, SchemaVersion: schema, ID: id, Mode: mode, StartUTCUS: utc, EndUTCUS: utc, CaptureStartUS: capture, ClockMapping: "producer_pts_to_receive_utc", TimeScale: 1000000, InitBytes: uint32(len(init)), InitSHA256: hex.EncodeToString(sum[:]), Bytes: uint64(len(init))}
+	s.index = Index{RecordingID: logical, VolumeID: s.dir.VolumeID(), Audio: s.options.Audio, VideoCodec: codec, SchemaVersion: schema, ID: id, Mode: mode, StartUTCUS: utc, EndUTCUS: utc, CaptureStartUS: capture, ClockMapping: "producer_pts_to_receive_utc", TimeScale: 1000000, InitBytes: uint32(len(init)), InitSHA256: hex.EncodeToString(sum[:]), Bytes: uint64(len(init))}
 	// 初始化先写后同步，空快照只能引用实际已经提交的初始化字节。
 	// 初次快照前失败的文件在重启时由孤立初始化判定处理。
 	// 初始化追加和首次空快照也可能失败，错误后保留 partial 由恢复识别。
@@ -600,9 +609,14 @@ func (s *Store) Finish(reason string) (result error) {
 	data, _ := json.Marshal(s.index)
 	size := s.index.Bytes + uint64(len(data))
 	slog.Info("recording clip committed", "recording_id", s.index.ID, "start_utc_us", s.index.StartUTCUS, "end_utc_us", s.index.EndUTCUS, "bytes", s.index.Bytes, "reason", reason, "detections", len(s.index.Marks))
-	s.history = append(s.history, closedClip{describeEventPart(s.index), s.index.RecordingID, s.index.ID, s.index.StartUTCUS, size})
+	s.history = append(s.history, closedClip{event: describeEventPart(s.index), logical: s.index.RecordingID,
+		id: s.index.ID, start: s.index.StartUTCUS, bytes: size, reports: len(s.index.Reports) > 0})
 	s.used += size
+	s.historyChanges++
 	s.sortHistory()
+	if reason != "recovered" && s.historyChanges%historyCheckpointChanges == 0 {
+		s.checkpointHistory(nil)
+	}
 	if s.index.Mode == "events" && s.index.RecordingID == s.eventID {
 		s.eventEnd = s.index.EndUTCUS // 下一个物理文件要复核与前一文件的时间关系。
 	}
@@ -650,6 +664,13 @@ func (s *Store) ensureSpace(additional uint64) error {
 		// 候选集合只由已验证索引建立，并已按 UTC 从早到晚排序。
 		// 不扫描用户目录猜测可删文件，也不按扩展名批量删除全部 mp4。
 		oldest := s.history[0]
+		// 快照只是寻址线索。循环回收前用正式索引复核待删除的完整文件归属。
+		if oldest.indexStamp.Size != 0 {
+			index, e := readIndex(s.dir, oldest.id)
+			if e != nil || !index.Complete || index.RecordingID != oldest.logical || index.StartUTCUS != oldest.start {
+				return errors.New("oldest recording no longer matches its catalog entry")
+			}
+		}
 		// 两种模式共用实际录像时间排序。活动事件内已完成的最旧文件也可释放视频，
 		// 只暂存其已校验的索引，供整个窗口结束时上报完整检测和真实剩余覆盖。
 		retiring := oldest.event != nil && oldest.logical == s.eventID
@@ -682,6 +703,7 @@ func (s *Store) ensureSpace(additional uint64) error {
 		s.history[0] = closedClip{} // 释放旧摘要引用，内存占用随可见历史缩减。
 		s.history = s.history[1:]
 		s.used -= oldest.bytes - metadataBytes
+		s.historyChanges++
 	}
 }
 
@@ -696,7 +718,7 @@ func (s *Store) removeTombstone(id string) error {
 	// 名称验证在任何删除前进行，调用者无法传入路径组件。
 	// 墓碑删除属于已确认的旧片回收；缺失对象不必再次制造失败。
 	// 每项仍只调用 Remove 单个受管叶子，错误链不改变删除范围。
-	for _, suffix := range []string{".mp4", ".deleting", ".jpg", ".sent.tmp"} {
+	for _, suffix := range []string{".mp4", ".jpg", ".sent.tmp"} {
 		if err := s.dir.Remove(id + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -712,6 +734,13 @@ func (s *Store) removeTombstone(id string) error {
 		}
 	} else {
 		return e
+	}
+	// 所有实际对象清理后才撤销墓碑。崩溃时恢复仍能识别未完成事务。
+	if err := s.dir.Sync(); err != nil {
+		return err
+	}
+	if err := s.dir.Remove(id + ".deleting"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	return s.dir.Sync()
 }
@@ -729,6 +758,9 @@ func (s *Store) Close() error {
 		} else {
 			err = s.Finish("stop")
 		}
+	}
+	if err == nil && !s.failed {
+		s.checkpointHistory(nil)
 	}
 	if s.file != nil {
 		if e := s.file.Close(); err == nil {
@@ -775,6 +807,14 @@ func (s *Store) recover() error {
 		return err
 	}
 	s.eventID, s.trigger = active, trigger
+	started := time.Now()
+	stamps, canReuse := s.dir.(historyStampSource)
+	var cached map[string]closedClip
+	if canReuse {
+		cached = loadHistorySnapshot(s.options.recoveryContext, s.dir, s.options.MaxSegments+16)
+	}
+	reused := 0
+	reported := make(map[string]bool)
 	if err = s.recoverRetired(); err != nil {
 		return err
 	}
@@ -782,6 +822,12 @@ func (s *Store) recover() error {
 	if err := s.dir.Names(func(name string) error {
 		if err := s.recoveryCanceled(); err != nil {
 			return err
+		}
+		if len(cached) > 0 {
+			id := strings.TrimSuffix(strings.TrimSuffix(name, ".sent"), ".event")
+			if id != name && cached[id].reports {
+				reported[id] = true
+			}
 		}
 		if strings.HasSuffix(name, ".idx") || strings.HasSuffix(name, ".deleting") {
 			// 名称集合只是当前受管目录的一次有界快照，不是可删除文件的授权。
@@ -918,6 +964,13 @@ func (s *Store) recover() error {
 			}
 			continue
 		}
+		// 已完成且文件元数据吻合的摘要可以复用。丢失了发件箱证据时仍从正式索引恢复。
+		if clip, ok := cached[id]; ok && (!clip.reports || reported[id]) && clip.stillPublished(stamps) {
+			s.history = append(s.history, clip)
+			s.used += clip.bytes
+			reused++
+			continue
+		}
 		// 当前 .idx 是唯一可见提交事实，临时索引与媒体未提交尾部不参与恢复范围。
 		// readIndex 包含边界和版本检查，不使用文件 mtime 推断完整性。
 		index, err := readIndex(s.dir, id)
@@ -1029,11 +1082,19 @@ func (s *Store) recover() error {
 		// 恢复不常驻保存整卡 GOP，媒体总量不会直接决定 Go 堆大小。
 		data, _ := json.Marshal(index)
 		size := uint64(stat.Size()) + uint64(len(data))
-		s.history = append(s.history, closedClip{describeEventPart(index), index.RecordingID, id, index.StartUTCUS, size})
+		s.history = append(s.history, closedClip{event: describeEventPart(index), logical: index.RecordingID,
+			id: id, start: index.StartUTCUS, bytes: size, reports: len(index.Reports) > 0})
 		s.used += size
 	}
 	s.sortHistory()
-	return s.endEvent(s.options.recoveryContext, "recovered")
+	if err = s.endEvent(s.options.recoveryContext, "recovered"); err != nil {
+		return err
+	}
+	if cached == nil || reused != len(s.history) || reused != len(cached) {
+		s.historyChanges++
+	}
+	logHistoryRecovery(started, reused, len(s.history))
+	return nil
 }
 
 // verifyCommitted 只读取已声明且有界的初始化与分片范围。

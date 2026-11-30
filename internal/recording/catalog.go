@@ -16,6 +16,8 @@ type Catalog struct {
 	reports reportQuota // 报告确认可与录像并发，因此发送者使用同一个配额对象。
 	// covers 只保存待检查的文件名，完整索引和图片不跨轮持有。
 	covers coverQueue
+	// coverCommit 串行化图片落盘与主动删除，迟到的抓图必须重新核对索引。
+	coverCommit sync.Mutex
 	// mu 只保护身份和成员边界表，不跨目录枚举、解析或读帧持锁。
 	mu         sync.Mutex
 	generation string        // 来自固定目录的挂载、设备号和 inode 组合。

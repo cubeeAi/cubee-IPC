@@ -300,6 +300,8 @@ func (c *Catalog) SaveCover(options storage.Options, notice Index, pts uint64, d
 
 // saveCover 校验此次抓图的物理归属并持久化，再唤醒同一挂载代际的上传队列。
 func (c *Catalog) saveCover(dir directory, notice Index, pts uint64, data []byte) error {
+	c.coverCommit.Lock()
+	defer c.coverCommit.Unlock()
 	index, err := readIndex(dir, notice.ID)
 	if err != nil {
 		return err

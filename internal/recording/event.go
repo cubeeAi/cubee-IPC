@@ -110,6 +110,7 @@ func (s *Store) beginEvent(trigger *eventTrigger) (string, error) {
 type eventPart struct {
 	retired            bool             // 视频已循环淘汰，仅参与逻辑时间和检测事实的冻结。
 	id                 string           // 物理 ID 只用于固定目录内定位。
+	volumeID           string           // 从已落盘索引取值，即使该成员的媒体已被回收。
 	codec              media.VideoCodec // 保留历史缺省值，恢复活动事件仍可重建旧冻结包。
 	start, end         int64            // UTC 微秒，右端点属于下一个采样区间。
 	headEnd, tailStart int64            // 首个连续区间的右端与末个连续区间的左端。
@@ -120,8 +121,8 @@ func describeEventPart(index Index) *eventPart {
 	if index.Mode != "events" || !index.Complete || len(index.Fragments) == 0 { // 没有 GOP 的初始化文件也可能存在完成前的快照。
 		return nil
 	}
-	p := &eventPart{id: index.ID, codec: index.VideoCodec, start: index.StartUTCUS, end: index.EndUTCUS, headEnd: index.EndUTCUS, tailStart: index.StartUTCUS} // 默认整个文件连续，后续只在遇到真实缺口时修正。
-	for n := 1; n < len(index.Fragments); n++ {                                                                                                                // 首个分片没有前驱，不参与连续性比较。
+	p := &eventPart{id: index.ID, volumeID: index.VolumeID, codec: index.VideoCodec, start: index.StartUTCUS, end: index.EndUTCUS, headEnd: index.EndUTCUS, tailStart: index.StartUTCUS} // 默认整个文件连续，后续只在遇到真实缺口时修正。
+	for n := 1; n < len(index.Fragments); n++ {                                                                                                                                          // 首个分片没有前驱，不参与连续性比较。
 		end, start := int64(index.Fragments[n-1].EndUS), int64(index.Fragments[n].StartUS)
 		if !ContinuousCoverage(end, start) {
 			if p.tailStart == p.start { // 只有首个缺口能够决定最左区间的终点。

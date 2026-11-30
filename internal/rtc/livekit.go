@@ -27,7 +27,7 @@ var ErrNotImplemented = errors.New("legacy ungated audio API is not supported; u
 // ErrDisconnected 表示连接、轨道或发布 PeerConnection 已不可用。
 var ErrDisconnected = errors.New("LiveKit connection unavailable")
 
-// Options 把媒体事件回调与实际编码 profile 传给 RTC 层。
+// Options 把当前观看的媒体事件与音频控制回调传给 RTC 层。
 // 回调应快速返回，硬件请求必须由上层排队执行。
 // OnRemoteOpus 非空时明确拒绝，避免误称接收音频已经实现。
 type Options struct {
@@ -44,16 +44,16 @@ type Options struct {
 	OnDisconnected func()
 	// OnLiveData 只接收当前会话观看者的定长控制包；回调必须立刻返回。
 	OnLiveData func(string, []byte)
-	// Video 来自实际恢复帧，用于声明 RTP 编码和轨道尺寸。
-	Video media.VideoFormat
 }
 
 // Client 拥有一次观看的认证入房、预编码发布与关闭。
 // Close 后实例不能重用，下一观看需要重新取得凭据。
 // PublishVideo 的调用由观看后台串行执行。
 type Client interface {
-	// Join 使用平台凭据并等待发布通道真正就绪。
+	// Join 使用平台凭据完成认证入房，视频源可以同时准备。
 	Join(context.Context, cubee.SessionCredentials) error
+	// StartVideo 在入房后按已验证的编码规格发布首条轨道，等到轨道可写。
+	StartVideo(context.Context, media.VideoFormat) error
 	// PublishVideo 串行借用完整帧到调用返回。
 	PublishVideo(context.Context, media.Frame) error
 	// ReplaceVideo 用已验证的首个 IDR 切换当前视频轨；音频会话继续使用原房间。
@@ -90,8 +90,10 @@ type client struct {
 	videoFormat media.VideoFormat
 	// closed 保证关闭幂等，并阻止迟到的 Join 提交状态。
 	closed bool
-	// joined 在发布连接已连通且轨道绑定后才置真。
-	joined bool
+	// roomJoined 在 SDK 入房及实际身份校验通过后置真。
+	roomJoined bool
+	// startingVideo 在等待首条轨道绑定时占位，防止重复发布。
+	startingVideo bool
 	// firstPTS 保存本次流的采集时钟起点。
 	firstPTS uint64
 	// lastPTS 只在帧成功写入后推进。
@@ -106,8 +108,8 @@ type client struct {
 // quietSDK 只执行一次 SDK 日志配置，避免库内部输出敏感凭据。
 var quietSDK sync.Once
 
-// New 校验实际视频格式并初始化随机 RTP 时钟起点。
-// profile 必须是六位小写十六进制 profile-level-id。
+// New 校验观看回调配置并初始化随机 RTP 时钟起点。
+// 实际视频能力在发布首条轨道时才校验。
 // 创建对象不建立网络连接，不配置隐式平台服务。
 func New(options Options) (Client, error) {
 	if options.Audio != nil && (options.Audio.Context == nil || options.Audio.DeviceID == "" || len(options.Audio.DeviceID) > 256) {
@@ -118,12 +120,6 @@ func New(options Options) (Client, error) {
 	// 当前明确拒绝，不能静默忽略。
 	if options.OnRemoteOpus != nil {
 		return nil, ErrNotImplemented
-	}
-	if _, err := videoCapability(options.Video); err != nil {
-		return nil, err
-	}
-	if !media.SupportedLiveSize(options.Video.Width, options.Video.Height) {
-		return nil, errors.New("unsupported live video size")
 	}
 	// SDK 日志全进程只配置一次。
 	// 应用保留自己的受控阶段日志。
@@ -189,10 +185,9 @@ func (c *client) updateViewer(participant *lksdk.RemoteParticipant, present bool
 	}
 }
 
-// Join 使用平台短期 Token 完成一次认证入房与视频发布。
+// Join 使用平台短期 Token 完成一次认证入房。
 // 禁止自动订阅，限制重传缓冲，重连事件交给上层结束观看。
-// 入房后复核实际房间和本地身份，再创建并发布预编码轨道。
-// 只有 PeerConnection 已连接且轨道已绑定时才返回成功。
+// 复核实际房间和本地身份后才允许发布，入房不依赖摄像头的编码规格。
 func (c *client) Join(ctx context.Context, credentials cubee.SessionCredentials) error {
 	if err := ValidateCredentials(credentials); err != nil {
 		return err
@@ -266,8 +261,39 @@ func (c *client) Join(ctx context.Context, credentials cubee.SessionCredentials)
 		c.Close()
 		return errors.New("LiveKit room or identity mismatch")
 	}
-	// 首次发布和后续切档都根据实际 SPS 与尺寸建立轨道。
-	format := c.options.Video
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return ErrDisconnected
+	}
+	c.roomJoined = true
+	c.mu.Unlock()
+	// 补查已在房中的观看者，回调只能观察后续的参与者变化。
+	for _, p := range room.GetRemoteParticipants() {
+		c.updateViewer(p, true)
+	}
+	return nil
+}
+
+// StartVideo 使用已验证的编码规格发布首条轨道。
+// 发布失败可能已在服务端占用轨道，关闭整个观看才能一并回收。
+// 发布成功后再登记音频初始化，保证它和 Close 共用同一生命周期。
+func (c *client) StartVideo(ctx context.Context, format media.VideoFormat) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !media.SupportedLiveSize(format.Width, format.Height) {
+		return errors.New("unsupported live video size")
+	}
+	c.mu.Lock()
+	if c.closed || !c.roomJoined || c.track != nil || c.startingVideo {
+		c.mu.Unlock()
+		return ErrDisconnected
+	}
+	c.startingVideo = true
+	room, session := c.room, c.session
+	c.mu.Unlock()
+
 	track, sid, err := c.publishVideoTrack(ctx, room, format)
 	if err != nil {
 		c.Close()
@@ -279,29 +305,23 @@ func (c *client) Join(ctx context.Context, credentials cubee.SessionCredentials)
 		_ = track.Close()
 		return ErrDisconnected
 	}
+	// 轨道可写后才提交实际格式及 SID，后续写帧按同一编码边界校验。
 	c.track, c.videoSID = track, sid
 	c.videoFormat = format
-	c.joined = true
-	c.mu.Unlock()
-	// 补齐入房前已经存在的观看者。
-	// 不能只依赖后来发生的连接回调。
-	for _, p := range room.GetRemoteParticipants() {
-		c.updateViewer(p, true)
-	}
-	// 音频能力发现异步进行，不等待它完成才确认首个视频帧。
-	// 初始化任务先在锁内登记，Close 取消并等待它，不能留下脱离观看的工作。
-	if c.options.Audio != nil {
-		c.mu.Lock()
-		if c.closed {
-			c.mu.Unlock()
-			return ErrDisconnected
-		}
-		audioCtx, cancel := context.WithCancel(c.options.Audio.Context)
-		c.voiceCancel = cancel
-		c.voiceSetup.Add(1)
+	c.startingVideo = false
+	if c.options.Audio == nil {
 		c.mu.Unlock()
-		go func() { defer c.voiceSetup.Done(); _ = c.startVoice(audioCtx, room, credentials.SessionID) }()
+		return nil
 	}
+	// 在解锁前登记音频任务，避免 Close 已经开始等待时再增加任务。
+	audioCtx, cancel := context.WithCancel(c.options.Audio.Context)
+	c.voiceCancel = cancel
+	c.voiceSetup.Add(1)
+	c.mu.Unlock()
+	go func() {
+		defer c.voiceSetup.Done()
+		_ = c.startVoice(audioCtx, room, session)
+	}()
 	return nil
 }
 
@@ -322,7 +342,7 @@ func (c *client) PublishVideo(ctx context.Context, frame media.Frame) error {
 	c.mu.Lock()
 	// 逐帧核对连接和轨道可用性。
 	// 旧的 Join 成功不能永久保证后续发布。
-	if c.closed || !c.joined || c.track == nil || !c.track.IsBound() {
+	if c.closed || c.track == nil || !c.track.IsBound() {
 		c.mu.Unlock()
 		return ErrDisconnected
 	}
@@ -397,8 +417,10 @@ func (c *client) Close() error {
 	// 先撤销发布状态，再执行可能触发回调的断开。
 	// 其他调用立即看到该实例不可用。
 	c.closed = true
-	c.joined = false
+	c.roomJoined = false
+	c.startingVideo = false
 	track := c.track
+	c.track = nil
 	c.videoSID = ""
 	room := c.room
 	cancelVoice := c.voiceCancel

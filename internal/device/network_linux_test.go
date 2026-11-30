@@ -24,6 +24,7 @@ func TestNetworkTelemetry(t *testing.T) {
 	client := &liveCaptureClient{} // 按发布顺序捕获消息。
 	up := true                     // 已读到物理载波，和未读取状态有不同编码。
 	dns := []string{"192.0.2.53"}
+	live.exportAvailable = true
 	live.network = &networkInfo{ConnectionType: "ethernet", LinkUp: &up, MAC: "02:00:00:00:00:01",
 		IPAddress: "192.0.2.2", SubnetMask: "255.255.255.0", Gateway: "192.0.2.1", DNSServers: &dns}
 	// 从真正的组包入口发布，验证 QoS、顶层键和对象编码，而不只检查内存结构。
@@ -47,6 +48,13 @@ func TestNetworkTelemetry(t *testing.T) {
 	// 同一条消息同时有媒体许可和网络状态即证明没有额外拆包。
 	if full["cameraEnabled"] == nil || full["microphoneEnabled"] == nil || full["networkInfo"] == nil {
 		t.Fatal("network and media properties missing from shared full report")
+	}
+	// 默认关闭值随首次全量同包发送，下面的增量仍只带变化的网络对象。
+	if string(full["notificationMode"]) != `"off"` {
+		t.Fatal("notificationMode must default to off in full telemetry")
+	}
+	if string(full["recordingExportVersion"]) != "1" {
+		t.Fatal("recording export capability missing from first full telemetry")
 	}
 	// 释放租约后，后端会以这一对象覆盖旧对象；MAC 和显式 false 必须仍然可见。
 	up = false          // 初次发布时的 true 已冻结在比较基线中。
@@ -72,7 +80,8 @@ func TestNetworkTelemetry(t *testing.T) {
 		t.Fatalf("unchanged network republished: %v", err)
 	}
 	// 周期全量即便没有变化也继续校准，且必须使用撤址后的完整快照。
-	if next := report(true); string(next["networkInfo"]) != string(delta["networkInfo"]) || next["cameraEnabled"] == nil {
+	if next := report(true); string(next["networkInfo"]) != string(delta["networkInfo"]) || next["cameraEnabled"] == nil ||
+		string(next["notificationMode"]) != `"off"` || string(next["recordingExportVersion"]) != "1" {
 		t.Fatal("full report did not preserve latest snapshot")
 	}
 	// 在同一协调器上尝试平台写入，必须走既有拒绝分支，不能接单后修改采集值。
