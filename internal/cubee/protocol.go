@@ -13,6 +13,10 @@ import (
 	"strings"
 )
 
+// RecordingExportMaxBytes 限定同一清单的 MP4 总字节数，含恢复时已保存的文件。
+// 录像读取与 RTC 共用该预算。单个逻辑录像可以使用清单的全部剩余额度。
+const RecordingExportMaxBytes = 1 << 30
+
 // Topics 保存一个设备的六类正式协议 Topic。
 // Command 和 Response 用于接收，其他字段供确认、上报与请求使用。
 type Topics struct{ Command, Response, Telemetry, CommandAck, Event, Request string }

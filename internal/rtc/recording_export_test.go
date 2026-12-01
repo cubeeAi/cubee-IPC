@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cubeeAi/cubee-IPC/internal/audio"
@@ -14,9 +15,13 @@ import (
 )
 
 // exportFixture 提供可核对大小的测试文件，不需要卡、LiveKit 或真实媒体。
-type exportFixture struct{ *bytes.Reader }
+type exportFixture struct {
+	io.Reader
+	size uint64
+}
 
-func (s exportFixture) Size() uint64 { return uint64(s.Reader.Size()) }
+// Size 返回测试文件冻结的流头长度。
+func (s exportFixture) Size() uint64 { return s.size }
 func (s exportFixture) Check() error { return nil }
 func (s exportFixture) Close() error { return nil }
 
@@ -27,7 +32,7 @@ func TestRecordingExportProducesWindowedByteStream(t *testing.T) {
 	f := &exportTransfer{item: 2, id: "session:2", cancel: cancel, changed: make(chan struct{}, 1)}
 	settings := RecordingExportSettings{Credentials: cubee.SessionCredentials{SessionID: "session"}, Device: "ipc"}
 	data := bytes.Repeat([]byte("mp4"), 110000)
-	source := exportFixture{bytes.NewReader(data)}
+	source := exportFixture{Reader: bytes.NewReader(data), size: uint64(len(data))}
 	var recv bytes.Buffer
 	var header, trailer bool
 	var seq, credited uint64
@@ -72,6 +77,55 @@ func TestRecordingExportProducesWindowedByteStream(t *testing.T) {
 	}
 }
 
+// exportZeroReader 按需生成测试字节，验证大流时无需为整条录像分配内存。
+type exportZeroReader struct{}
+
+// Read 填满请求的分块，实际长度由外层的 LimitReader 冻结。
+func (exportZeroReader) Read(data []byte) (int, error) {
+	clear(data)
+	return len(data), nil
+}
+
+// TestRecordingExportStreamsBeyondOldFileLimit 检查原上限以上一字节完整经过发送窗口。
+// 测试使用合成媒体，只验证标准流头的精确长度、每块写入额度和完整 Trailer。
+func TestRecordingExportStreamsBeyondOldFileLimit(t *testing.T) {
+	const size = 128<<20 + 1
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	flow := &exportTransfer{item: 1, id: "session:1", cancel: cancel, changed: make(chan struct{}, 1)}
+	settings := RecordingExportSettings{Credentials: cubee.SessionCredentials{SessionID: "session"}, Device: "ipc"}
+	source := exportFixture{Reader: io.LimitReader(exportZeroReader{}, size), size: size}
+
+	var sent, credited uint64
+	var declared uint64
+	var finished bool
+	code := sendExportFile(ctx, flow, settings, RecordingExportItem{ID: "rec-large"}, cubee.RecordingExportMaxBytes, exportMaxWindow,
+		func(context.Context, RecordingExportItem, uint64) (RecordingExportSource, string) { return source, "" },
+		func(_ context.Context, packet *livekit.DataPacket) error {
+			switch {
+			case packet.GetStreamHeader() != nil:
+				declared = packet.GetStreamHeader().GetTotalLength()
+			case packet.GetStreamChunk() != nil:
+				sent += uint64(len(packet.GetStreamChunk().GetContent()))
+				if declared != size || sent > declared || sent > credited+exportMaxWindow || finished {
+					t.Fatal("large file exceeded its declared size or flow-control window")
+				}
+				if sent-credited >= exportMaxWindow/2 || sent == size {
+					credited = sent
+					if changed, allowed := flow.credit(credited); !changed || !allowed {
+						t.Fatal("valid large-file credit was rejected")
+					}
+				}
+			case packet.GetStreamTrailer() != nil:
+				finished = true
+			}
+			return nil
+		})
+	if code != "" || !finished || sent != size || declared != size {
+		t.Fatalf("large stream did not finish at its exact length: code=%q sent=%d declared=%d", code, sent, declared)
+	}
+}
+
 // exportTestRequest 生成真实协议请求，序号与有效期和生产入口相同。
 func exportTestRequest(kind, id string, seq uint64, payload any) []byte {
 	now := float64(time.Now().UnixNano()) / 1e9
@@ -106,23 +160,33 @@ func readExportTestReply(t *testing.T, replies <-chan []byte) exportTestReply {
 // TestRecordingExportSession 核对恢复跳过、摘要认证、保存门禁、ACK 重投和最终 100% 顺序。
 // 生产房间状态机使用内存传输，读盘回调返回真实可读字节。
 func TestRecordingExportSession(t *testing.T) {
+	synctest.Test(t, runRecordingExportSessionTest)
+}
+
+// runRecordingExportSessionTest 使用虚拟时钟验证旧 18 秒期限过去后仍能确认保存。
+func runRecordingExportSessionTest(t *testing.T) {
+	const alreadySaved = 128<<20 + 1
 	itemA := map[string]any{"recordingId": "rec-a", "startAt": "2026-11-30T02:00:00.000Z",
-		"endAt": "2026-11-30T02:01:00.000Z", "availabilityRevision": 0, "savedBytes": 98304}
+		"endAt": "2026-11-30T02:01:00.000Z", "availabilityRevision": 0, "savedBytes": alreadySaved}
 	itemB := map[string]any{"recordingId": "rec-b", "startAt": "2026-11-30T02:01:00.000Z",
 		"endAt": "2026-11-30T02:02:00.000Z", "availabilityRevision": 0}
 	settings := RecordingExportSettings{Credentials: cubee.SessionCredentials{SessionID: "session"}, Device: "ipc",
 		Storage: "sd0", Volume: "1122ABCD", ItemCount: 2,
 		ManifestHash: "eb590db095528e344af585a30d772b3abdb6a437db26878e1406e89d3f8ad17c"}
 	input, replies := make(chan []byte, 8), make(chan []byte, 8)
-	opened := make(chan string, 1)
+	type openedFile struct {
+		id    string
+		limit uint64
+	}
+	opened := make(chan openedFile, 1)
 	trailer := make(chan struct{}, 1)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	s := exportSession{
 		settings: settings, replies: make(map[string]exportReply),
-		open: func(_ context.Context, item RecordingExportItem, _ uint64) (RecordingExportSource, string) {
-			opened <- item.ID
-			return exportFixture{bytes.NewReader([]byte("mp4"))}, ""
+		open: func(_ context.Context, item RecordingExportItem, limit uint64) (RecordingExportSource, string) {
+			opened <- openedFile{id: item.ID, limit: limit}
+			return exportFixture{Reader: bytes.NewReader([]byte("mp4")), size: 3}, ""
 		},
 		send: func(_ context.Context, body []byte) error { replies <- body; return nil },
 		publish: func(_ context.Context, packet *livekit.DataPacket) error {
@@ -155,9 +219,9 @@ func TestRecordingExportSession(t *testing.T) {
 		t.Fatal("wrong recovered progress", progress)
 	}
 	select {
-	case id := <-opened:
-		if id != "rec-b" {
-			t.Fatal("saved item was reopened", id)
+	case opened := <-opened:
+		if opened.id != "rec-b" || opened.limit != cubee.RecordingExportMaxBytes-alreadySaved {
+			t.Fatal("incorrect resumed item or remaining byte budget", opened)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("first unsaved item not opened")
@@ -167,9 +231,11 @@ func TestRecordingExportSession(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("stream not completed")
 	}
+	// 普通下载可能在文件流结束之后才完成落盘及手动确认。
+	time.Sleep(30 * time.Second)
 	select {
 	case unexpected := <-replies:
-		t.Fatalf("sent terminal progress before save: %s", unexpected)
+		t.Fatalf("sent a terminal result before save: %s", unexpected)
 	default:
 	}
 	saved := exportTestRequest(exportSaved, "saved", 4, map[string]any{"item": 2, "streamId": "session:2", "bytes": 3})
@@ -275,5 +341,32 @@ func TestRecordingExportCancelWaitsForLocalRelease(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("room worker not released")
+	}
+}
+
+// TestRecordingExportSavedBytesOverBudgetRejectsPage 验证各项已保存尺寸相加超过 1 GiB 时整页失败。
+// 大于原 128 MiB 上限的单条保存记录仍可计入同一预算。
+func TestRecordingExportSavedBytesOverBudgetRejectsPage(t *testing.T) {
+	out := make(chan []byte, 1)
+	s := exportSession{
+		settings: RecordingExportSettings{
+			Credentials: cubee.SessionCredentials{SessionID: "session"}, Device: "ipc", ItemCount: 2,
+		},
+		replies: make(map[string]exportReply),
+		send:    func(_ context.Context, body []byte) error { out <- body; return nil },
+	}
+	items := []map[string]any{
+		{"recordingId": "rec-a", "startAt": "2026-11-30T02:00:00.000Z", "endAt": "2026-11-30T02:01:00.000Z",
+			"availabilityRevision": 0, "savedBytes": cubee.RecordingExportMaxBytes},
+		{"recordingId": "rec-b", "startAt": "2026-11-30T02:01:00.000Z", "endAt": "2026-11-30T02:02:00.000Z",
+			"availabilityRevision": 0, "savedBytes": 1},
+	}
+	req := exportTestRequest(exportPrepare, "prep-big", 1, map[string]any{"firstItem": 1, "items": items})
+	if err := s.receive(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	ack := readExportTestReply(t, out)
+	if code := ack.Payload.(map[string]any)["code"]; code != "TOO_LARGE" || len(s.items) != 0 || s.savedBytes != 0 {
+		t.Fatal("over-budget prepare must reject the entire page", ack)
 	}
 }

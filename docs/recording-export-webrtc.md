@@ -31,7 +31,7 @@ IPC   → Web C   progress      100%
 
 | 通路 | 职责 |
 | --- | --- |
-| Web C → Core | 用户选择并授权本地目录后申请导出会话。Core 核对回放、下载权限和当前连接的能力、卡槽，按现有目录规则冻结选片并建专用房 |
+| Web C → Core | 用户选择目录保存或普通下载后申请导出会话。目录保存先授权本地目录。Core 核对回放、下载权限和当前连接的能力、卡槽，按现有目录规则冻结选片并建专用房 |
 | Core → IPC | `startRecordingExport` 经 `cubee/{deviceId}/cmd` 以 QoS 1 下发。每个会话一条逻辑命令，MQTT 重投沿用原 `reqId`、时间和载荷 |
 | Web C ↔ IPC | `cubee.ipc.recording.export.v1` 可靠控制包和标准 ACK，按会话身份双向定向发送 |
 | IPC → Web C | `recording.export.file` 上的标准 LiveKit Byte Stream，每段独立 MP4，定向给本会话的 Web C |
@@ -118,7 +118,7 @@ SDK 发布 Topic 与正文 `topic` 固定为 `cubee.ipc.recording.export.v1`，�
 | `volumeId` | 固定 8 位大写十六进制 FAT 卷序列，与会话卡槽绑定 |
 | `startAt / endAt` | 固定三位毫秒的 UTC ISO 8601 字符串，`[startAt,endAt)`，严格递增 |
 | `availabilityRevision` | 非负安全整数，最大 `9007199254740991` |
-| `savedBytes` | 可选，表示对应文件已关闭和记录，1～134217728 字节 |
+| `savedBytes` | 可选，表示对应目录文件已关闭和记录，1～1073741824 字节，并计入清单总预算 |
 | `itemCount / windowBytes` | 条目 1～200，按小时选择沿用 Core 的 50 小时上限。窗口 12288～131072 字节，默认 131072 |
 
 ### 3.2 Core 授权摘要
@@ -251,10 +251,10 @@ Core 从冻结的有序清单计算 `manifestHash`，在可信 MQTT 命令和 HT
 
 ## 4. 文件传输和保存确认
 
-1. 设备同时只运行一个导出发送任务，执行器每次最多打开一段录像。开流前复核当前卷、正式索引、范围版本和实际文件，计算精确大小。单文件最多 128 MiB，整个清单累计最多 1 GiB，包含已保存文件。当前固件只能证明 `availabilityRevision=0` 时，其他版本按来源不可用处理。发送中遇到换卡、覆盖、删除或读失败时终止并报告结果。
-2. LiveKit Byte Stream 的 `id` 为 `{sessionId}:{item}`，即控制消息里的 `streamId`。流头给出 `video/mp4`、安全文件名和精确 `totalSize`，`sessionId`、`deviceId`、`item`、`recordingId` 作为字符串属性。Web C 校验真实发送者、流 ID、清单顺序、属性、MIME、字节大小和剩余预算，随后流式写入本地目录。设备尾部复核成功后发送正常流结束标记。 [LiveKit Byte Streams](https://docs.livekit.io/transport/data/byte-streams/)
+1. 设备同时只运行一个导出发送任务，执行器每次最多打开一段录像。开流前复核当前卷、正式索引、范围版本和实际文件，计算精确大小。整个清单累计最多 1 GiB，包含已保存文件。单个逻辑录像可使用清单全部剩余字节，将兼容编码和轨道配置的多个物理文件合为一份 MP4，按正式索引计算实际输出长度，包含物理文件标称 512 MiB 之外已合法提交的末尾 GOP。设备保留最多 16384 条 GOP 索引摘要并逐 GOP 读取，超出字节预算或索引计划上限返回 `TOO_LARGE`。当前固件只能证明 `availabilityRevision=0` 时，其他版本按来源不可用处理。发送中遇到换卡、覆盖、删除或读失败时终止并报告结果。
+2. LiveKit Byte Stream 的 `id` 为 `{sessionId}:{item}`，即控制消息里的 `streamId`。流头给出 `video/mp4`、安全文件名和精确 `totalSize`，`sessionId`、`deviceId`、`item`、`recordingId` 作为字符串属性。Web C 校验真实发送者、流 ID、清单顺序、属性、MIME、字节大小和剩余预算，随后逐块写入目标。普通下载在 128 MiB 以内使用内存，超过阈值时以 2 MiB 分块写入 IndexedDB，完整接收后由同源 Service Worker 逐块交给浏览器原生下载。设备尾部复核成功后发送正常流结束标记。 [LiveKit Byte Streams](https://docs.livekit.io/transport/data/byte-streams/)
 3. 每段从 `sent=0,written=0` 开始。设备分块至多 12288 字节，保持 `sent ≤ min(totalSize, written + windowBytes)`。Web C 等待每次 `write()` 成功后累加 `written`，新写入达到窗口一半或写满整段时发送一次 `credit`。设备只采纳当前流的递增值，重复或旧回授无新增额度，超出已发送字节为 `BAD_PAYLOAD`。
-4. Web C 收到正常结束并校验字节数正好等于 `totalSize` 后关闭可写句柄。`close()` 成功且本地保存记录写入成功后才发送 `saved`。保存记录失败按本地保存故障收口并保留已关闭文件。已有的文件不覆盖。设备收到与当前流及声明字节匹配的 `saved` 后确认本段，重投回同一结果。 [File System Standard](https://www.w3.org/TR/file-system/)
+4. Web C 收到正常结束并校验字节数正好等于 `totalSize` 后关闭可写句柄。目录模式在 `close()` 成功且本地保存记录写入成功后发送 `saved`。普通下载由用户确认文件已下载后发送同一报文。保存记录失败按本地保存故障收口并保留已关闭文件。已有的文件不覆盖。设备收到与当前流及声明字节匹配的 `saved` 后确认本段，重投回同一结果。 [File System Standard](https://www.w3.org/TR/file-system/)
 5. 设备按录像项等权算进度。设总项数为 `N`，已确认保存数（含跳过项）为 `S`，当前段已确认写入比例为 `F=written/totalSize`，无当前段时 `F=0`。有实际写入或保存事实时，报告 `clamp(floor(100×(S+F)/N),1,99)`，只在整数变化时发送。每段确认保存后递增 `S` 并清零当前段比例。仅全部项均确认保存后发送 `100`。清单全部已保存时，`start` 的 `COMPLETED` 后直接发送 `100`。Web C 以设备发送的有效进度更新界面，首包前显示准备中，收到 `100` 时核对本地清单也已保存齐全。
 
 ### 4.1 MP4 与保存确认示例
@@ -414,13 +414,13 @@ Core 从冻结的有序清单计算 `manifestHash`，在可信 MQTT 命令和 HT
 | `ACCEPTED / COMPLETED` | 已接单 / 达到该请求的完成边界 |
 | `BAD_PAYLOAD / UNSUPPORTED_TYPE / STALE_SEQ` | 参数、状态或摘要不符 / 类型无实现 / 新请求的序号已过旧 |
 | `SESSION_MISMATCH / EXPIRED / BUSY` | 合法来源的会话不符 / 超过请求有效期 / 导出任务或有界缓存占用 |
-| `SOURCE_UNAVAILABLE / TOO_LARGE` | 当前卷、文件或授权范围无法核实 / 单文件或整份清单超预算 |
+| `SOURCE_UNAVAILABLE / TOO_LARGE` | 当前卷、文件或授权范围无法核实 / 文件超出清单剩余字节或可持有的 GOP 索引数 |
 | `MEDIA_ERROR / TIMEOUT / INTERNAL_ERROR` | 读盘、封装或发送错误 / 设备实际等待超时 / 内部处理失败 |
 
 请求失败用 `ack`、`ok=false` 和上述错误码。清单接受后发生的设备后台失败用 `recording.export.failed`，设备停止处理后续录像。Web C 本地写入、关闭句柄或记录失败时立即显示本地保存错误，并尽力发 `cancel(reason=save_failed)`。用户取消时先中止本地接收，再发 `cancel(reason=user_cancel)`。收到取消完成 ACK、对端离房或耗尽等待预算后释放本地连接。设备按先达到的终态收口，取消重投复用原 ACK。明确失败和取消都保留有效已保存文件，迟到 ACK 和进度不能改写终态。
 
 - 设备入房后等待有效启动请求最多 60 秒。Web C 等待设备入房与协商合计最多 60 秒，自本端入房起算。单个控制请求总预算 5 秒，单次 SDK 发布和首次 ACK 等待各最多 750 ms，未取得有效 ACK 时最多原包重发一次。收到 `ACCEPTED` 后等待最终 ACK，所有等待受会话 `activeUntil` 限制。
-- 设备等待新增流控额度或当前文件保存确认各最多 18 秒。Web C 等待首个流头、下一块、下一文件或最终结果的无进展窗口为 30 秒，设备开流准备同样受 30 秒及会话期限约束。重复消息不延长等待。本地超时表示未确认，界面按本地实际结果收口。
+- 设备在发送阶段等待新增流控额度最多 18 秒，开流准备最多 30 秒。正常发完流并释放源文件后，设备等待 `saved` 最多 65 秒，涵盖 Web C 消化最后一批写入、完成本地保存或用户确认，以及 5 秒控制回执预算。Web C 当前的无进展窗口为 30 秒，在收到 `start` ACK、收到流头、成功写入一块或收到保存 ACK 时重置，包含普通下载的收尾与人工确认。两个计时都受会话 `activeUntil` 约束，重复消息不延长等待。
 - 设备退出前先释放文件资源，发送终态后至多保留房间 15 秒用于交付和重放缓存回执。对端离房或到达会话截止时间时提前退出。SDK 数据回调只校验并投递有界工作，文件读取、取消和资源释放由独立任务处理。 [LiveKit Data Packets](https://docs.livekit.io/transport/data/packets/)
 
 ### 5.2 失败与取消示例
@@ -534,4 +534,5 @@ Core 从冻结的有序清单计算 `manifestHash`，在可信 MQTT 命令和 HT
 - [ ] 保存 100 段只建会一次、发送一条逻辑 MQTT 启动命令。逐段传输和结算均在房间内完成。
 - [ ] 完整报文不超过 1024 字节。无法通过伪造来源、变更选片或跨会话重投扩大授权范围。相同 ID 的原请求重投复用 ACK，改变内容返回 `BAD_PAYLOAD`。
 - [ ] 两端并行入房。命令拒绝、MQTT 启动超时、准备失败、换卷、慢盘、保存失败和取消均有明确收口。所有文件关闭并确认前进度停在 99 或以下。
+- [ ] 实板导出一条超过 128 MiB 的录像，确认普通下载与目录写入使用相同的精确长度，普通下载在 Web C 规定的空闲窗口内完成手动确认。超出清单剩余字节的文件返回 `TOO_LARGE`。
 - [ ] 文件仍在写入、已关闭但保存确认未送达、`100` 未送达时分别断线。重新建会后跳过已保存且可核实文件，未完成文件从头发送。

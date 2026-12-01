@@ -24,9 +24,12 @@ const (
 	exportMaxWindow    = 128 * 1024                      // 浏览器可让设备保持的最大未回授字节。
 	exportChunkSize    = 12 * 1024                       // 保留可靠包协议头空间。
 	exportOpenTimeout  = 30 * time.Second                // 单段开流前的本地索引与文件核验预算。
-	exportWriteTimeout = 18 * time.Second                // 同时作为无新额度和等待保存的阶段上限。
-	exportDrainTimeout = 15 * time.Second                // 最后一条事实或回执的有界交付时间。
-	exportReadyTimeout = 60 * time.Second                // 浏览器入房与清单确认的设备侧等待时间。
+	exportWriteTimeout = 18 * time.Second                // 发送时等待新增写入额度。
+	// 最后一批写入和浏览器本地完成各可能占用一个 30 秒空闲窗口，保存请求另有 5 秒预算。
+	// 从正常结束并归还文件后起算，仍受整个会话有效期约束。
+	exportSaveTimeout  = 65 * time.Second
+	exportDrainTimeout = 15 * time.Second // 最后一条事实或回执的有界交付时间。
+	exportReadyTimeout = 60 * time.Second // 浏览器入房与清单确认的设备侧等待时间。
 )
 
 // RecordingExportSettings 只由可信建会命令提供。Receiver 是实际的 LiveKit 目标身份。

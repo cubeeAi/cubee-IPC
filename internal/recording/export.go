@@ -11,15 +11,13 @@ import (
 	"time"
 
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4"
+	"github.com/cubeeAi/cubee-IPC/internal/cubee"
 	"github.com/cubeeAi/cubee-IPC/internal/storage"
 )
 
-const (
-	// MaxExportBytes 是平台单文件上限，任务剩余预算还会进一步收紧。
-	MaxExportBytes = 128 << 20
-	// 导出只保留有界索引摘要及当前 GOP，避免长事件耗尽板卡内存。
-	maxExportFragments = 16384
-)
+// maxExportFragments 约束逻辑录像持有的索引摘要数量，板端仍逐 GOP 读取媒体。
+// 跨物理文件的录像也使用这一限额，避免大文件字节预算被用来扩大元数据内存。
+const maxExportFragments = 16384
 
 var (
 	// ErrExportSource 表示当前卷或目标提交事实已不符合冻结授权。
@@ -70,7 +68,7 @@ type ExportReader struct {
 func (c *Catalog) OpenExport(ctx context.Context, options storage.Options, scope ExportScope) (*ExportReader, error) {
 	if !businessID.MatchString(scope.ID) || !scope.End.After(scope.Start) ||
 		scope.Start.UnixMicro() < MinUTCUS || scope.End.UnixMicro() >= MaxUTCUS ||
-		scope.MaxBytes == 0 || scope.MaxBytes > MaxExportBytes ||
+		scope.MaxBytes == 0 || scope.MaxBytes > cubee.RecordingExportMaxBytes ||
 		(scope.Volume != "" && !storage.ValidVolumeID(scope.Volume)) {
 		return nil, ErrExportSource
 	}

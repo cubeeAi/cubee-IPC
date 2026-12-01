@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cubeeAi/cubee-IPC/internal/audio"
+	"github.com/cubeeAi/cubee-IPC/internal/cubee"
 	"github.com/livekit/protocol/livekit"
 )
 
@@ -20,18 +21,16 @@ import (
 // 文件大小在准备阶段才确定。清单和已保存记录先在固定内存预算内暂存。
 const (
 	// ExportTimeLayout 是连接期限与录像区间的定长 UTC 毫秒格式。
-	ExportTimeLayout  = "2006-01-02T15:04:05.000Z"
-	exportMaxItems    = 200       // 准备和恢复共用的清单长度上限。
-	exportMaxFile     = 128 << 20 // 对应存储读取者现有单文件预算。
-	exportTotalBudget = 1 << 30   // 同时包含本次新保存及已验证的恢复记录。
-	exportMaxReplies  = 512       // 每条最多保存一份 1024 字节请求及其同界限的 ACK。
-	exportPrepare     = "recording.export.prepare"
-	exportStart       = "recording.export.start"
-	exportCredit      = "recording.export.credit"
-	exportSaved       = "recording.export.saved"
-	exportCancel      = "recording.export.cancel"
-	exportProgress    = "recording.export.progress"
-	exportFailed      = "recording.export.failed"
+	ExportTimeLayout = "2006-01-02T15:04:05.000Z"
+	exportMaxItems   = 200 // 准备和恢复共用的清单长度上限。
+	exportMaxReplies = 512 // 每条最多保存一份 1024 字节请求及其同界限的 ACK。
+	exportPrepare    = "recording.export.prepare"
+	exportStart      = "recording.export.start"
+	exportCredit     = "recording.export.credit"
+	exportSaved      = "recording.export.saved"
+	exportCancel     = "recording.export.cancel"
+	exportProgress   = "recording.export.progress"
+	exportFailed     = "recording.export.failed"
 )
 
 // ValidExportSelection 拒绝无界清单和非标准摘要。可信 MQTT 输入与 RTC 提交采用同一约束。
@@ -91,7 +90,7 @@ func (w exportPageItem) checked() (exportSelectionItem, bool) {
 	// 缺少 savedBytes 需要实际发送。存在时必须有正长度，并计入本次总预算。
 	// 浏览器负责本地文件事实，设备仍不允许因跳过记录放大申请清单。
 	if w.Saved != nil {
-		if *w.Saved == 0 || *w.Saved > exportMaxFile {
+		if *w.Saved == 0 || *w.Saved > audio.MaxSequence {
 			return item, false
 		}
 		item.saved = *w.Saved
@@ -202,7 +201,7 @@ func (s *exportSession) run(ctx context.Context, input <-chan []byte, overflow <
 			case s.pendingSave != nil:
 				err = s.completeSave(ctx, *s.pendingSave)
 			default:
-				s.deadline = time.Now().Add(exportWriteTimeout)
+				s.deadline = time.Now().Add(exportSaveTimeout)
 			}
 		// 终态时限只为控制结果的交付提供时间，超过即退出房间。
 		// 准备或等待保存超时属于设备真实观察到的失败，告诉原浏览器结束当前进度。
@@ -339,7 +338,7 @@ func (s *exportSession) prepare(ctx context.Context, req exportRequest) error {
 		}
 		// 浏览器给出的已保存大小也占整批预算。用剩余值比较避免累加越界。
 		// 保留布尔结果和精确大小，后续不会为这些文件创建无意义的读取计划。
-		if item.saved > exportTotalBudget-budget {
+		if item.saved > cubee.RecordingExportMaxBytes-budget {
 			return s.reply(ctx, req, "TOO_LARGE", nil, true)
 		}
 		known[item.ID] = true
@@ -420,7 +419,7 @@ func (s *exportSession) beginNext(ctx context.Context) error {
 		done: make(chan string, 1), changed: make(chan struct{}, 1)}
 	// 尚有未保存项却已用完总预算时明确失败，不能用零字节头假装文件已导出。
 	// 保留本段标识供失败事件关联，但并不启动工作者或打开文件。
-	if s.savedBytes == exportTotalBudget {
+	if s.savedBytes == cubee.RecordingExportMaxBytes {
 		s.file = f
 		return s.fail(ctx, "TOO_LARGE")
 	}
@@ -429,7 +428,8 @@ func (s *exportSession) beginNext(ctx context.Context) error {
 	work, cancel := context.WithCancel(ctx)
 	f.cancel = cancel
 	s.file, s.fileDone, s.deadline = f, f.done, time.Time{}
-	limit, window := uint64(min(exportMaxFile, exportTotalBudget-s.savedBytes)), s.window
+	// 单段的实际 MP4 字节数受清单剩余额度约束，包含事件跨物理文件后的输出。
+	limit, window := cubee.RecordingExportMaxBytes-s.savedBytes, s.window
 	go func() {
 		f.done <- sendExportFile(work, f, s.settings, item.RecordingExportItem, limit, window, s.open, s.publish)
 	}()
