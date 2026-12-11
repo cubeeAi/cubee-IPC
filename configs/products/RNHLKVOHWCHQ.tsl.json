@@ -5,90 +5,439 @@
   "status": "ACTIVE",
   "properties": [
     {
-      "identifier": "pirSettings",
-      "name": "PIR通道设置",
-      "dataType": "array",
+      "identifier": "recordingSettings",
+      "name": "录像配置",
+      "dataType": "object",
       "specs": {
-        "element": {
-          "name": "",
-          "specs": {
-            "fields": [
-              {
-                "name": "通道",
-                "specs": {
-                  "max": 15,
-                  "min": 0
-                },
-                "dataType": "int",
-                "identifier": "channel",
-                "description": null
-              },
-              {
-                "name": "启用",
-                "specs": {},
-                "dataType": "bool",
-                "identifier": "enabled",
-                "description": null
-              },
-              {
-                "name": "灵敏度",
-                "specs": {
-                  "max": 100,
-                  "min": 0,
-                  "unit": "%"
-                },
-                "dataType": "int",
-                "identifier": "sensitivity",
-                "description": null
-              }
-            ],
-            "children": [
-              {
-                "name": "通道",
-                "specs": {
-                  "max": 15,
-                  "min": 0
-                },
-                "dataType": "int",
-                "identifier": "channel",
-                "description": null
-              },
-              {
-                "name": "启用",
-                "specs": {},
-                "dataType": "bool",
-                "identifier": "enabled",
-                "description": null
-              },
-              {
-                "name": "灵敏度",
-                "specs": {
-                  "max": 100,
-                  "min": 0,
-                  "unit": "%"
-                },
-                "dataType": "int",
-                "identifier": "sensitivity",
-                "description": null
-              }
-            ]
+        "children": [
+          {
+            "name": "启用录像",
+            "specs": {},
+            "dataType": "bool",
+            "identifier": "enabled",
+            "description": "录像总许可；首次初始化或旧配置缺少此字段时按false处理，升级不能自动开启录像。"
           },
-          "dataType": "object",
-          "identifier": "",
-          "description": "pir"
-        },
-        "maxCount": 16,
-        "minCount": 0,
-        "elementType": "object"
+          {
+            "name": "录像模式",
+            "specs": {
+              "enumItems": [
+                {
+                  "label": "事件录像",
+                  "value": "events"
+                },
+                {
+                  "label": "全时录像",
+                  "value": "continuous"
+                }
+              ],
+              "values": [
+                {
+                  "name": "事件录像",
+                  "value": "events"
+                },
+                {
+                  "name": "全时录像",
+                  "value": "continuous"
+                }
+              ]
+            },
+            "dataType": "enum",
+            "identifier": "mode",
+            "description": "缺省安全模式为events，但不代替enabled许可；关闭录像不作为第三种模式。"
+          },
+          {
+            "name": "采集音频",
+            "specs": {},
+            "dataType": "bool",
+            "identifier": "audioEnabled",
+            "description": "录像采音许可，首次初始化默认关闭；实际采音同时受microphoneEnabled约束。"
+          },
+          {
+            "name": "单段目标时长",
+            "specs": {
+              "max": 900,
+              "min": 1,
+              "unit": "s"
+            },
+            "dataType": "int",
+            "identifier": "clipDurationSec",
+            "description": "单个物理录像文件的目标时长；持续事件跨文件延续，不是整场事件时长上限。实际边界按合法恢复点对齐。"
+          },
+          {
+            "name": "事件预录时长",
+            "specs": {
+              "max": 60,
+              "min": 0,
+              "unit": "s"
+            },
+            "dataType": "int",
+            "identifier": "preRecordSec",
+            "description": "事件模式的压缩预录目标时长，0表示不预录；首次初始化为0。协议上限不是固件内存或实际保留时长承诺，无法支持时明确拒绝。"
+          },
+          {
+            "name": "事件延录时长",
+            "specs": {
+              "max": 60,
+              "min": 0,
+              "unit": "s"
+            },
+            "dataType": "int",
+            "identifier": "postRecordSec",
+            "description": "事件最后一次有效活动结束后的延录目标时长，0表示不额外延录；首次初始化为0。全时模式忽略。"
+          },
+          {
+            "name": "重复触发间隔",
+            "specs": {
+              "max": 360,
+              "min": 0,
+              "unit": "s"
+            },
+            "dataType": "int",
+            "identifier": "retriggerSec",
+            "description": "事件模式下同一检测源的重复触发间隔；活动窗口内合并并延长，不丢弃独立事件，不用作通知冷却。全时模式忽略此字段。"
+          },
+          {
+            "name": "目标消失后提前结束",
+            "specs": {},
+            "dataType": "bool",
+            "identifier": "stopWhenInactive",
+            "description": "事件模式下是否在满足postRecordSec后提前结束当前段；false时还须录满目标消失时所在段的目标边界。全时模式忽略此字段。"
+          }
+        ],
+        "fields": [
+          {
+            "name": "启用录像",
+            "specs": {},
+            "dataType": "bool",
+            "identifier": "enabled",
+            "description": "录像总许可；首次初始化或旧配置缺少此字段时按false处理，升级不能自动开启录像。"
+          },
+          {
+            "name": "录像模式",
+            "specs": {
+              "values": [
+                {
+                  "name": "事件录像",
+                  "value": "events"
+                },
+                {
+                  "name": "全时录像",
+                  "value": "continuous"
+                }
+              ],
+              "enumItems": [
+                {
+                  "label": "事件录像",
+                  "value": "events"
+                },
+                {
+                  "label": "全时录像",
+                  "value": "continuous"
+                }
+              ]
+            },
+            "dataType": "enum",
+            "identifier": "mode",
+            "description": "缺省安全模式为events，但不代替enabled许可；关闭录像不作为第三种模式。"
+          },
+          {
+            "name": "采集音频",
+            "specs": {},
+            "dataType": "bool",
+            "identifier": "audioEnabled",
+            "description": "录像采音许可，首次初始化默认关闭；实际采音同时受microphoneEnabled约束。"
+          },
+          {
+            "name": "单段目标时长",
+            "specs": {
+              "max": 900,
+              "min": 1,
+              "unit": "s"
+            },
+            "dataType": "int",
+            "identifier": "clipDurationSec",
+            "description": "单个物理录像文件的目标时长；持续事件跨文件延续，不是整场事件时长上限。实际边界按合法恢复点对齐。"
+          },
+          {
+            "name": "事件预录时长",
+            "specs": {
+              "max": 60,
+              "min": 0,
+              "unit": "s"
+            },
+            "dataType": "int",
+            "identifier": "preRecordSec",
+            "description": "事件模式的压缩预录目标时长，0表示不预录；首次初始化为0。协议上限不是固件内存或实际保留时长承诺，无法支持时明确拒绝。"
+          },
+          {
+            "name": "事件延录时长",
+            "specs": {
+              "max": 60,
+              "min": 0,
+              "unit": "s"
+            },
+            "dataType": "int",
+            "identifier": "postRecordSec",
+            "description": "事件最后一次有效活动结束后的延录目标时长，0表示不额外延录；首次初始化为0。全时模式忽略。"
+          },
+          {
+            "name": "重复触发间隔",
+            "specs": {
+              "max": 360,
+              "min": 0,
+              "unit": "s"
+            },
+            "dataType": "int",
+            "identifier": "retriggerSec",
+            "description": "事件模式下同一检测源的重复触发间隔；活动窗口内合并并延长，不丢弃独立事件，不用作通知冷却。全时模式忽略此字段。"
+          },
+          {
+            "name": "目标消失后提前结束",
+            "specs": {},
+            "dataType": "bool",
+            "identifier": "stopWhenInactive",
+            "description": "事件模式下是否在满足postRecordSec后提前结束当前段；false时还须录满目标消失时所在段的目标边界。全时模式忽略此字段。"
+          }
+        ]
       },
       "accessMode": "rw",
       "required": false,
-      "description": "按通道配置人体红外传感器的开关和灵敏度，灵敏度范围0～100%。",
+      "description": "设备录像的持久策略，包含总许可、全时/事件模式、音频、物理切段、预录/延录及事件结束规则。首次缺少enabled时保持关闭；cameraEnabled=false停止视频及录像，采音还受microphoneEnabled约束。对象完整替换，保留未编辑字段；执行成功后上报完整实际配置。不代表录像执行器、检测算法或回放已实现。",
       "riskLevel": 0,
       "riskDescription": null,
       "requireConfirm": false,
       "confirmText": null,
       "writable": true,
+      "sortOrder": 0
+    },
+    {
+      "identifier": "osdMode",
+      "name": "OSD显示模式",
+      "dataType": "enum",
+      "specs": {
+        "enumItems": [
+          {
+            "label": "关闭",
+            "value": "off"
+          },
+          {
+            "label": "只显示时间",
+            "value": "time"
+          },
+          {
+            "label": "显示时间和logo",
+            "value": "timeLogo"
+          }
+        ],
+        "values": [
+          {
+            "name": "关闭",
+            "value": "off"
+          },
+          {
+            "name": "只显示时间",
+            "value": "time"
+          },
+          {
+            "name": "显示时间和logo",
+            "value": "timeLogo"
+          }
+        ]
+      },
+      "accessMode": "rw",
+      "required": false,
+      "description": "OSD显示模式：off隐藏时间和logo；time仅在左上角显示时间；timeLogo在左上角显示时间，并在右下角显示固定Cubee水印。新设备默认timeLogo，旧设备升级保留原显示行为。时间按已有timeZone转换，小时制由已有timeFormat决定；关闭OSD不清除时间配置。实际应用并持久化后返回DONE并上报实际值，未实现的能力明确拒绝，不伪报成功。模式仅影响此后的直播和录像，不修改历史录像。",
+      "riskLevel": 0,
+      "riskDescription": null,
+      "requireConfirm": false,
+      "confirmText": null,
+      "writable": true,
+      "sortOrder": 0
+    },
+    {
+      "identifier": "networkInfo",
+      "name": "有线网络信息",
+      "dataType": "object",
+      "specs": {
+        "children": [
+          {
+            "identifier": "connectionType",
+            "name": "连接方式",
+            "dataType": "enum",
+            "specs": {
+              "enumItems": [
+                {
+                  "label": "有线网络",
+                  "value": "ethernet"
+                }
+              ],
+              "values": [
+                {
+                  "name": "有线网络",
+                  "value": "ethernet"
+                }
+              ]
+            },
+            "description": null
+          },
+          {
+            "identifier": "linkUp",
+            "name": "网线连接状态",
+            "dataType": "bool",
+            "specs": {},
+            "description": "当前有线网口是否检测到物理链路；不表示平台在线或互联网可达。"
+          },
+          {
+            "identifier": "mac",
+            "name": "网口 MAC 地址",
+            "dataType": "string",
+            "specs": {
+              "maxLength": 17
+            },
+            "description": "实际用于平台通信的网口 MAC，使用 AA:BB:CC:DD:EE:FF 格式；不是云端接入 IP。"
+          },
+          {
+            "identifier": "ipAddress",
+            "name": "IPv4 地址",
+            "dataType": "string",
+            "specs": {
+              "maxLength": 15
+            },
+            "description": "当前网口实际生效的 IPv4 地址；未分配或无法读取时省略，不使用空串或 0.0.0.0 占位。"
+          },
+          {
+            "identifier": "subnetMask",
+            "name": "子网掩码",
+            "dataType": "string",
+            "specs": {
+              "maxLength": 15
+            },
+            "description": "与 ipAddress 对应的点分十进制 IPv4 子网掩码；地址未知时省略。"
+          },
+          {
+            "identifier": "gateway",
+            "name": "IPv4 网关",
+            "dataType": "string",
+            "specs": {
+              "maxLength": 15
+            },
+            "description": "该网口实际生效的 IPv4 默认网关；没有默认网关或无法读取时省略。"
+          },
+          {
+            "identifier": "dnsServers",
+            "name": "DNS 服务器",
+            "dataType": "array",
+            "specs": {
+              "minCount": 0,
+              "maxCount": 3,
+              "element": {
+                "dataType": "string",
+                "specs": {
+                  "maxLength": 45
+                },
+                "name": "",
+                "identifier": "",
+                "description": null
+              },
+              "elementType": "string"
+            },
+            "description": "系统当前实际生效的 DNS 地址，按使用顺序上报最多前三个 IPv4 或 IPv6 地址；明确没有配置时上报空数组，无法读取时省略。"
+          }
+        ],
+        "fields": [
+          {
+            "name": "连接方式",
+            "specs": {
+              "values": [
+                {
+                  "name": "有线网络",
+                  "value": "ethernet"
+                }
+              ],
+              "enumItems": [
+                {
+                  "label": "有线网络",
+                  "value": "ethernet"
+                }
+              ]
+            },
+            "dataType": "enum",
+            "identifier": "connectionType",
+            "description": null
+          },
+          {
+            "name": "网线连接状态",
+            "specs": {},
+            "dataType": "bool",
+            "identifier": "linkUp",
+            "description": "当前有线网口是否检测到物理链路；不表示平台在线或互联网可达。"
+          },
+          {
+            "name": "网口 MAC 地址",
+            "specs": {
+              "maxLength": 17
+            },
+            "dataType": "string",
+            "identifier": "mac",
+            "description": "实际用于平台通信的网口 MAC，使用 AA:BB:CC:DD:EE:FF 格式；不是云端接入 IP。"
+          },
+          {
+            "name": "IPv4 地址",
+            "specs": {
+              "maxLength": 15
+            },
+            "dataType": "string",
+            "identifier": "ipAddress",
+            "description": "当前网口实际生效的 IPv4 地址；未分配或无法读取时省略，不使用空串或 0.0.0.0 占位。"
+          },
+          {
+            "name": "子网掩码",
+            "specs": {
+              "maxLength": 15
+            },
+            "dataType": "string",
+            "identifier": "subnetMask",
+            "description": "与 ipAddress 对应的点分十进制 IPv4 子网掩码；地址未知时省略。"
+          },
+          {
+            "name": "IPv4 网关",
+            "specs": {
+              "maxLength": 15
+            },
+            "dataType": "string",
+            "identifier": "gateway",
+            "description": "该网口实际生效的 IPv4 默认网关；没有默认网关或无法读取时省略。"
+          },
+          {
+            "name": "DNS 服务器",
+            "specs": {
+              "element": {
+                "name": "",
+                "specs": {
+                  "maxLength": 45
+                },
+                "dataType": "string",
+                "identifier": "",
+                "description": null
+              },
+              "maxCount": 3,
+              "minCount": 0,
+              "elementType": "string"
+            },
+            "dataType": "array",
+            "identifier": "dnsServers",
+            "description": "系统当前实际生效的 DNS 地址，按使用顺序上报最多前三个 IPv4 或 IPv6 地址；明确没有配置时上报空数组，无法读取时省略。"
+          }
+        ]
+      },
+      "accessMode": "r",
+      "required": false,
+      "description": "当前用于平台通信的有线网口信息，只读，不包含 Wi-Fi、密码或电量，不提供网络配置写入。connectionType 固定为 ethernet；linkUp 为物理链路状态，不替代平台在线状态。只上报实际值，可选字段未知时省略；每次上报完整替换 networkInfo，地址失效时须在新对象中移除旧地址。网络信息变化、周期全量及重连后的当前快照沿用普通遥测规则，不新增轮询。",
+      "riskLevel": 0,
+      "riskDescription": null,
+      "requireConfirm": false,
+      "confirmText": null,
+      "writable": false,
       "sortOrder": 0
     },
     {
@@ -313,32 +662,6 @@
       "sortOrder": 50
     },
     {
-      "identifier": "nightVisionMode",
-      "name": "夜视模式",
-      "dataType": "enum",
-      "specs": {
-        "enumItems": [
-          {
-            "label": "黑白夜视",
-            "value": "infrared"
-          },
-          {
-            "label": "关闭夜视",
-            "value": "off"
-          }
-        ]
-      },
-      "accessMode": "rw",
-      "required": false,
-      "description": "黑白红外夜视 infrared 或关闭 off；不支持彩色夜视。实际可执行能力须按板级红外灯和 IR-CUT 接线验证，未接通时明确拒绝。",
-      "riskLevel": 0,
-      "riskDescription": null,
-      "requireConfirm": false,
-      "confirmText": null,
-      "writable": true,
-      "sortOrder": 60
-    },
-    {
       "identifier": "detectionSettings",
       "name": "通道侦测设置",
       "dataType": "array",
@@ -447,115 +770,6 @@
       "sortOrder": 90
     },
     {
-      "identifier": "recordingSettings",
-      "name": "录像配置",
-      "dataType": "object",
-      "specs": {
-        "children": [
-          {
-            "name": "启用录像",
-            "specs": {},
-            "dataType": "bool",
-            "required": true,
-            "identifier": "enabled",
-            "description": "录像总许可；首次初始化或旧配置缺少此字段时按false处理，升级不能自动开启录像。"
-          },
-          {
-            "name": "录像模式",
-            "specs": {
-              "enumItems": [
-                {
-                  "label": "事件录像",
-                  "value": "events"
-                },
-                {
-                  "label": "全时录像",
-                  "value": "continuous"
-                }
-              ]
-            },
-            "dataType": "enum",
-            "required": true,
-            "identifier": "mode",
-            "description": "缺省安全模式为events，但不代替enabled许可；关闭录像不作为第三种模式。"
-          },
-          {
-            "name": "采集音频",
-            "specs": {},
-            "dataType": "bool",
-            "required": true,
-            "identifier": "audioEnabled",
-            "description": "录像采音许可，首次初始化默认关闭；实际采音同时受microphoneEnabled约束。"
-          },
-          {
-            "name": "单段目标时长",
-            "specs": {
-              "max": 900,
-              "min": 1,
-              "unit": "s"
-            },
-            "dataType": "int",
-            "required": true,
-            "identifier": "clipDurationSec",
-            "description": "单个物理录像文件的目标时长，首次初始化默认600秒，允许1～900秒；持续事件跨文件延续，不是整场事件时长上限。实际边界按合法恢复点对齐，字节预算或真实输入中断可以提前分段。"
-          },
-          {
-            "name": "事件预录时长",
-            "specs": {
-              "max": 60,
-              "min": 0,
-              "unit": "s"
-            },
-            "dataType": "int",
-            "required": true,
-            "identifier": "preRecordSec",
-            "description": "事件模式的压缩预录目标时长，0表示不预录；首次初始化为0。协议上限不是固件内存或实际保留时长承诺，无法支持时明确拒绝。"
-          },
-          {
-            "name": "事件延录时长",
-            "specs": {
-              "max": 60,
-              "min": 0,
-              "unit": "s"
-            },
-            "dataType": "int",
-            "required": true,
-            "identifier": "postRecordSec",
-            "description": "事件最后一次有效活动结束后的延录目标时长，0表示不额外延录；首次初始化为0。全时模式忽略。"
-          },
-          {
-            "name": "重复触发间隔",
-            "specs": {
-              "max": 360,
-              "min": 0,
-              "unit": "s"
-            },
-            "dataType": "int",
-            "required": true,
-            "identifier": "retriggerSec",
-            "description": "事件模式下同一检测源的重复触发间隔；活动窗口内合并并延长，不丢弃独立事件，不用作通知冷却。全时模式忽略此字段。"
-          },
-          {
-            "name": "目标消失后提前结束",
-            "specs": {},
-            "dataType": "bool",
-            "required": true,
-            "identifier": "stopWhenInactive",
-            "description": "事件模式下是否在满足postRecordSec后提前结束当前段；false时还须录满目标消失时所在段的目标边界。全时模式忽略此字段。"
-          }
-        ]
-      },
-      "accessMode": "rw",
-      "required": false,
-      "description": "设备录像的持久策略，包含总许可、全时/事件模式、音频、物理切段、预录/延录及事件结束规则。首次缺少enabled时保持关闭；cameraEnabled=false停止视频及录像，采音还受microphoneEnabled约束。对象完整替换，保留未编辑字段；执行成功后上报完整实际配置。不代表录像执行器、检测算法或回放已实现。",
-      "riskLevel": 0,
-      "riskDescription": null,
-      "requireConfirm": false,
-      "confirmText": null,
-      "writable": true,
-      "sortOrder": 100
-    },
-    {
       "identifier": "notificationMode",
       "name": "通知内容模式",
       "dataType": "enum",
@@ -582,36 +796,6 @@
       "sortOrder": 110
     },
     {
-      "identifier": "powerMode",
-      "name": "工作模式",
-      "dataType": "enum",
-      "specs": {
-        "enumItems": [
-          {
-            "label": "省电",
-            "value": "eco"
-          },
-          {
-            "label": "性能",
-            "value": "performance"
-          },
-          {
-            "label": "自定义",
-            "value": "custom"
-          }
-        ]
-      },
-      "accessMode": "rw",
-      "required": false,
-      "description": "设备功耗策略：eco为省电模式，performance为性能模式，custom为自定义模式。录像参数由recordingSettings配置。",
-      "riskLevel": 0,
-      "riskDescription": null,
-      "requireConfirm": false,
-      "confirmText": null,
-      "writable": true,
-      "sortOrder": 120
-    },
-    {
       "identifier": "storageInfo",
       "name": "本地存储快照",
       "dataType": "array",
@@ -627,6 +811,17 @@
                 "dataType": "string",
                 "required": true,
                 "identifier": "storageId"
+              },
+              {
+                "name": "当前存储卷标识",
+                "specs": {
+                  "maxLength": 8,
+                  "minLength": 8
+                },
+                "dataType": "string",
+                "required": false,
+                "identifier": "volumeId",
+                "description": "当前挂载介质的 8 位十六进制 FAT 卷序列。无卡或无法确认卷序列时省略。"
               },
               {
                 "name": "状态",
@@ -657,6 +852,16 @@
                 "dataType": "enum",
                 "required": true,
                 "identifier": "state"
+              },
+              {
+                "name": "存储故障原因",
+                "specs": {
+                  "maxLength": 64
+                },
+                "dataType": "string",
+                "required": false,
+                "identifier": "reason",
+                "description": "开机 FAT32 检查或保守修复被阻止时的固定原因码。正常或无已知原因时省略。"
               },
               {
                 "name": "总容量",
@@ -748,130 +953,371 @@
       "confirmText": null,
       "writable": true,
       "sortOrder": 150
-    },
-    {
-      "identifier": "osdMode",
-      "name": "OSD显示模式",
-      "dataType": "enum",
-      "specs": {
-        "enumItems": [
-          {
-            "label": "关闭",
-            "value": "off"
-          },
-          {
-            "label": "只显示时间",
-            "value": "time"
-          },
-          {
-            "label": "显示时间和logo",
-            "value": "timeLogo"
-          }
-        ]
-      },
-      "accessMode": "rw",
-      "required": false,
-      "description": "OSD显示模式：off隐藏时间和logo；time仅在左上角显示时间；timeLogo在左上角显示时间，并在右下角显示固定Cubee水印。新设备默认timeLogo，旧设备升级保留原显示行为。时间按已有timeZone转换，小时制由已有timeFormat决定；关闭OSD不清除时间配置。实际应用并持久化后返回DONE并上报实际值，未实现的能力明确拒绝，不伪报成功。模式仅影响此后的直播和录像，不修改历史录像。",
-      "riskLevel": 0,
-      "riskDescription": null,
-      "requireConfirm": false,
-      "confirmText": null,
-      "writable": true,
-      "sortOrder": 160
-    },
-    {
-      "identifier": "networkInfo",
-      "name": "有线网络信息",
-      "dataType": "object",
-      "specs": {
-        "children": [
-          {
-            "identifier": "connectionType",
-            "name": "连接方式",
-            "dataType": "enum",
-            "specs": {
-              "enumItems": [
-                {
-                  "label": "以太网",
-                  "value": "ethernet"
-                }
-              ]
-            },
-            "required": false
-          },
-          {
-            "identifier": "linkUp",
-            "name": "网线连接状态",
-            "dataType": "bool",
-            "specs": {},
-            "required": false
-          },
-          {
-            "identifier": "mac",
-            "name": "网口 MAC 地址",
-            "dataType": "string",
-            "specs": {
-              "maxLength": 17
-            },
-            "required": false
-          },
-          {
-            "identifier": "ipAddress",
-            "name": "IPv4 地址",
-            "dataType": "string",
-            "specs": {
-              "maxLength": 15
-            },
-            "required": false
-          },
-          {
-            "identifier": "subnetMask",
-            "name": "子网掩码",
-            "dataType": "string",
-            "specs": {
-              "maxLength": 15
-            },
-            "required": false
-          },
-          {
-            "identifier": "gateway",
-            "name": "IPv4 网关",
-            "dataType": "string",
-            "specs": {
-              "maxLength": 15
-            },
-            "required": false
-          },
-          {
-            "identifier": "dnsServers",
-            "name": "DNS 服务器",
-            "dataType": "array",
-            "specs": {
-              "minCount": 0,
-              "maxCount": 3,
-              "element": {
-                "dataType": "string",
-                "specs": {
-                  "maxLength": 45
-                }
-              }
-            },
-            "required": false
-          }
-        ]
-      },
-      "accessMode": "r",
-      "required": false,
-      "description": "当前用于平台通信的有线口，变化时完整替换对象。物理载波与平台在线分别表示，未知字段省略，明确无 DNS 时为空数组。",
-      "riskLevel": 0,
-      "riskDescription": null,
-      "requireConfirm": false,
-      "confirmText": null,
-      "writable": false,
-      "sortOrder": 170
     }
   ],
   "services": [
+    {
+      "identifier": "getMediaUploadUrl",
+      "name": "获取媒体上传地址",
+      "callType": "async",
+      "inputParams": [
+        {
+          "identifier": "recordingId",
+          "name": "关联录像标识",
+          "dataType": "string",
+          "specs": {
+            "maxLength": 64
+          },
+          "description": "原recordingIndexed的逻辑录像身份，绑定认证设备；索引与上传结果允许乱序到达。"
+        },
+        {
+          "identifier": "mediaType",
+          "name": "媒体用途",
+          "dataType": "enum",
+          "specs": {
+            "enumItems": [
+              {
+                "label": "录像事件缩略图",
+                "value": "thumbnail"
+              }
+            ],
+            "values": [
+              {
+                "name": "录像事件缩略图",
+                "value": "thumbnail"
+              }
+            ]
+          },
+          "description": "可扩展用途枚举；本期仅定义thumbnail，video等类型后续另行定义协议与限制，当前不支持。"
+        },
+        {
+          "identifier": "fileName",
+          "name": "图片文件名",
+          "dataType": "string",
+          "specs": {
+            "maxLength": 255
+          },
+          "description": "仅用于合法扩展名校验，不接收设备目录、COS路径或对象key；实际位置由服务端生成。"
+        },
+        {
+          "identifier": "contentType",
+          "name": "文件内容类型",
+          "dataType": "string",
+          "specs": {
+            "maxLength": 100
+          },
+          "description": "thumbnail沿用现有图片策略：image/jpeg、image/png、image/webp、image/gif；须与实际内容及后缀匹配。后续用途按各自规则校验。"
+        },
+        {
+          "identifier": "size",
+          "name": "文件字节数",
+          "dataType": "int",
+          "specs": {
+            "min": 1,
+            "max": 5242880,
+            "unit": "byte"
+          },
+          "description": "当前thumbnail限制1～5MiB，复用现有图片上限；按实际文件长度填写。后续增加媒体用途时再定义独立大小及传输限制。"
+        }
+      ],
+      "outputParams": [
+        {
+          "identifier": "mediaRef",
+          "name": "媒体资源标识",
+          "dataType": "string",
+          "specs": {
+            "maxLength": 256
+          },
+          "description": "服务端生成的不透明资源身份，绑定设备、recordingId、用途、类型和字节数；申请成功仅表示已预留，尚不能作为已上传封面。"
+        },
+        {
+          "identifier": "uploadUrl",
+          "name": "COS上传地址",
+          "dataType": "string",
+          "specs": {
+            "maxLength": 4096
+          },
+          "description": "短期HTTPS预签名上传URL，设备原样使用，不拼接参数；不得写普通日志、遥测、录像索引或充当下载地址。"
+        },
+        {
+          "identifier": "method",
+          "name": "上传HTTP方法",
+          "dataType": "enum",
+          "specs": {
+            "enumItems": [
+              {
+                "label": "PUT直传",
+                "value": "PUT"
+              }
+            ],
+            "values": [
+              {
+                "name": "PUT直传",
+                "value": "PUT"
+              }
+            ]
+          },
+          "description": "设备直接向COS发送原始文件字节，不使用multipart/form-data。"
+        },
+        {
+          "identifier": "headers",
+          "name": "必须携带的上传请求头",
+          "dataType": "array",
+          "specs": {
+            "minCount": 1,
+            "maxCount": 16,
+            "elementType": "object",
+            "element": {
+              "dataType": "object",
+              "specs": {
+                "children": [
+                  {
+                    "identifier": "name",
+                    "name": "请求头名称",
+                    "dataType": "string",
+                    "specs": {
+                      "maxLength": 64
+                    },
+                    "description": "返回的HTTP头名，按原义设置，不添加额外签名字段。"
+                  },
+                  {
+                    "identifier": "value",
+                    "name": "请求头值",
+                    "dataType": "string",
+                    "specs": {
+                      "maxLength": 2048
+                    },
+                    "description": "原样使用服务端返回的值；不得随意改变Content-Type或实际文件长度。"
+                  }
+                ],
+                "fields": [
+                  {
+                    "name": "请求头名称",
+                    "specs": {
+                      "maxLength": 64
+                    },
+                    "dataType": "string",
+                    "identifier": "name",
+                    "description": "返回的HTTP头名，按原义设置，不添加额外签名字段。"
+                  },
+                  {
+                    "name": "请求头值",
+                    "specs": {
+                      "maxLength": 2048
+                    },
+                    "dataType": "string",
+                    "identifier": "value",
+                    "description": "原样使用服务端返回的值；不得随意改变Content-Type或实际文件长度。"
+                  }
+                ]
+              },
+              "name": "",
+              "identifier": "",
+              "description": null
+            }
+          },
+          "description": "有界头列表，通常包含Content-Type和Content-Length；字段值须与签名保持一致。"
+        },
+        {
+          "identifier": "expiresAt",
+          "name": "上传地址到期时间",
+          "dataType": "string",
+          "specs": {
+            "maxLength": 32
+          },
+          "description": "UTC ISO8601绝对时刻；沿用现有COS签名期限。到期后以新reqId重新申请，不靠重复旧请求延长凭据。"
+        }
+      ],
+      "description": "设备通过 MQTT req/resp 主动调用，type=getMediaUploadUrl，参数和响应结果置于 payload。本期仅支持 mediaType=thumbnail。服务端按可信设备身份生成私有 COS 上传资源，返回 mediaRef、uploadUrl、method、headers、expiresAt。相同 reqId 与载荷重试复用原结果，不延长有效期；新申请使用新 reqId。设备直传后通过 mediaUploadCompleted 回报同一 recordingId，成功携带 mediaRef，失败携带 reason，均不带 ranges。后端校验资源归属、对象存在、类型和长度后关联封面。允许结果与索引乱序，不重复创建记录。本服务不作为下行命令或规则动作。",
+      "confirmText": null,
+      "deprecated": false,
+      "replacementPropertyIdentifier": null,
+      "requireConfirm": false,
+      "riskDescription": null,
+      "riskLevel": 0,
+      "sortOrder": 0
+    },
+    {
+      "identifier": "startPlayback",
+      "name": "建立录像回放会话",
+      "callType": "async",
+      "inputParams": [
+        {
+          "name": "回放会话标识",
+          "specs": {
+            "maxLength": 80,
+            "minLength": 1
+          },
+          "dataType": "string",
+          "required": true,
+          "identifier": "sessionId",
+          "description": "平台为本次授权回放生成的sessionId，不使用recordingId。"
+        },
+        {
+          "name": "录像来源",
+          "specs": {
+            "values": [
+              {
+                "name": "本地录像",
+                "value": "local"
+              }
+            ],
+            "enumItems": [
+              {
+                "label": "本地录像",
+                "value": "local"
+              }
+            ]
+          },
+          "dataType": "enum",
+          "required": true,
+          "identifier": "source",
+          "description": null
+        },
+        {
+          "name": "本地存储标识",
+          "specs": {
+            "maxLength": 32,
+            "minLength": 1
+          },
+          "dataType": "string",
+          "required": true,
+          "identifier": "storageId",
+          "description": "与storageInfo及recordingIndexed.media中的本地storageId一致。"
+        },
+        {
+          "name": "录像视频通道",
+          "specs": {
+            "max": 15,
+            "min": 0
+          },
+          "dataType": "int",
+          "required": true,
+          "identifier": "channel",
+          "description": null
+        },
+        {
+          "name": "首次起播目标",
+          "specs": {
+            "children": [
+              {
+                "name": "逻辑录像标识",
+                "specs": {
+                  "maxLength": 64,
+                  "minLength": 1
+                },
+                "dataType": "string",
+                "required": true,
+                "identifier": "recordingId"
+              },
+              {
+                "name": "期望起播时间",
+                "specs": {
+                  "maxLength": 24,
+                  "minLength": 24
+                },
+                "dataType": "string",
+                "required": true,
+                "identifier": "positionAt",
+                "description": "UTC ISO 8601，固定三位毫秒。"
+              }
+            ]
+          },
+          "dataType": "object",
+          "required": false,
+          "identifier": "initialPlayback",
+          "description": "明确选片时由建会入口下发；缺省时仅准备控制会话。"
+        }
+      ],
+      "outputParams": [],
+      "description": "Core 授权后下发，信封的 mediaConnection 交付设备发布凭据及冻结范围。设备接纳后入房，控制就绪后回 DONE；显式起播还须通过本地录像检查并完成起播准备。后续控制走 WebRTC。同一 reqId 重投不重复建会。",
+      "riskLevel": 0,
+      "riskDescription": null,
+      "requireConfirm": false,
+      "confirmText": null,
+      "deprecated": false,
+      "replacementPropertyIdentifier": null,
+      "sortOrder": 0
+    },
+    {
+      "identifier": "stopPlayback",
+      "name": "结束录像回放会话",
+      "callType": "async",
+      "inputParams": [
+        {
+          "name": "回放会话标识",
+          "specs": {
+            "maxLength": 80
+          },
+          "dataType": "string",
+          "identifier": "sessionId",
+          "description": null
+        }
+      ],
+      "outputParams": [],
+      "description": "结束指定sessionId的回放。接单回ACCEPTED，取消读取任务、释放文件、取消发布轨道并退房完成后回DONE。已结束时幂等成功，不影响其他sessionId、直播或本地录像写入。WebRTC playback.stop仅停止选片并保留控制房间，与本服务结束会话分开处理。",
+      "riskLevel": 0,
+      "riskDescription": null,
+      "requireConfirm": false,
+      "confirmText": null,
+      "deprecated": false,
+      "replacementPropertyIdentifier": null,
+      "sortOrder": 0
+    },
+    {
+      "identifier": "deleteRecording",
+      "name": "删除本地录像",
+      "callType": "async",
+      "inputParams": [
+        {
+          "identifier": "storageId",
+          "name": "本地存储标识",
+          "dataType": "string",
+          "specs": {
+            "maxLength": 32
+          },
+          "description": null
+        },
+        {
+          "identifier": "volumeId",
+          "name": "录像所在卷标识",
+          "dataType": "string",
+          "specs": {
+            "maxLength": 8
+          },
+          "description": "8 位十六进制 FAT 卷序列。设备执行前核对目标卷。"
+        },
+        {
+          "identifier": "recordingIds",
+          "name": "待删除的录像段",
+          "dataType": "array",
+          "specs": {
+            "element": {
+              "dataType": "string",
+              "specs": {
+                "maxLength": 64
+              },
+              "name": "",
+              "identifier": "",
+              "description": null
+            },
+            "minCount": 1,
+            "maxCount": 128,
+            "elementType": "string"
+          },
+          "description": "每项为一个已完成录像段的 recordingId，同一请求内不得重复。"
+        }
+      ],
+      "outputParams": [],
+      "description": "按本条命令的 recordingIds 数量处理。1 个 ID 时，实际删除完成后回 DONE，失败回失败结果，无进度事件。多个 ID 时，设备确认可执行并持久登记任务后，在 15 秒内回 DONE，随后通过 recordingDeletionProgress 上报实际结果。无法启动则回失败。同一 reqId 重投复用原操作。每条完整 MQTT 消息不超过 16 KiB。",
+      "riskLevel": 0,
+      "requireConfirm": false,
+      "confirmText": null,
+      "deprecated": false,
+      "sortOrder": 0,
+      "replacementPropertyIdentifier": null,
+      "riskDescription": null
+    },
     {
       "identifier": "startLive",
       "name": "申请观看直播",
@@ -888,7 +1334,7 @@
           "description": "平台为本次授权观看分配的会话标识，绑定当前观看者与设备。"
         },
         {
-          "name": "客户端视频接收编码",
+          "name": "客户端支持的接收编码",
           "specs": {
             "element": {
               "dataType": "enum",
@@ -905,18 +1351,17 @@
                 ]
               }
             },
-            "elementType": "enum",
             "maxCount": 2,
             "minCount": 0
           },
           "dataType": "array",
           "required": false,
           "identifier": "supportedVideoCodecs",
-          "description": "客户端声明实际WebRTC视频接收能力。包含h265时优先使用H.265；未声明h265时使用H.264。"
+          "description": "WebRTC 接收能力。声明 h265 时优先使用 H.265，未声明 h265 时使用 H.264。"
         }
       ],
       "outputParams": [],
-      "description": "申请本次观看，由设备根据可用资源决定是否接纳；容量不足返回BUSY，服务端不配置或计算观看人数上限。同一reqId重复请求不新增观看。设备从 MQTT 信封顶层 mediaConnection 读取本次发布凭据。DONE 表示已入房并向 SDK 交付首个可恢复帧。建会接口同时向客户端交付观看凭据。",
+      "description": "Core 授权后下发，信封的 mediaConnection 交付设备发布凭据。设备按容量接纳，容量不足返回 BUSY。同一 reqId 重投不新增观看。入房并完成视频发布准备后回 DONE。",
       "riskLevel": 0,
       "riskDescription": null,
       "requireConfirm": false,
@@ -975,283 +1420,511 @@
       "deprecated": false,
       "replacementPropertyIdentifier": null,
       "sortOrder": 30
-    },
+    }
+  ],
+  "events": [
     {
-      "identifier": "getMediaUploadUrl",
-      "name": "获取媒体上传地址",
-      "direction": "DEVICE_TO_CLOUD",
-      "callType": "async",
-      "inputParams": [
-        {
-          "identifier": "recordingId",
-          "name": "recordingId",
-          "dataType": "string",
-          "required": true,
-          "specs": {
-            "minLength": 1,
-            "maxLength": 64
-          }
-        },
-        {
-          "identifier": "mediaType",
-          "name": "mediaType",
-          "dataType": "enum",
-          "required": true,
-          "specs": {
-            "enumItems": [
-              {
-                "label": "缩略图",
-                "value": "thumbnail"
-              }
-            ]
-          }
-        },
-        {
-          "identifier": "fileName",
-          "name": "fileName",
-          "dataType": "string",
-          "required": true,
-          "specs": {
-            "minLength": 1,
-            "maxLength": 255
-          }
-        },
-        {
-          "identifier": "contentType",
-          "name": "contentType",
-          "dataType": "enum",
-          "required": true,
-          "specs": {
-            "enumItems": [
-              {
-                "label": "image/jpeg",
-                "value": "image/jpeg"
-              },
-              {
-                "label": "image/png",
-                "value": "image/png"
-              },
-              {
-                "label": "image/webp",
-                "value": "image/webp"
-              },
-              {
-                "label": "image/gif",
-                "value": "image/gif"
-              }
-            ]
-          }
-        },
-        {
-          "identifier": "size",
-          "name": "size",
-          "dataType": "int",
-          "required": true,
-          "specs": {
-            "min": 1,
-            "max": 5242880,
-            "unit": "byte"
-          }
-        }
-      ],
+      "identifier": "recordingAvailabilityChanged",
+      "name": "本地录像可播范围变更",
+      "eventType": "info",
       "outputParams": [
         {
-          "identifier": "mediaRef",
-          "name": "mediaRef",
+          "identifier": "storageId",
+          "name": "本地存储标识",
           "dataType": "string",
-          "required": true,
           "specs": {
-            "minLength": 1,
-            "maxLength": 256
-          }
+            "maxLength": 32
+          },
+          "description": "与原recordingIndexed的local来源一致；只更新该本地介质，不处理云视频或删除封面。"
         },
         {
-          "identifier": "uploadUrl",
-          "name": "uploadUrl",
-          "dataType": "string",
-          "required": true,
-          "specs": {}
-        },
-        {
-          "identifier": "method",
-          "name": "method",
-          "dataType": "enum",
-          "required": true,
-          "specs": {
-            "enumItems": [
-              {
-                "label": "PUT",
-                "value": "PUT"
-              }
-            ]
-          }
-        },
-        {
-          "identifier": "headers",
-          "name": "headers",
+          "identifier": "items",
+          "name": "受影响录像快照",
           "dataType": "array",
-          "required": true,
           "specs": {
-            "minCount": 0,
-            "maxCount": 16,
-            "elementType": "object",
+            "minCount": 1,
+            "maxCount": 32,
             "element": {
               "dataType": "object",
               "specs": {
                 "children": [
                   {
-                    "identifier": "name",
-                    "name": "name",
+                    "identifier": "recordingId",
+                    "name": "逻辑录像标识",
                     "dataType": "string",
-                    "required": true,
-                    "specs": {}
+                    "specs": {
+                      "maxLength": 64
+                    },
+                    "description": "原recordingIndexed的逻辑录像身份，与可信设备和storageId共同确定受影响的本地来源；同一包内不重复。"
                   },
                   {
-                    "identifier": "value",
-                    "name": "value",
+                    "identifier": "revision",
+                    "name": "本地可播范围版本",
+                    "dataType": "int",
+                    "specs": {
+                      "min": 1,
+                      "max": 2147483647
+                    },
+                    "description": "按设备、storageId、recordingId持久递增，不随重启重置；初次recordingIndexed本地范围视为版本0。旧版本和迟到初始索引不得恢复已移除范围，同版本重发内容必须相同。"
+                  },
+                  {
+                    "identifier": "partIndex",
+                    "name": "快照分片序号",
+                    "dataType": "int",
+                    "specs": {
+                      "min": 0,
+                      "max": 2147483646
+                    },
+                    "description": "不分片时可省略，视为0；分片时与partCount同时提供，从0开始且小于partCount。"
+                  },
+                  {
+                    "identifier": "partCount",
+                    "name": "快照分片总数",
+                    "dataType": "int",
+                    "specs": {
+                      "min": 1,
+                      "max": 2147483647
+                    },
+                    "description": "不分片时可省略，视为1；同一录像同一revision的全部分片总数一致，齐备后才替换该版本完整快照。"
+                  },
+                  {
+                    "identifier": "ranges",
+                    "name": "当前剩余可播区间",
+                    "dataType": "array",
+                    "specs": {
+                      "minCount": 0,
+                      "maxCount": 32,
+                      "element": {
+                        "dataType": "object",
+                        "specs": {
+                          "children": [
+                            {
+                              "identifier": "startAt",
+                              "name": "可播区间开始时间",
+                              "dataType": "string",
+                              "specs": {
+                                "maxLength": 32
+                              },
+                              "description": "UTC ISO 8601毫秒格式，例如2026-11-17T02:01:00.000Z，区间包含开始时刻。"
+                            },
+                            {
+                              "identifier": "endAt",
+                              "name": "可播区间结束时间",
+                              "dataType": "string",
+                              "specs": {
+                                "maxLength": 32
+                              },
+                              "description": "UTC ISO 8601毫秒格式；必须晚于startAt，区间不包含结束时刻。"
+                            }
+                          ],
+                          "fields": [
+                            {
+                              "name": "可播区间开始时间",
+                              "specs": {
+                                "maxLength": 32
+                              },
+                              "dataType": "string",
+                              "identifier": "startAt",
+                              "description": "UTC ISO 8601毫秒格式，例如2026-11-17T02:01:00.000Z，区间包含开始时刻。"
+                            },
+                            {
+                              "name": "可播区间结束时间",
+                              "specs": {
+                                "maxLength": 32
+                              },
+                              "dataType": "string",
+                              "identifier": "endAt",
+                              "description": "UTC ISO 8601毫秒格式；必须晚于startAt，区间不包含结束时刻。"
+                            }
+                          ]
+                        },
+                        "name": "",
+                        "identifier": "",
+                        "description": null
+                      },
+                      "elementType": "object"
+                    },
+                    "description": "完整快照，不是新增/删除差量；分片时是该片内容。全部分片合并后按时间排序、不重叠、不跨真实缺口；完整快照为空才表示本地全部移除，单片为空不能提前清空。"
+                  }
+                ],
+                "fields": [
+                  {
+                    "name": "逻辑录像标识",
+                    "specs": {
+                      "maxLength": 64
+                    },
                     "dataType": "string",
-                    "required": true,
-                    "specs": {}
+                    "identifier": "recordingId",
+                    "description": "原recordingIndexed的逻辑录像身份，与可信设备和storageId共同确定受影响的本地来源；同一包内不重复。"
+                  },
+                  {
+                    "name": "本地可播范围版本",
+                    "specs": {
+                      "max": 2147483647,
+                      "min": 1
+                    },
+                    "dataType": "int",
+                    "identifier": "revision",
+                    "description": "按设备、storageId、recordingId持久递增，不随重启重置；初次recordingIndexed本地范围视为版本0。旧版本和迟到初始索引不得恢复已移除范围，同版本重发内容必须相同。"
+                  },
+                  {
+                    "name": "快照分片序号",
+                    "specs": {
+                      "max": 2147483646,
+                      "min": 0
+                    },
+                    "dataType": "int",
+                    "identifier": "partIndex",
+                    "description": "不分片时可省略，视为0；分片时与partCount同时提供，从0开始且小于partCount。"
+                  },
+                  {
+                    "name": "快照分片总数",
+                    "specs": {
+                      "max": 2147483647,
+                      "min": 1
+                    },
+                    "dataType": "int",
+                    "identifier": "partCount",
+                    "description": "不分片时可省略，视为1；同一录像同一revision的全部分片总数一致，齐备后才替换该版本完整快照。"
+                  },
+                  {
+                    "name": "当前剩余可播区间",
+                    "specs": {
+                      "element": {
+                        "name": "",
+                        "specs": {
+                          "fields": [
+                            {
+                              "name": "可播区间开始时间",
+                              "specs": {
+                                "maxLength": 32
+                              },
+                              "dataType": "string",
+                              "identifier": "startAt",
+                              "description": "UTC ISO 8601毫秒格式，例如2026-11-17T02:01:00.000Z，区间包含开始时刻。"
+                            },
+                            {
+                              "name": "可播区间结束时间",
+                              "specs": {
+                                "maxLength": 32
+                              },
+                              "dataType": "string",
+                              "identifier": "endAt",
+                              "description": "UTC ISO 8601毫秒格式；必须晚于startAt，区间不包含结束时刻。"
+                            }
+                          ],
+                          "children": [
+                            {
+                              "name": "可播区间开始时间",
+                              "specs": {
+                                "maxLength": 32
+                              },
+                              "dataType": "string",
+                              "identifier": "startAt",
+                              "description": "UTC ISO 8601毫秒格式，例如2026-11-17T02:01:00.000Z，区间包含开始时刻。"
+                            },
+                            {
+                              "name": "可播区间结束时间",
+                              "specs": {
+                                "maxLength": 32
+                              },
+                              "dataType": "string",
+                              "identifier": "endAt",
+                              "description": "UTC ISO 8601毫秒格式；必须晚于startAt，区间不包含结束时刻。"
+                            }
+                          ]
+                        },
+                        "dataType": "object",
+                        "identifier": "",
+                        "description": null
+                      },
+                      "maxCount": 32,
+                      "minCount": 0,
+                      "elementType": "object"
+                    },
+                    "dataType": "array",
+                    "identifier": "ranges",
+                    "description": "完整快照，不是新增/删除差量；分片时是该片内容。全部分片合并后按时间排序、不重叠、不跨真实缺口；完整快照为空才表示本地全部移除，单片为空不能提前清空。"
                   }
                 ]
-              }
-            }
-          }
-        },
-        {
-          "identifier": "expiresAt",
-          "name": "expiresAt",
-          "dataType": "string",
-          "required": true,
-          "specs": {
-            "maxLength": 64
-          }
-        }
-      ],
-      "description": "MQTT req/resp 上行服务，仅 thumbnail；短期 HTTPS PUT 直传，成功结果仍须后端核验后关联封面。上传地址不是下载地址，不使用 cmd/ack。"
-    },
-    {
-      "identifier": "deleteRecording",
-      "name": "删除本地录像",
-      "direction": "CLOUD_TO_DEVICE",
-      "callType": "async",
-      "inputParams": [
-        {
-          "identifier": "storageId",
-          "name": "本地存储标识",
-          "dataType": "string",
-          "required": true,
-          "specs": {
-            "minLength": 1,
-            "maxLength": 32
-          }
-        },
-        {
-          "identifier": "volumeId",
-          "name": "录像所在卷",
-          "dataType": "string",
-          "required": true,
-          "specs": {
-            "minLength": 8,
-            "maxLength": 8
-          },
-          "description": "FAT 卷序列，8 位十六进制字符串。"
-        },
-        {
-          "identifier": "recordingIds",
-          "name": "待删除的录像段",
-          "dataType": "array",
-          "required": true,
-          "specs": {
-            "element": {
-              "dataType": "string",
-              "specs": {
-                "minLength": 1,
-                "maxLength": 64
-              }
+              },
+              "name": "",
+              "identifier": "",
+              "description": null
             },
-            "minCount": 1,
-            "maxCount": 128
+            "elementType": "object"
           },
-          "description": "每项为一个已完成录像段的 recordingId，同一请求内不得重复。"
+          "description": "成功删除文件并更新本地索引后，批量上报受影响的逻辑录像及其剩余范围；事件跨物理文件时不能只因删除其中一个文件就清空整条录像。"
         }
       ],
-      "outputParams": [],
-      "description": "按本条命令的 recordingIds 数量处理。1 个 ID 时，实际删除完成后回 DONE，失败回失败结果，无进度事件。多个 ID 时，设备确认可执行并持久登记任务后，在 15 秒内回 DONE，随后通过 recordingDeletionProgress 上报实际结果。无法启动则回失败。同一 reqId 重投复用原操作。每条完整 MQTT 消息不超过 16 KiB。",
-      "riskLevel": 2,
-      "requireConfirm": true,
-      "confirmText": "确认删除所选录像？",
-      "deprecated": false,
-      "sortOrder": 90
+      "description": "设备成功删除本地录像并更新索引后，经event Topic上报受影响录像的剩余可播范围。每项是完整快照，ranges为空表示该本地来源已全部移除，不删除检测历史或缩略图。revision按设备、storageId和recordingId持久递增，旧版本及迟到初始索引不得复活已删范围。大快照用partIndex/partCount分片，同版本齐包后才替换。每包最多32项、每项最多32个区间，完整UTF-8 JSON最多16KiB；超限拆包，不截断或合并真实缺口。重发保留messageId、原时间及载荷，断网持久保存并有界补报；PUBACK不代表平台已更新。当前仅定义合同，后端和固件需另行适配。",
+      "sortOrder": 0
     },
     {
-      "identifier": "reportRecordingDeletion",
-      "name": "上报滚动回收的录像段",
-      "direction": "DEVICE_TO_CLOUD",
-      "callType": "async",
-      "inputParams": [
+      "identifier": "recordingDeletionProgress",
+      "name": "批量删除录像进度",
+      "eventType": "info",
+      "outputParams": [
         {
-          "identifier": "reason",
-          "name": "回收原因",
+          "identifier": "commandReqId",
+          "name": "原删除命令标识",
+          "dataType": "string",
+          "specs": {
+            "maxLength": 256
+          },
+          "description": "取触发本批删除的 deleteRecording 命令 reqId。"
+        },
+        {
+          "identifier": "stage",
+          "name": "任务阶段",
           "dataType": "enum",
-          "required": true,
           "specs": {
             "enumItems": [
               {
-                "value": "overwrite",
-                "label": "卡满滚动回收"
+                "value": "running",
+                "label": "执行中"
+              },
+              {
+                "value": "finished",
+                "label": "已结束"
+              }
+            ],
+            "values": [
+              {
+                "name": "执行中",
+                "value": "running"
+              },
+              {
+                "name": "已结束",
+                "value": "finished"
               }
             ]
-          }
+          },
+          "description": null
+        },
+        {
+          "identifier": "totalCount",
+          "name": "本批目标段数",
+          "dataType": "int",
+          "specs": {
+            "min": 2,
+            "max": 128
+          },
+          "description": null
+        },
+        {
+          "identifier": "processedCount",
+          "name": "累计已处理段数",
+          "dataType": "int",
+          "specs": {
+            "min": 0,
+            "max": 128
+          },
+          "description": "累计成功与失败段数之和。执行中不超过 totalCount，结束时等于 totalCount。"
+        },
+        {
+          "identifier": "deletedIds",
+          "name": "本次确认已删除的录像段",
+          "dataType": "array",
+          "specs": {
+            "element": {
+              "dataType": "string",
+              "specs": {
+                "maxLength": 64
+              },
+              "name": "",
+              "identifier": "",
+              "description": null
+            },
+            "minCount": 0,
+            "maxCount": 32,
+            "elementType": "string"
+          },
+          "description": null
+        },
+        {
+          "identifier": "failures",
+          "name": "本次删除失败的录像段",
+          "dataType": "array",
+          "specs": {
+            "element": {
+              "dataType": "object",
+              "specs": {
+                "children": [
+                  {
+                    "identifier": "recordingId",
+                    "name": "录像段标识",
+                    "dataType": "string",
+                    "specs": {
+                      "maxLength": 64
+                    },
+                    "description": null
+                  },
+                  {
+                    "identifier": "reason",
+                    "name": "失败原因",
+                    "dataType": "string",
+                    "specs": {
+                      "maxLength": 128
+                    },
+                    "description": null
+                  }
+                ],
+                "fields": [
+                  {
+                    "name": "录像段标识",
+                    "specs": {
+                      "maxLength": 64
+                    },
+                    "dataType": "string",
+                    "identifier": "recordingId",
+                    "description": null
+                  },
+                  {
+                    "name": "失败原因",
+                    "specs": {
+                      "maxLength": 128
+                    },
+                    "dataType": "string",
+                    "identifier": "reason",
+                    "description": null
+                  }
+                ]
+              },
+              "name": "",
+              "identifier": "",
+              "description": null
+            },
+            "minCount": 0,
+            "maxCount": 32,
+            "elementType": "object"
+          },
+          "description": null
+        }
+      ],
+      "description": "deletedIds 和 failures 只包含本次新增结果，合计最多 32 段，两个数组中的 ID 不得重叠。服务端只清理 deletedIds 对应的录像及事件关联，保留失败项。finished 表示任务已结束，允许部分或全部失败。相同事件重发沿用原 messageId。",
+      "sortOrder": 0
+    },
+    {
+      "identifier": "storageFormatProgress",
+      "name": "存储卡格式化进度",
+      "eventType": "info",
+      "outputParams": [
+        {
+          "identifier": "operationId",
+          "name": "格式化操作标识",
+          "dataType": "string",
+          "specs": {
+            "maxLength": 256
+          },
+          "description": "远程格式化取 formatStorage 命令的 reqId。本地格式化由设备生成，同一次操作始终使用同一标识。"
         },
         {
           "identifier": "storageId",
           "name": "本地存储标识",
           "dataType": "string",
-          "required": true,
           "specs": {
-            "minLength": 1,
             "maxLength": 32
-          }
+          },
+          "description": null
         },
         {
-          "identifier": "volumeId",
-          "name": "录像所在卷",
-          "dataType": "string",
-          "required": true,
+          "identifier": "stage",
+          "name": "格式化阶段",
+          "dataType": "enum",
           "specs": {
-            "minLength": 8,
+            "enumItems": [
+              {
+                "value": "formatting",
+                "label": "格式化中"
+              },
+              {
+                "value": "verifying",
+                "label": "检查新卷"
+              },
+              {
+                "value": "succeeded",
+                "label": "成功"
+              },
+              {
+                "value": "failed",
+                "label": "失败"
+              }
+            ],
+            "values": [
+              {
+                "name": "格式化中",
+                "value": "formatting"
+              },
+              {
+                "name": "检查新卷",
+                "value": "verifying"
+              },
+              {
+                "name": "成功",
+                "value": "succeeded"
+              },
+              {
+                "name": "失败",
+                "value": "failed"
+              }
+            ]
+          },
+          "description": null
+        },
+        {
+          "identifier": "progressPercent",
+          "name": "实际进度百分比",
+          "dataType": "int",
+          "specs": {
+            "min": 0,
+            "max": 100,
+            "unit": "%"
+          },
+          "description": "设备能获得真实百分比时填写，否则仅上报阶段。"
+        },
+        {
+          "identifier": "oldVolumeId",
+          "name": "格式化前的卷标识",
+          "dataType": "string",
+          "specs": {
             "maxLength": 8
           },
-          "description": "FAT 卷序列，8 位十六进制字符串。"
+          "description": "已识别旧卷时填写其 8 位十六进制 FAT 卷序列。缺省时服务端保留历史录像关联。"
         },
         {
-          "identifier": "recordingIds",
-          "name": "已回收的录像段",
-          "dataType": "array",
-          "required": true,
+          "identifier": "newVolumeId",
+          "name": "格式化后的卷标识",
+          "dataType": "string",
           "specs": {
-            "element": {
-              "dataType": "string",
-              "specs": {
-                "minLength": 1,
-                "maxLength": 64
-              }
-            },
-            "minCount": 1,
-            "maxCount": 128
-          }
+            "maxLength": 8
+          },
+          "description": "仅 succeeded 时必填，取通过验证的新卷序列。"
+        },
+        {
+          "identifier": "failureReason",
+          "name": "失败原因",
+          "dataType": "string",
+          "specs": {
+            "maxLength": 128
+          },
+          "description": "仅 failed 时必填。"
+        },
+        {
+          "name": "录像清理截止时间",
+          "specs": {
+            "maxLength": 24,
+            "minLength": 24
+          },
+          "dataType": "string",
+          "required": false,
+          "identifier": "formatCutoffAt",
+          "description": "格式化前在停止旧卷录像后、清空录像前由设备确定的一次性截止时间。UTC ISO 8601 三位毫秒格式，例如 2026-11-27T02:00:00.000Z。支持此字段的固件在 succeeded 时填写，重发沿用原值。用于在本次格式化介质范围内清理 startAt 严格早于此值的录像业务数据，等于或晚于截止时间的录像保留。缺省时沿用旧版处理。"
         }
       ],
-      "outputParams": [],
-      "description": "设备通过 req/resp 分批上报实际回收的 recordingId。每包不超过 16 KiB。服务端按设备、卷和录像 ID 清理，持久处理后回业务成功。重发沿用原 reqId。",
-      "riskLevel": 0,
-      "requireConfirm": false,
-      "deprecated": false,
-      "sortOrder": 110
-    }
-  ],
-  "events": [
+      "description": "远程与设备本地格式化共用此事件。新卷挂载并验证可用后上报 succeeded，服务端仅清理该设备、该卡槽、oldVolumeId 对应的录像关联。执行或验证失败上报 failed 并保留事件。相同事件重发沿用原 messageId。",
+      "sortOrder": 0
+    },
     {
       "identifier": "recordingIndexed",
       "name": "录像索引记录",
@@ -1475,34 +2148,15 @@
                     "identifier": "storageId"
                   },
                   {
-                    "name": "该来源实际视频编码",
-                    "specs": {
-                      "enumItems": [
-                        {
-                          "label": "H.264",
-                          "value": "h264"
-                        },
-                        {
-                          "label": "H.265",
-                          "value": "h265"
-                        }
-                      ]
-                    },
-                    "dataType": "enum",
-                    "required": false,
-                    "identifier": "videoCodec",
-                    "description": "同一录像来源的每包编码一致。历史缺省按h264处理。"
-                  },
-                  {
                     "identifier": "volumeId",
-                    "name": "本地录像所属卷",
+                    "name": "录像所在卷标识",
                     "dataType": "string",
                     "required": false,
                     "specs": {
                       "minLength": 8,
                       "maxLength": 8
                     },
-                    "description": "本地来源支持按卷清理时填写 8 位十六进制 FAT 卷序列；云来源省略。旧索引缺省表示卷归属未知。"
+                    "description": "仅 source=local 时可上报。使用录像实际写入介质的 8 位十六进制 FAT 卷序列，同一录像的各分包保持一致。无法确认时省略。"
                   },
                   {
                     "name": "云端录像资源标识",
@@ -1549,6 +2203,25 @@
                     "required": true,
                     "identifier": "ranges",
                     "description": "按开始时间排序的左闭右开区间，不跨真实缺口；单个分包可为空，同一来源全部分包合并后必须非空。"
+                  },
+                  {
+                    "name": "录像视频编码",
+                    "specs": {
+                      "enumItems": [
+                        {
+                          "label": "H.264",
+                          "value": "h264"
+                        },
+                        {
+                          "label": "H.265",
+                          "value": "h265"
+                        }
+                      ]
+                    },
+                    "dataType": "enum",
+                    "required": false,
+                    "identifier": "videoCodec",
+                    "description": "此来源的实际落盘编码，各分包一致；历史缺字段按 h264。"
                   }
                 ]
               },
@@ -1689,340 +2362,6 @@
       ],
       "description": "录像或缩略图上传获得真实最终结果后上报，使用原recordingId关联recordingIndexed，不重新创建录像或检测。success必须有mediaRef；video成功还必须有1～32个实际ranges，thumbnail成功不携带视频区间；failure必须有reason并省略mediaRef/ranges。单包完整UTF-8 JSON不超过16KiB；长录像按已完成上传单元有界上报，同一云视频资源的已确认区间增量合并，不覆盖或清空已有副本。不同结果使用不同messageId，同一结果重传保留身份、原时间与载荷。结果可早于索引到达，按可信设备身份和recordingId关联；失败不移除已成功的本地或云端来源，迟到结果不能复活已失效资源。云服务自行生成的事实走内部可信链路，不伪装设备MQTT；本模型不代表云上传、过期清理或投影已实现。",
       "sortOrder": 20
-    },
-    {
-      "identifier": "recordingAvailabilityChanged",
-      "name": "本地录像可播范围变更",
-      "eventType": "info",
-      "outputParams": [
-        {
-          "identifier": "storageId",
-          "name": "本地存储标识",
-          "dataType": "string",
-          "specs": {
-            "minLength": 1,
-            "maxLength": 32
-          },
-          "required": true,
-          "description": "与原recordingIndexed的local来源一致；只更新该本地介质，不处理云视频或删除封面。"
-        },
-        {
-          "identifier": "items",
-          "name": "受影响录像快照",
-          "dataType": "array",
-          "specs": {
-            "minCount": 1,
-            "maxCount": 32,
-            "element": {
-              "dataType": "object",
-              "specs": {
-                "children": [
-                  {
-                    "identifier": "recordingId",
-                    "name": "逻辑录像标识",
-                    "dataType": "string",
-                    "specs": {
-                      "minLength": 1,
-                      "maxLength": 64
-                    },
-                    "required": true,
-                    "description": "原recordingIndexed的逻辑录像身份，与可信设备和storageId共同确定受影响的本地来源；同一包内不重复。"
-                  },
-                  {
-                    "identifier": "revision",
-                    "name": "本地可播范围版本",
-                    "dataType": "int",
-                    "specs": {
-                      "min": 1,
-                      "max": 2147483647
-                    },
-                    "required": true,
-                    "description": "按设备、storageId、recordingId持久递增，不随重启重置；初次recordingIndexed本地范围视为版本0。旧版本和迟到初始索引不得恢复已移除范围，同版本重发内容必须相同。"
-                  },
-                  {
-                    "identifier": "partIndex",
-                    "name": "快照分片序号",
-                    "dataType": "int",
-                    "specs": {
-                      "min": 0,
-                      "max": 2147483646
-                    },
-                    "required": false,
-                    "description": "不分片时可省略，视为0；分片时与partCount同时提供，从0开始且小于partCount。"
-                  },
-                  {
-                    "identifier": "partCount",
-                    "name": "快照分片总数",
-                    "dataType": "int",
-                    "specs": {
-                      "min": 1,
-                      "max": 2147483647
-                    },
-                    "required": false,
-                    "description": "不分片时可省略，视为1；同一录像同一revision的全部分片总数一致，齐备后才替换该版本完整快照。"
-                  },
-                  {
-                    "identifier": "ranges",
-                    "name": "当前剩余可播区间",
-                    "dataType": "array",
-                    "specs": {
-                      "minCount": 0,
-                      "maxCount": 32,
-                      "element": {
-                        "dataType": "object",
-                        "specs": {
-                          "children": [
-                            {
-                              "identifier": "startAt",
-                              "name": "可播区间开始时间",
-                              "dataType": "string",
-                              "specs": {
-                                "minLength": 1,
-                                "maxLength": 32
-                              },
-                              "required": true,
-                              "description": "UTC ISO 8601毫秒格式，例如2026-11-17T02:01:00.000Z，区间包含开始时刻。"
-                            },
-                            {
-                              "identifier": "endAt",
-                              "name": "可播区间结束时间",
-                              "dataType": "string",
-                              "specs": {
-                                "minLength": 1,
-                                "maxLength": 32
-                              },
-                              "required": true,
-                              "description": "UTC ISO 8601毫秒格式；必须晚于startAt，区间不包含结束时刻。"
-                            }
-                          ]
-                        }
-                      }
-                    },
-                    "required": true,
-                    "description": "完整快照，不是新增/删除差量；分片时是该片内容。全部分片合并后按时间排序、不重叠、不跨真实缺口；完整快照为空才表示本地全部移除，单片为空不能提前清空。"
-                  }
-                ]
-              }
-            }
-          },
-          "required": true,
-          "description": "成功删除文件并更新本地索引后，批量上报受影响的逻辑录像及其剩余范围；事件跨物理文件时不能只因删除其中一个文件就清空整条录像。"
-        }
-      ],
-      "description": "设备成功删除本地录像并更新索引后，经event Topic上报受影响录像的剩余可播范围。每项是完整快照，ranges为空表示该本地来源已全部移除，不删除检测历史或缩略图。revision按设备、storageId和recordingId持久递增，旧版本及迟到初始索引不得复活已删范围。大快照用partIndex/partCount分片，同版本齐包后才替换。每包最多32项、每项最多32个区间，完整UTF-8 JSON最多32KiB；超限拆包，不截断或合并真实缺口。重发保留messageId、原时间及载荷，断网持久保存并有界补报；PUBACK不代表平台已更新。后端通过独立可靠业务投影处理；固件仍需按本合同适配，PUBACK不能作为业务投影完成证明。",
-      "sortOrder": 30
-    },
-    {
-      "identifier": "recordingDeletionProgress",
-      "name": "批量删除录像进度",
-      "eventType": "info",
-      "outputParams": [
-        {
-          "identifier": "commandReqId",
-          "name": "原删除命令标识",
-          "dataType": "string",
-          "required": true,
-          "specs": {
-            "minLength": 1,
-            "maxLength": 256
-          },
-          "description": "取触发本批删除的 deleteRecording 命令 reqId。"
-        },
-        {
-          "identifier": "stage",
-          "name": "任务阶段",
-          "dataType": "enum",
-          "required": true,
-          "specs": {
-            "enumItems": [
-              {
-                "value": "running",
-                "label": "执行中"
-              },
-              {
-                "value": "finished",
-                "label": "已结束"
-              }
-            ]
-          }
-        },
-        {
-          "identifier": "totalCount",
-          "name": "本启动命令的目标段数",
-          "dataType": "int",
-          "required": true,
-          "specs": {
-            "min": 2,
-            "max": 128
-          }
-        },
-        {
-          "identifier": "processedCount",
-          "name": "累计已处理段数（含失败）",
-          "dataType": "int",
-          "required": true,
-          "specs": {
-            "min": 0,
-            "max": 128
-          }
-        },
-        {
-          "identifier": "deletedIds",
-          "name": "本次确认已删除的录像段",
-          "dataType": "array",
-          "required": true,
-          "specs": {
-            "element": {
-              "dataType": "string",
-              "specs": {
-                "minLength": 1,
-                "maxLength": 64
-              }
-            },
-            "minCount": 0,
-            "maxCount": 32
-          }
-        },
-        {
-          "identifier": "failures",
-          "name": "本次失败的录像段",
-          "dataType": "array",
-          "required": true,
-          "specs": {
-            "element": {
-              "dataType": "object",
-              "specs": {
-                "children": [
-                  {
-                    "identifier": "recordingId",
-                    "name": "逻辑录像标识",
-                    "dataType": "string",
-                    "required": true,
-                    "specs": {
-                      "minLength": 1,
-                      "maxLength": 64
-                    }
-                  },
-                  {
-                    "identifier": "reason",
-                    "name": "失败原因",
-                    "dataType": "string",
-                    "required": true,
-                    "specs": {
-                      "minLength": 1,
-                      "maxLength": 128
-                    }
-                  }
-                ]
-              }
-            },
-            "minCount": 0,
-            "maxCount": 32
-          }
-        }
-      ],
-      "description": "每批结果使用新 messageId，重发沿用原 messageId。deletedIds 和 failures 均为增量，ID 必须属于原命令，两组互斥；单条事件合计最多 32 段且不超过 16 KiB。processedCount 不大于 totalCount；finished 时两者相等，允许最后一报的增量为空。服务端只清理成功 ID，按唯一结果统计；终态与原清单结果均齐全后结束。",
-      "sortOrder": 40
-    },
-    {
-      "identifier": "storageFormatProgress",
-      "name": "存储卡格式化进度",
-      "eventType": "info",
-      "outputParams": [
-        {
-          "identifier": "operationId",
-          "name": "格式化操作标识",
-          "dataType": "string",
-          "required": true,
-          "specs": {
-            "minLength": 1,
-            "maxLength": 256
-          },
-          "description": "远程发起取现有 formatStorage 命令的 reqId，本地发起由设备生成并在卡外持久保存。"
-        },
-        {
-          "identifier": "storageId",
-          "name": "本地存储标识",
-          "dataType": "string",
-          "required": true,
-          "specs": {
-            "minLength": 1,
-            "maxLength": 32
-          }
-        },
-        {
-          "identifier": "oldVolumeId",
-          "name": "格式化前的卷标识",
-          "dataType": "string",
-          "required": false,
-          "specs": {
-            "minLength": 8,
-            "maxLength": 8
-          },
-          "description": "格式化前能识别旧 FAT 卷时填写；未知时省略，平台不得按卡槽清空历史。"
-        },
-        {
-          "identifier": "stage",
-          "name": "格式化阶段",
-          "dataType": "enum",
-          "required": true,
-          "specs": {
-            "enumItems": [
-              {
-                "value": "formatting",
-                "label": "格式化中"
-              },
-              {
-                "value": "verifying",
-                "label": "检查新卷"
-              },
-              {
-                "value": "succeeded",
-                "label": "成功"
-              },
-              {
-                "value": "failed",
-                "label": "失败"
-              }
-            ]
-          }
-        },
-        {
-          "identifier": "progressPercent",
-          "name": "实测进度百分比",
-          "dataType": "int",
-          "required": false,
-          "specs": {
-            "min": 0,
-            "max": 100
-          },
-          "description": "能获得实际百分比时填写。"
-        },
-        {
-          "identifier": "newVolumeId",
-          "name": "验证通过的新卷标识",
-          "dataType": "string",
-          "required": false,
-          "specs": {
-            "minLength": 8,
-            "maxLength": 8
-          },
-          "description": "仅 succeeded 时必填，8 位十六进制字符串。"
-        },
-        {
-          "identifier": "failureReason",
-          "name": "失败原因",
-          "dataType": "string",
-          "required": false,
-          "specs": {
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "description": "仅 failed 时必填。"
-        }
-      ],
-      "description": "远程和设备本地格式化共用此事件。同一次操作沿用 operationId，每次上报使用独立 messageId。新卷挂载并验证可用后才报 succeeded，服务端仅清理已识别的旧卷。执行或验证失败上报 failed 并保留事件。实际存储状态仍通过 storageInfo 上报。",
-      "sortOrder": 50
     }
   ]
 }
