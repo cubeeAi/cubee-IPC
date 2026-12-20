@@ -1,35 +1,82 @@
 # 构建只生成本地产物，不隐含部署、刷写或重启。
 # 主机与 ARMv7 使用不同目录，避免误用架构。
-.PHONY: help build-go build-media build-go-arm build-media-arm
+.PHONY: help build-media build-media-arm
 
 # help 展示常用入口；目标执行时再检查必需变量。
 help:
-	@echo 'build-go        Build the host-side Go application'
+	@echo 'build-controller / build-controller-arm  Build the C controller and install the local executable'
+	@echo 'test-controller / test-controller-arm  Test C protocol and WebRTC, locally or with QEMU'
+	@echo 'test-controller-sfu / test-controller-arm-sfu  Run with LIVEKIT_SERVER=/path/to/livekit-server'
 	@echo 'build-media     Build the C stub backend'
 	@echo 'build-storage-probe Build the read-only host storage diagnostic'
 	@echo 'build-storage-probe-arm Build the read-only Linux ARMv7 storage diagnostic'
-	@echo 'build-go-arm    Cross-compile the Go application for Linux ARMv7'
 	@echo 'prepare-inventory Write MAIN metadata and separate executable checksums (no OTA)'
 	@echo 'build-startup-net-tools Build fixed DHCP/NTP/service tools for ARM (host suffix for tests)'
 	@echo 'build-media-arm CROSS_COMPILE=/path/to/prefix- MPP_ROOT=/matching/SDK/source'
 
-# 编译主机控制器，产物位于 build/host。
-# trimpath 移除开发机源码绝对路径。
-build-go:
+.PHONY: prepare-controller build-controller build-controller-arm test-controller test-controller-sfu
+# 首次仅拉取固定提交，以后检查已有的只读源码。
+prepare-controller:
+	bash scripts/prepare-controller-deps.sh
+
+# 独立目录避免替换主控，测试包含实际本机双端连接。
+build-controller: prepare-controller
+	cmake -G Ninja -S controller -B build/controller-host -DCMAKE_BUILD_TYPE=MinSizeRel -DBUILD_TESTING=ON
+	cmake --build build/controller-host --parallel 6
 	mkdir -p build/host
-	go build -trimpath -o build/host/cubee-ipc ./cmd/cubee-ipc
+	install -m 755 build/controller-host/cubee-ipc-c build/host/cubee-ipc
+
+test-controller: build-controller
+	ctest --test-dir build/controller-host --output-on-failure
+
+# 单独运行官方 SFU 集成测试。私有 netns 不配置默认路由，退出后自动释放。
+# 仅允许显式指定的主机服务，不依赖开发机已有的房间、密钥或端口。
+test-controller-sfu: build-controller
+	@test -x "$(LIVEKIT_SERVER)" || { echo 'Set LIVEKIT_SERVER to the host LiveKit Server binary'; exit 1; }
+	CUBEE_PARENT_NET=$$(readlink /proc/self/ns/net) unshare -Urn -- python3 -B controller/tests/integration/sfu_fixture.py "$(LIVEKIT_SERVER)" build/controller-host/cubee-sfu-test
+	CUBEE_PARENT_NET=$$(readlink /proc/self/ns/net) unshare -Urn -- python3 -B controller/tests/integration/sfu_fixture.py "$(LIVEKIT_SERVER)" build/controller-host/cubee-room-pair-test
+
+# 同一交叉前缀编译全部 C 依赖，不引入主机 Go 或 WebRTC 二进制。
+build-controller-arm: prepare-controller
+	@test -n "$(CROSS_COMPILE)" || { echo 'Set CROSS_COMPILE to the SDK compiler prefix'; exit 1; }
+	cmake -G Ninja -S controller -B build/controller-armv7 -DCMAKE_BUILD_TYPE=MinSizeRel -DBUILD_TESTING=ON -DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/hi3516cv610-toolchain.cmake" -DCUBEE_CROSS_COMPILE="$(CROSS_COMPILE)"
+	cmake --build build/controller-armv7 --parallel 6
+	mkdir -p build/armv7
+	"$(CROSS_COMPILE)strip" -o build/armv7/cubee-ipc build/controller-armv7/cubee-ipc-c
+
+# 模拟器测试使用独立目录，避免将主机路径带入普通交叉编译的 CTest 配置。
+# QEMU_ARM 可以指定开发机上未加入 PATH 的本地 qemu-arm。
+QEMU_ARM ?= qemu-arm
+.PHONY: build-controller-qemu test-controller-arm test-controller-arm-sfu
+build-controller-qemu: prepare-controller
+	@test -n "$(CROSS_COMPILE)" || { echo 'Set CROSS_COMPILE to the SDK compiler prefix'; exit 1; }
+	@command -v "$(QEMU_ARM)" >/dev/null || { echo 'Set QEMU_ARM to qemu-arm'; exit 1; }
+	@sysroot=$$("$(CROSS_COMPILE)gcc" -print-sysroot) && test -f "$$sysroot/usr/lib/ld-musl-arm.so.1" && \
+	cmake -G Ninja -S controller -B build/controller-qemu -DCMAKE_BUILD_TYPE=MinSizeRel -DBUILD_TESTING=ON \
+		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/hi3516cv610-toolchain.cmake" -DCUBEE_CROSS_COMPILE="$(CROSS_COMPILE)" \
+		"-DCMAKE_CROSSCOMPILING_EMULATOR=$(QEMU_ARM);-cpu;cortex-a7;-L;$$sysroot/usr"
+	cmake --build build/controller-qemu --parallel 6
+
+# CTest 启动 ARM 设备程序，开发机提供隔离的协议服务。
+test-controller-arm: build-controller-qemu
+	ctest --test-dir build/controller-qemu --output-on-failure
+
+# 在同一个独立网络内运行主机版 SFU 与受模拟的 ARM 控制端。
+# 业务凭据由测试服务临时创建，不取用板上配置。
+test-controller-arm-sfu: build-controller-qemu
+	@test -x "$(LIVEKIT_SERVER)" || { echo 'Set LIVEKIT_SERVER to the host LiveKit Server binary'; exit 1; }
+	@sysroot=$$("$(CROSS_COMPILE)gcc" -print-sysroot) && \
+	CUBEE_PARENT_NET=$$(readlink /proc/self/ns/net) unshare -Urn -- python3 -B controller/tests/integration/sfu_fixture.py \
+		"$(LIVEKIT_SERVER)" "$(QEMU_ARM)" -cpu cortex-a7 -L "$$sysroot/usr" build/controller-qemu/cubee-sfu-test
+	@sysroot=$$("$(CROSS_COMPILE)gcc" -print-sysroot) && \
+	CUBEE_PARENT_NET=$$(readlink /proc/self/ns/net) unshare -Urn -- python3 -B controller/tests/integration/sfu_fixture.py \
+		"$(LIVEKIT_SERVER)" "$(QEMU_ARM)" -cpu cortex-a7 -L "$$sysroot/usr" build/controller-qemu/cubee-room-pair-test
 
 # 主机固定使用 stub 验证接口。
 # 编译通过不表示真实硬件链路已通。
 build-media:
 	cmake -S media -B build/media-host -DCUBEE_MEDIA_BACKEND=stub
 	cmake --build build/media-host
-
-# 目标固定 Linux ARMv7，禁用 CGO。
-# 避免链接开发机 C 库；不在此运行板端产物。
-build-go-arm:
-	mkdir -p build/armv7
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags='-s -w' -o build/armv7/cubee-ipc ./cmd/cubee-ipc
 
 # 必须指定工具链前缀和匹配 MPP_ROOT。
 # 驱动、SDK 与用户库不可跨版本混用。
@@ -38,7 +85,7 @@ build-media-arm: build-audio-opus-arm build-playback-aac-arm
 
 	@test -n "$(CROSS_COMPILE)" || { echo 'Set CROSS_COMPILE to the SDK compiler prefix'; exit 1; }
 	@test -n "$(MPP_ROOT)" || { echo 'Set MPP_ROOT to matching SDK smp/a7_linux/source'; exit 1; }
-	cmake -S media -B build/media-armv7 -DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/hi3516cv610-toolchain.cmake -DCUBEE_CROSS_COMPILE=$(CROSS_COMPILE) -DCUBEE_MEDIA_BACKEND=hi3516 -DCUBEE_MPP_ROOT=$(MPP_ROOT) -DCUBEE_OPUS_PREFIX=$(CURDIR)/build/audio-opus/armv7/install
+	cmake -S media -B build/media-armv7 -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/hi3516cv610-toolchain.cmake -DCUBEE_CROSS_COMPILE=$(CROSS_COMPILE) -DCUBEE_MEDIA_BACKEND=hi3516 -DCUBEE_MPP_ROOT=$(MPP_ROOT) -DCUBEE_OPUS_PREFIX=$(CURDIR)/build/audio-opus/armv7/install
 	cmake --build build/media-armv7
 	mkdir -p build/armv7
 	$(CROSS_COMPILE)strip -o build/armv7/cubee-media build/media-armv7/cubee-media
@@ -79,7 +126,7 @@ build-file-receiver-arm:
 # 从真实 ARM 文件生成 MAIN 与组件校验记录。
 # 此目标不安装、不生成 OTA 包。
 prepare-inventory:
-	python3 scripts/prepare-installed-inventory.py --go-binary build/armv7/cubee-ipc --media-binary build/armv7/cubee-media --output-directory build/install-metadata
+	python3 scripts/prepare-installed-inventory.py --controller-binary build/armv7/cubee-ipc --media-binary build/armv7/cubee-media --output-directory build/install-metadata
 
 .PHONY: build-startup-net-tools build-startup-net-tools-host
 # 固定 BusyBox 源码构建板端网络与监督工具。
@@ -118,12 +165,10 @@ test-audio-c: build-audio-opus-host
 .PHONY: build-storage-probe build-storage-probe-arm
 # 录像存储诊断为独立小工具，默认只读，不安装到生产主控目录。
 # 主机测试和实板诊断分别记录，不能据挂载检查宣称录像通过。
-build-storage-probe:
-	mkdir -p build/host
-	go build -trimpath -o build/host/cubee-storage-probe ./tools/board-storage-probe
+build-storage-probe: build-controller
+	install -m 755 build/controller-host/cubee-storage-probe build/host/cubee-storage-probe
 
-# ARM 产物与主机产物分开；无 CGO，不引入板外文件系统驱动。
+# ARM 产物与主机产物分开；诊断不引入板外文件系统驱动。
 # 执行前仍须核对文件摘要和板端路径。
-build-storage-probe-arm:
-	mkdir -p build/armv7
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags='-s -w' -o build/armv7/cubee-storage-probe ./tools/board-storage-probe
+build-storage-probe-arm: build-controller-arm
+	"$(CROSS_COMPILE)strip" -o build/armv7/cubee-storage-probe build/controller-armv7/cubee-storage-probe

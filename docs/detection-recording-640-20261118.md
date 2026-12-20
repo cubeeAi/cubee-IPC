@@ -41,9 +41,3 @@
 关检测两轮分别有 25、29 次接收间隔超过 100 ms，开检测为 45、34 次。回环进程采样到的最低 Linux 可用内存为 16,188 KiB（15.81 MiB）。
 
 从七个测试窗口各取一个新写的 GOP，在板内核对初始化块与分片 SHA-256，再通过内存管道送给单线程 H.264 解码器。共 210 帧，全部解码成功。本次验证覆盖 TF 读写、离线解码和本机 WebRTC 收发；用户手机、线上 SFU 和公网播放体验未实测。解码器从固定 FFmpeg 6.1.2 官方源码交叉编译，并核对 Buildroot 此版本记录的 SHA-256。[FFmpeg 官方源码](https://ffmpeg.org/download.html) · [Buildroot 源码哈希](https://raw.githubusercontent.com/buildroot/buildroot/2025.02.1/package/ffmpeg/ffmpeg.hash)
-
-## 下一步
-
-维持 640、3 fps 作为开发配置。优先在录像订阅队列溢出、分片写入、文件同步、索引更新与目录同步分别计时，和 `recording input discontinuity` 的序号跳变对齐，再做同片段的手机端回放复测。现有录像队列容纳 4 帧，15 fps 下约 267 ms；当前慢写日志计量整次分片提交，单个系统调用及队列溢出的因果关系仍待验证。[录像订阅队列](../internal/media/subscriptions.go) · [分片写入](../internal/recording/store.go)
-
-本次使用 USB 上临时测试程序，原录像和媒体服务持续运行。数值原始记录、计数说明、测试源文件和统计脚本见[本地证据包](../build/detection-recording-640-20261118/evidence.zip)。

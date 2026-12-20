@@ -25,7 +25,7 @@ prepare-board-startup.py 只生成公开文件、板级补丁、安装与下一�
 - 主控非零退出保持 down；其他意外退出最多 5 次短时重启，间隔 10 秒。BusyBox runsv 不识别 finish 的 125 特殊退出，因此用它自己的控制 FIFO 请求 down。
 - 运维使用 cubee-service check/status/start。后续已进入受管运行时，可用 /opt/cubee/bin/busybox-net sv status /run/cubee/services/main 检查，用 sv down/up 显式停止/恢复；应先查看主控故障记录并核对配置，不直接清空持久控制日志。
 
-安装时只启用下次开机入口并保留原挂测。随后已完成一次正常重启验收；run/finish 脚本必须 exec 2>&1，确保 Go/C 标准错误进入 runsv 的 stdout 日志管道。sv 显示的运行秒数会受初始 NTP 跳时影响，实际资源与运行时长按 /proc 单调时间记录。
+安装时只启用下次开机入口并保留原挂测。随后已完成一次正常重启验收；run/finish 脚本必须 exec 2>&1，确保主控与媒体服务的标准错误进入 runsv 的 stdout 日志管道。sv 显示的运行秒数会受初始 NTP 跳时影响，实际资源与运行时长按 /proc 单调时间记录。
 
 ## 隔离集成验证
 

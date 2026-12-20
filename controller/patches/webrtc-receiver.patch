@@ -1,0 +1,91 @@
+--- a/src/source/PeerConnection/Rtp.h
++++ b/src/source/PeerConnection/Rtp.h
+@@ -60,7 +60,10 @@
+
+     PKvsPeerConnection pKvsPeerConnection;
+
+-    UINT32 jitterBufferSsrc;
++    // 当前 SDP 允许接收的 SSRC，由信令线程发布，接收和反馈线程只读。
++    // 实际写入抖动缓冲区的 SSRC 归接收线程独占。
++    volatile SIZE_T jitterBufferSsrc;
++    UINT32 bufferedSsrc;
+     PJitterBuffer pJitterBuffer;
+
+     PRollingBufferConfig pRollingBufferConfig;
+--- a/src/source/PeerConnection/Rtp.c
++++ b/src/source/PeerConnection/Rtp.c
+@@ -581,7 +581,7 @@
+     while (pCurNode != NULL) {
+         CHK_STATUS(doubleListGetNodeData(pCurNode, &item));
+         pTransceiver = (PKvsRtpTransceiver) item;
+-        if (pTransceiver->sender.ssrc == ssrc || pTransceiver->sender.rtxSsrc == ssrc || pTransceiver->jitterBufferSsrc == ssrc) {
++        if (pTransceiver->sender.ssrc == ssrc || pTransceiver->sender.rtxSsrc == ssrc || ATOMIC_LOAD(&pTransceiver->jitterBufferSsrc) == ssrc) {
+             break;
+         }
+         pTransceiver = NULL;
+--- a/src/source/PeerConnection/SessionDescription.c
++++ b/src/source/PeerConnection/SessionDescription.c
+@@ -1850,6 +1850,15 @@
+     RTC_CODEC codec;
+     PCHAR end = NULL;
+
++    // 重新订阅时由 SFU 分配新的 SSRC，不能一直把第一条流当成本次授权源。
++    // 先撤销上次协商的映射，无新源的暂停轨道保持禁用。
++    CHK_STATUS(doubleListGetHeadNode(pTransceivers, &pCurNode));
++    while (pCurNode != NULL) {
++        CHK_STATUS(doubleListGetNodeData(pCurNode, &data));
++        pKvsRtpTransceiver = (PKvsRtpTransceiver) data;
++        ATOMIC_STORE(&pKvsRtpTransceiver->jitterBufferSsrc, 0);
++        pCurNode = pCurNode->pNext;
++    }
+     for (currentMedia = 0; currentMedia < pRemoteSessionDescription->mediaCount; currentMedia++) {
+         pMediaDescription = &(pRemoteSessionDescription->mediaDescriptions[currentMedia]);
+         isVideoMediaSection = (STRNCMP(pMediaDescription->mediaName, MEDIA_SECTION_VIDEO_VALUE, ARRAY_SIZE(MEDIA_SECTION_VIDEO_VALUE) - 1) == 0);
+@@ -1878,10 +1887,10 @@
+                                     codec == RTC_CODEC_H265);
+                     isAudioCodec = (codec == RTC_CODEC_MULAW || codec == RTC_CODEC_ALAW || codec == RTC_CODEC_OPUS);
+
+-                    if (pKvsRtpTransceiver->jitterBufferSsrc == 0 &&
++                    if (ATOMIC_LOAD(&pKvsRtpTransceiver->jitterBufferSsrc) == 0 &&
+                         ((isVideoCodec && isVideoMediaSection) || (isAudioCodec && isAudioMediaSection))) {
+                         // Finish iteration, we assigned the ssrc move on to next media section
+-                        pKvsRtpTransceiver->jitterBufferSsrc = ssrc;
++                        ATOMIC_STORE(&pKvsRtpTransceiver->jitterBufferSsrc, ssrc);
+                         pKvsRtpTransceiver->inboundStats.received.rtpStream.ssrc = ssrc;
+                         STRNCPY(pKvsRtpTransceiver->inboundStats.received.rtpStream.kind,
+                                 pKvsRtpTransceiver->transceiver.receiver.track.kind == MEDIA_STREAM_TRACK_KIND_VIDEO ? "video" : "audio",
+--- a/src/source/PeerConnection/PeerConnection.c
++++ b/src/source/PeerConnection/PeerConnection.c
+@@ -253,12 +253,31 @@
+         CHK_STATUS(doubleListGetNodeData(pCurNode, &item));
+         pTransceiver = (PKvsRtpTransceiver) item;
+
+-        if (pTransceiver->jitterBufferSsrc == ssrc) {
++        if (ssrc != 0 && ATOMIC_LOAD(&pTransceiver->jitterBufferSsrc) == ssrc) {
+             packetsReceived++;
+             if (STATUS_FAILED(retStatus = decryptSrtpPacket(pKvsPeerConnection->pSrtpSession, pBuffer, (PINT32) &bufferLen))) {
+                 DLOGW("decryptSrtpPacket failed with 0x%08x", retStatus);
+                 packetsFailedDecryption++;
+                 CHK(FALSE, STATUS_SUCCESS);
++            }
++            // 只有通过 SRTP 验证的包才能重置媒体时间线。
++            // 更新与 jitterBufferPush 均在网络收包线程串行完成。
++            // 不交付旧会话残留的末帧，不在信令线程销毁正在使用的缓冲。
++            if (pTransceiver->bufferedSsrc != ssrc) {
++                PJitterBuffer jitter = pTransceiver->pJitterBuffer;
++                if (jitter->started) {
++                    CHK_STATUS(jitterBufferDropBufferData(jitter, jitter->headSequenceNumber, jitter->tailSequenceNumber, 0));
++                }
++                // 保留编解码器配置、回调、哈希表和延迟预算。
++                // 每条新流的初始序号与时间戳可以完全无关。
++                jitter->headTimestamp = MAX_UINT32;
++                jitter->tailTimestamp = jitter->frameTimestamp = jitter->frameBytes = 0;
++                jitter->headSequenceNumber = jitter->tailSequenceNumber = MAX_RTP_SEQUENCE_NUM;
++                jitter->started = jitter->firstFrameProcessed = FALSE;
++                jitter->timestampOverFlowState = jitter->sequenceNumberOverflowState = FALSE;
++                jitter->transit = 0;
++                jitter->jitter = 0;
++                pTransceiver->bufferedSsrc = ssrc;
+             }
+             now = GETTIME();
+             CHK(NULL != (pPayload = (PBYTE) MEMALLOC(bufferLen)), STATUS_NOT_ENOUGH_MEMORY);

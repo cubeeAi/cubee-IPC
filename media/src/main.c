@@ -93,7 +93,7 @@ enum { CUBEE_PRIMARY_WRITE_MS = 500, CUBEE_LIVE_WRITE_MS = 80 };
 // 采集 timestamp_us 由媒体生产者提供，与 WebRTC 控制使用的墙钟独立。
 static int cubee_send_frame(int fd, const struct cubee_frame *frame, int write_ms)
 {
-    // 零初始化保留字段，以便旧版 Go 拒绝不兼容的线格式。
+    // 零初始化保留字段，以便旧版主控 拒绝不兼容的线格式。
     unsigned char header[CUBEE_FRAME_HEADER_SIZE] = {0};
     memcpy(header, "CIPC", 4);
     header[4] = CUBEE_FRAME_VERSION;
@@ -132,13 +132,13 @@ struct cubee_live_socket {
 static void cubee_live_serve(struct cubee_live_socket *live, int fd)
 {
     struct pollfd wait = {fd, POLLIN, 0};
-    // 首字节是受隔离的本地选择，由 Go 将已授权设备命令映射成固定枚举。
+    // 首字节是受隔离的本地选择，由主控将已授权设备命令映射成固定枚举。
     unsigned char mode;
     if (poll(&wait, 1, 200) <= 0 || recv(fd, &mode, 1, MSG_DONTWAIT) != 1) return;
     enum cubee_live_quality quality = mode & 0x7f;
     if (quality < CUBEE_LIVE_ECONOMY || quality > CUBEE_LIVE_UHD) return;
     enum cubee_frame_kind kind = (mode & 0x80) ? CUBEE_FRAME_H265 : CUBEE_FRAME_H264;
-    // 仅真实后端提供此接口，失败时关闭连接由 Go 决定回滚。
+    // 仅真实后端提供此接口，失败时关闭连接由主控决定回滚。
     struct cubee_live_stream stream = {0};
     if (live->backend->open_live(live->backend->context, quality, kind, &stream)) return;
     // 副路 IDR 提示的节流独立于主录像 PLI，不共享同一消费队列。
@@ -198,7 +198,7 @@ static void *cubee_live_worker(void *opaque)
 }
 
 // cubee_live_socket_open 只绑定本机 0600 路径；已有文件始终交由原所有者处理。
-// 以原主路路径加 .live 后缀形成固定名字，主机和 Go 可复用现有可读帧协议。
+// 以原主路路径加 .live 后缀形成固定名字，主机与板上主控均可复用现有可读帧协议。
 // 长度在复制/绑定前校验，禁止截断后接管别的 socket。
 static int cubee_live_socket_open(struct cubee_live_socket *live, const char *main_path,
                                   struct cubee_media_backend *backend)
@@ -370,7 +370,7 @@ int main(int argc, char **argv)
     rc=backend.start(backend.context,cubee_frame_ready,&run);
     if (rc) { fprintf(stderr,"media start failed (%d)\n",rc); goto cleanup; }
     // 音频共用已启动的视频系统，但空闲不启动采播。
-    // 音频端点失败不影响视频；Go 会如实降级能力而非伪成功。
+    // 音频端点失败不影响视频；主控会如实降级能力而非伪成功。
     if (!run.probe && cubee_audio_service_open(socket_path,&audio)) {
         fprintf(stderr,"audio endpoint unavailable; video continues\n");
     }

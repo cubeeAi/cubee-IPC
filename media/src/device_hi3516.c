@@ -37,7 +37,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-// 直播副路占用物理 VPSS 1 时，封面从主路的扩展通道缩小后取帧。
+// 直播副路占用物理 VPSS 1 时，封面从副路的扩展通道缩小后取帧。
 // JPEG 始终使用独立 VENC 1，两个来源保留实际采集 PTS。
 // 主 H.264 通道、已有取流线程和所有观看引用保持自己的所有权。
 // 每个成功取得的帧/流都先释放，随后才能停止并销毁临时通道。
@@ -69,8 +69,9 @@ static int cubee_snapshot(int extended, unsigned char *output, size_t capacity, 
     attr.compress_mode = OT_COMPRESS_MODE_NONE;
     attr.frame_rate.src_frame_rate = 30;
     attr.frame_rate.dst_frame_rate = 15;
-    // 扩展输出借用主通道尾部图像，经 VGS 缩放到相同封面尺寸。
-    ot_vpss_ext_chn_attr ext = {.bind_chn = 0, .src_type = OT_EXT_CHN_SRC_TYPE_TAIL,
+    // 主通道已经使用紧凑分段压缩。扩展输出改从线性副路尾部缩放，
+    // 避免 VGS 读取压缩主路。后端持有直播互斥锁直到归还这一帧。
+    ot_vpss_ext_chn_attr ext = {.bind_chn = 1, .src_type = OT_EXT_CHN_SRC_TYPE_TAIL,
         .width = attr.width, .height = attr.height, .depth = attr.depth,
         .video_format = attr.video_format, .dynamic_range = attr.dynamic_range,
         .pixel_format = attr.pixel_format, .compress_mode = attr.compress_mode,
@@ -78,9 +79,12 @@ static int cubee_snapshot(int extended, unsigned char *output, size_t capacity, 
     td_s32 configured = extended ? ss_mpi_vpss_set_ext_chn_attr(0, vpss, &ext) :
         ss_mpi_vpss_set_chn_attr(0, vpss, &attr);
     if (configured != TD_SUCCESS) {
+        fprintf(stderr, "snapshot channel=%d configure rc=%d\n", vpss, configured);
         goto cleanup;
     }
-    if (ss_mpi_vpss_enable_chn(0, vpss) != TD_SUCCESS) {
+    td_s32 enabled = ss_mpi_vpss_enable_chn(0, vpss);
+    if (enabled != TD_SUCCESS) {
+        fprintf(stderr, "snapshot channel=%d enable rc=%d\n", vpss, enabled);
         goto cleanup;
     }
     channel = 1;
@@ -113,12 +117,15 @@ static int cubee_snapshot(int extended, unsigned char *output, size_t capacity, 
     // 任何一步失败直接结束本次抓图，不回退到旧图片或示例素材。
     started = 1;
     // 三次 SDK 等待各为 500ms，不允许网络调用延长帧的借用期。
-    if (ss_mpi_vpss_get_chn_frame(0, vpss, &frame, 500) != TD_SUCCESS) {
+    td_s32 acquired = ss_mpi_vpss_get_chn_frame(0, vpss, &frame, 500);
+    if (acquired != TD_SUCCESS) {
+        // 仅记录硬件通道及返回码，不输出画面内容。
+        fprintf(stderr, "snapshot channel=%d get_frame rc=%d\n", vpss, acquired);
         goto cleanup;
     }
     have_frame = 1;
     // PTS 取实际输入帧，而不是收到 MQTT 请求或发送响应的时间。
-    // 该时钟与视频 AU 同域，Go 用它核对封面是否属于这段录像。
+    // 该时钟与视频 AU 同域，主控用它核对封面是否属于这段录像。
     // 零值无法建立归属，必须作为失败，不能用当前墙钟填补。
     uint64_t pts = frame.video_frame.pts;
     if (!pts || ss_mpi_venc_send_frame(1, &frame, 500) != TD_SUCCESS) {
@@ -203,7 +210,7 @@ cleanup:
 }
 
 // 控制状态只归本后端，未实现的红外硬件不以灰度图冒充夜视。
-// 抓图输出含真实 PTS 前缀，Go 必须剥除后才上传原始 JPEG。
+// 抓图输出含真实 PTS 前缀，主控必须剥除后才上传原始 JPEG。
 int cubee_device_apply(void **state, int extended, unsigned operation, const unsigned char *input, size_t length,
                        unsigned char *output, size_t capacity, size_t *written)
 {

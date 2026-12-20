@@ -1,0 +1,45 @@
+--- a/src/source/Crypto/Dtls.h
++++ b/src/source/Crypto/Dtls.h
+@@ -239,2 +239,2 @@
+-INT32 dtlsSessionSendCallback(PVOID, const unsigned char*, ULONG);
+-INT32 dtlsSessionReceiveCallback(PVOID, unsigned char*, ULONG);
++INT32 dtlsSessionSendCallback(PVOID, const unsigned char*, size_t);
++INT32 dtlsSessionReceiveCallback(PVOID, unsigned char*, size_t);
+--- a/src/source/Crypto/Tls.h
++++ b/src/source/Crypto/Tls.h
+@@ -146,2 +146,2 @@
+-INT32 tlsSessionSendCallback(PVOID, const unsigned char*, ULONG);
+-INT32 tlsSessionReceiveCallback(PVOID, unsigned char*, ULONG);
++INT32 tlsSessionSendCallback(PVOID, const unsigned char*, size_t);
++INT32 tlsSessionReceiveCallback(PVOID, unsigned char*, size_t);
+--- a/src/source/Crypto/Dtls_mbedtls.c
++++ b/src/source/Crypto/Dtls_mbedtls.c
+@@ -262 +262 @@
+-INT32 dtlsSessionSendCallback(PVOID customData, const unsigned char* pBuf, ULONG len)
++INT32 dtlsSessionSendCallback(PVOID customData, const unsigned char* pBuf, size_t len)
+@@ -275 +275 @@
+-INT32 dtlsSessionReceiveCallback(PVOID customData, unsigned char* pBuf, ULONG len)
++INT32 dtlsSessionReceiveCallback(PVOID customData, unsigned char* pBuf, size_t len)
+--- a/src/source/Crypto/Tls_mbedtls.c
++++ b/src/source/Crypto/Tls_mbedtls.c
+@@ -102 +102 @@
+-INT32 tlsSessionSendCallback(PVOID customData, const unsigned char* buf, ULONG len)
++INT32 tlsSessionSendCallback(PVOID customData, const unsigned char* buf, size_t len)
+@@ -116 +116 @@
+-INT32 tlsSessionReceiveCallback(PVOID customData, unsigned char* buf, ULONG len)
++INT32 tlsSessionReceiveCallback(PVOID customData, unsigned char* buf, size_t len)
+--- a/src/source/Sctp/Sctp.h
++++ b/src/source/Sctp/Sctp.h
+@@ -106,2 +106,2 @@
+-INT32 onSctpOutboundPacket(PVOID, PVOID, ULONG, UINT8, UINT8);
+-INT32 onSctpInboundPacket(struct socket*, union sctp_sockstore, PVOID, ULONG, struct sctp_rcvinfo, INT32, PVOID);
++INT32 onSctpOutboundPacket(PVOID, PVOID, size_t, UINT8, UINT8);
++INT32 onSctpInboundPacket(struct socket*, union sctp_sockstore, PVOID, size_t, struct sctp_rcvinfo, INT32, PVOID);
+--- a/src/source/Sctp/Sctp.c
++++ b/src/source/Sctp/Sctp.c
+@@ -387 +387 @@
+-INT32 onSctpOutboundPacket(PVOID addr, PVOID data, ULONG length, UINT8 tos, UINT8 set_df)
++INT32 onSctpOutboundPacket(PVOID addr, PVOID data, size_t length, UINT8 tos, UINT8 set_df)
+@@ -495 +495 @@
+-INT32 onSctpInboundPacket(struct socket* sock, union sctp_sockstore addr, PVOID data, ULONG length, struct sctp_rcvinfo rcv, INT32 flags,
++INT32 onSctpInboundPacket(struct socket* sock, union sctp_sockstore addr, PVOID data, size_t length, struct sctp_rcvinfo rcv, INT32 flags,

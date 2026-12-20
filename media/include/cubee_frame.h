@@ -1,6 +1,6 @@
-// 本头文件定义进程内帧视图与 C/Go 线协议的公共常量。
+// 本头文件定义进程内帧视图与 采集进程与主控间线协议的公共常量。
 // 线格式使用固定偏移和小端整数，不能依赖结构体对齐。
-// 与 Go internal/media/frame.go 修改时须同步核对版本和类型。
+// 与 主控 controller/media/video.c 修改时须同步核对版本和类型。
 #ifndef CUBEE_FRAME_H
 #define CUBEE_FRAME_H
 

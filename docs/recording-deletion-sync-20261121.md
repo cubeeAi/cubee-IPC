@@ -1,10 +1,10 @@
 # CubeeIPC 录像删除同步方案
 
-## 目标与现状
+## 方案范围
 
 客户端按 `recordingId` 删除一整段已完成的本地录像。设备负责确认哪些录像已删，服务端据此更新录像列表、回放入口和事件列表。以下消息名和字段是设备、服务端待对齐的协议提案。
 
-CubeeIPC 当前会在一段录像完成后上报 `recordingIndexed`，卡满时按录像开始时间回收最早的已完成段。一个段可以有多条检测，同一次检测也可能跨段。现有实现已能本地回收，平台侧的删除同步仍待接入。参见[录像上报与循环覆盖现状](https://github.com/cubeeAi/cubee-IPC/blob/main/docs/interfaces.md)和[检测与跨段关联](https://github.com/cubeeAi/cubee-IPC/blob/main/docs/recording-detection-20261118.md)。
+本页保留客户端和服务端协作方案。现行设备侧命令、卷校验和重试语义见[按逻辑录像删除](interfaces.md#按逻辑录像删除)。服务端的上线范围需另行核实。
 
 ## 存储管理中的录像选择
 

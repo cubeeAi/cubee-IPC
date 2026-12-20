@@ -37,7 +37,7 @@ def digest_executable(path):
 # 本脚本不打包、不安装，也不把文件摘要冒充发布包摘要。
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--go-binary", type=Path, required=True)
+    parser.add_argument("--controller-binary", type=Path, required=True)
     parser.add_argument("--media-binary", type=Path, required=True)
     parser.add_argument("--version-file", type=Path, default=Path(__file__).resolve().parent.parent / "VERSION")
     parser.add_argument("--output-directory", type=Path, required=True)
@@ -49,7 +49,7 @@ def main():
     # 两个可执行文件属于同一 MAIN 发布对象。
     # 分别记录文件摘要用于实际安装校验，不能增加虚构模块。
     components = [
-        {"path": "bin/cubee-ipc", "sha256": digest_executable(args.go_binary)},
+        {"path": "bin/cubee-ipc", "sha256": digest_executable(args.controller_binary)},
         {"path": "bin/cubee-media", "sha256": digest_executable(args.media_binary)},
     ]
     # 组件校验记录独立于平台模块清单。

@@ -1,0 +1,177 @@
+--- a/src/source/PeerConnection/DataChannel.c
++++ b/src/source/PeerConnection/DataChannel.c
+@@ -64,7 +64,8 @@
+
+     pSctpSession = ((PKvsPeerConnection) pKvsDataChannel->pRtcPeerConnection)->pSctpSession;
+
+-    CHK_STATUS(sctpSessionWriteMessage(pSctpSession, pKvsDataChannel->channelId, isBinary, pMessage, pMessageLen));
++    CHK_STATUS(sctpSessionWriteMessage(pSctpSession, pKvsDataChannel->channelId, isBinary, pMessage, pMessageLen,
++                                        &pKvsDataChannel->rtcDataChannelInit));
+     pKvsDataChannel->rtcDataChannelDiagnostics.messagesSent++;
+     pKvsDataChannel->rtcDataChannelDiagnostics.bytesSent += pMessageLen;
+ CleanUp:
+--- a/src/source/Sctp/Sctp.h
++++ b/src/source/Sctp/Sctp.h
+@@ -79,6 +79,7 @@
+     UINT64 customData;
+     SctpSessionOutboundPacketFunc outboundPacketFunc;
+     SctpSessionDataChannelOpenFunc dataChannelOpenFunc;
++    VOID (*dataChannelAckFunc)(UINT64, UINT32);
+     SctpSessionDataChannelMessageFunc dataChannelMessageFunc;
+ } SctpSessionCallbacks, *PSctpSessionCallbacks;
+
+@@ -98,7 +99,7 @@
+ STATUS createSctpSession(PSctpSessionCallbacks, TIMER_QUEUE_HANDLE, PSctpSession*);
+ STATUS freeSctpSession(PSctpSession*);
+ STATUS putSctpPacket(PSctpSession, PBYTE, UINT32);
+-STATUS sctpSessionWriteMessage(PSctpSession, UINT32, BOOL, PBYTE, UINT32);
++STATUS sctpSessionWriteMessage(PSctpSession, UINT32, BOOL, PBYTE, UINT32, PRtcDataChannelInit);
+ STATUS sctpSessionWriteDcep(PSctpSession, UINT32, PCHAR, UINT32, PRtcDataChannelInit);
+ STATUS handleDcepPacket(PSctpSession, UINT32, PBYTE, SIZE_T);
+
+--- a/src/source/Sctp/Sctp.c
++++ b/src/source/Sctp/Sctp.c
+@@ -280,32 +280,32 @@
+     return retStatus;
+ }
+
+-STATUS sctpSessionWriteMessage(PSctpSession pSctpSession, UINT32 streamId, BOOL isBinary, PBYTE pMessage, UINT32 pMessageLen)
+-{
+-    ENTERS();
+-    STATUS retStatus = STATUS_SUCCESS;
+-
+-    CHK(pSctpSession != NULL && pMessage != NULL, STATUS_NULL_ARG);
+-
+-    MEMSET(&pSctpSession->spa, 0x00, SIZEOF(struct sctp_sendv_spa));
+-
+-    pSctpSession->spa.sendv_flags |= SCTP_SEND_SNDINFO_VALID;
+-    pSctpSession->spa.sendv_sndinfo.snd_sid = streamId;
+-
+-    if ((pSctpSession->packet[1] & DCEP_DATA_CHANNEL_RELIABLE_UNORDERED) != 0) {
+-        pSctpSession->spa.sendv_sndinfo.snd_flags |= SCTP_UNORDERED;
+-    }
+-    if ((pSctpSession->packet[1] & DCEP_DATA_CHANNEL_REXMIT) != 0) {
+-        pSctpSession->spa.sendv_prinfo.pr_policy = SCTP_PR_SCTP_RTX;
+-        pSctpSession->spa.sendv_prinfo.pr_value = getUnalignedInt32BigEndian((PINT32) (pSctpSession->packet + SIZEOF(UINT32)));
+-    }
+-    if ((pSctpSession->packet[1] & DCEP_DATA_CHANNEL_TIMED) != 0) {
+-        pSctpSession->spa.sendv_prinfo.pr_policy = SCTP_PR_SCTP_TTL;
+-        pSctpSession->spa.sendv_prinfo.pr_value = getUnalignedInt32BigEndian((PINT32) (pSctpSession->packet + SIZEOF(UINT32)));
+-    }
+-
+-    putInt32((PINT32) &pSctpSession->spa.sendv_sndinfo.snd_ppid, isBinary ? SCTP_PPID_BINARY : SCTP_PPID_STRING);
+-    CHK(usrsctp_sendv(pSctpSession->socket, pMessage, pMessageLen, NULL, 0, &pSctpSession->spa, SIZEOF(pSctpSession->spa), SCTP_SENDV_SPA, 0) > 0,
++STATUS sctpSessionWriteMessage(PSctpSession pSctpSession, UINT32 streamId, BOOL isBinary, PBYTE pMessage, UINT32 pMessageLen,
++                               PRtcDataChannelInit options)
++{
++    ENTERS();
++    STATUS retStatus = STATUS_SUCCESS;
++
++    // 每个流有独立的传输策略。会话中的 packet 只保存最后发送的 OPEN，
++    // 两条通道建立后不能再用它推断本次业务包的顺序和重传策略。
++    struct sctp_sendv_spa spa = {0};
++    CHK(pSctpSession != NULL && pMessage != NULL && options != NULL, STATUS_NULL_ARG);
++    spa.sendv_flags = SCTP_SEND_SNDINFO_VALID;
++    spa.sendv_sndinfo.snd_sid = streamId;
++    if (!options->ordered) {
++        spa.sendv_sndinfo.snd_flags |= SCTP_UNORDERED;
++    }
++    if (!options->maxRetransmits.isNull) {
++        spa.sendv_flags |= SCTP_SEND_PRINFO_VALID;
++        spa.sendv_prinfo.pr_policy = SCTP_PR_SCTP_RTX;
++        spa.sendv_prinfo.pr_value = options->maxRetransmits.value;
++    } else if (!options->maxPacketLifeTime.isNull) {
++        spa.sendv_flags |= SCTP_SEND_PRINFO_VALID;
++        spa.sendv_prinfo.pr_policy = SCTP_PR_SCTP_TTL;
++        spa.sendv_prinfo.pr_value = options->maxPacketLifeTime.value;
++    }
++    putInt32((PINT32) &spa.sendv_sndinfo.snd_ppid, isBinary ? SCTP_PPID_BINARY : SCTP_PPID_STRING);
++    CHK(usrsctp_sendv(pSctpSession->socket, pMessage, pMessageLen, NULL, 0, &spa, SIZEOF(spa), SCTP_SENDV_SPA, 0) > 0,
+         STATUS_SCTP_SENDV_FAILED);
+
+ CleanUp:
+@@ -455,6 +455,13 @@
+
+     CHK(pSctpSession != NULL && pSctpSession->socket != NULL && data != NULL, STATUS_NULL_ARG);
+
++    // RFC 8832 的 ACK 只有一个字节，必须按收到它的流号确认本地通道。
++    // Pion 在类型后额外补三个零。只接受这两种长度，拒绝带其他数据的伪确认。
++    if ((length == 1 || (length == 4 && data[1] == 0 && data[2] == 0 && data[3] == 0)) &&
++        data[0] == DCEP_DATA_CHANNEL_ACK) {
++        pSctpSession->sctpSessionCallbacks.dataChannelAckFunc(pSctpSession->sctpSessionCallbacks.customData, streamId);
++        return STATUS_SUCCESS;
++    }
+     // Assert that is DCEP of type DataChannelOpen
+     CHK(length > SCTP_DCEP_HEADER_LENGTH && data[0] == DCEP_DATA_CHANNEL_OPEN, STATUS_SUCCESS);
+
+--- a/src/source/PeerConnection/PeerConnection.h
++++ b/src/source/PeerConnection/PeerConnection.h
+@@ -201,6 +201,7 @@
+ VOID onSctpSessionOutboundPacket(UINT64, PBYTE, UINT32);
+ VOID onSctpSessionDataChannelMessage(UINT64, UINT32, BOOL, PBYTE, UINT32);
+ VOID onSctpSessionDataChannelOpen(UINT64, UINT32, PBYTE, UINT32);
++VOID onSctpSessionDataChannelAck(UINT64, UINT32);
+
+ STATUS sendPacketToRtpReceiver(PKvsPeerConnection, PBYTE, UINT32);
+ STATUS changePeerConnectionState(PKvsPeerConnection, RTC_PEER_CONNECTION_STATE);
+--- a/src/source/PeerConnection/PeerConnection.c
++++ b/src/source/PeerConnection/PeerConnection.c
+@@ -133,6 +133,7 @@
+     sctpSessionCallbacks.outboundPacketFunc = onSctpSessionOutboundPacket;
+     sctpSessionCallbacks.dataChannelMessageFunc = onSctpSessionDataChannelMessage;
+     sctpSessionCallbacks.dataChannelOpenFunc = onSctpSessionDataChannelOpen;
++    sctpSessionCallbacks.dataChannelAckFunc = onSctpSessionDataChannelAck;
+     sctpSessionCallbacks.customData = (UINT64) pKvsPeerConnection;
+     CHK_STATUS(createSctpSession(&sctpSessionCallbacks, pKvsPeerConnection->timerQueueHandle, &(pKvsPeerConnection->pSctpSession)));
+
+@@ -148,13 +149,7 @@
+         CHK(pKvsDataChannel != NULL, STATUS_INTERNAL_ERROR);
+         CHK_STATUS(sctpSessionWriteDcep(pKvsPeerConnection->pSctpSession, currentDataChannelId, pKvsDataChannel->dataChannel.name,
+                                         STRLEN(pKvsDataChannel->dataChannel.name), &pKvsDataChannel->rtcDataChannelInit));
+-        pKvsDataChannel->rtcDataChannelDiagnostics.state = RTC_DATA_CHANNEL_STATE_OPEN;
+-        if (STATUS_FAILED(hashTableUpsert(pKvsPeerConnection->pDataChannels, currentDataChannelId, (UINT64) pKvsDataChannel))) {
+-            DLOGW("Failed to update entry in hash table with recent changes to data channel");
+-        }
+-        if (pKvsDataChannel->onOpen != NULL) {
+-            pKvsDataChannel->onOpen(pKvsDataChannel->onOpenCustomData, &pKvsDataChannel->dataChannel);
+-        }
++        // OPEN 进入本机队列时对端还不能保证接收业务消息，等待对应流的 ACK。
+     }
+
+ CleanUp:
+@@ -608,6 +603,24 @@
+     LEAVES();
+ }
+
++// 只交付一次本端发起的连接。对端发起的流已经在接收 OPEN 时登记为打开。
++// 未知流、过期 ACK 或重复 ACK 都不能触发其他通道的回调。
++VOID onSctpSessionDataChannelAck(UINT64 customData, UINT32 channelId)
++{
++    PKvsPeerConnection pc = (PKvsPeerConnection) customData;
++    UINT64 value = 0;
++    if (pc == NULL || STATUS_FAILED(hashTableGet(pc->pDataChannels, channelId, &value)) || !value) {
++        return;
++    }
++    PKvsDataChannel ch = (PKvsDataChannel) value;
++    if (ch->rtcDataChannelDiagnostics.state == RTC_DATA_CHANNEL_STATE_CONNECTING) {
++        ch->rtcDataChannelDiagnostics.state = RTC_DATA_CHANNEL_STATE_OPEN;
++        if (ch->onOpen != NULL) {
++            ch->onOpen(ch->onOpenCustomData, &ch->dataChannel);
++        }
++    }
++}
++
+ VOID onSctpSessionDataChannelMessage(UINT64 customData, UINT32 channelId, BOOL isBinary, PBYTE pMessage, UINT32 pMessageLen)
+ {
+     ENTERS();
+@@ -656,6 +669,10 @@
+     pKvsDataChannel->dataChannel.id = channelId;
+     pKvsDataChannel->pRtcPeerConnection = (PRtcPeerConnection) pKvsPeerConnection;
+     pKvsDataChannel->channelId = channelId;
++    // 本项目只在本端发起的流上发布用户包，接收流保留可靠有序的默认值。
++    pKvsDataChannel->rtcDataChannelInit.ordered = TRUE;
++    NULLABLE_SET_EMPTY(pKvsDataChannel->rtcDataChannelInit.maxPacketLifeTime);
++    NULLABLE_SET_EMPTY(pKvsDataChannel->rtcDataChannelInit.maxRetransmits);
+
+     pKvsDataChannel->rtcDataChannelDiagnostics.dataChannelIdentifier = channelId;
+     pKvsDataChannel->rtcDataChannelDiagnostics.state = RTC_DATA_CHANNEL_STATE_OPEN;

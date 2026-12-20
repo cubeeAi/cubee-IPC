@@ -22,7 +22,7 @@
 // 每次连接只允许一条请求，处理后关闭，防止半包污染下一次边界。
 // 模式请求与时间文本均为本地控制数据，视频内容仍只走原完整 AU 端点。
 // 成功响应代表该次 SDK 操作完成，与 MQTT ACCEPTED/PUBACK 不是同一阶段。
-// 应用必须保持 Go/C 编号配套，未知操作失败时不自动降级成仅时间。
+// 应用必须保持 主控和媒体服务的操作编号配套，未知操作失败时不自动降级成仅时间。
 // 网络发布、磁盘保存和业务重试都在服务线程之外，不延长 SDK 借用时间。
 // 退出会等待本线程结束，之后后端才能解绑并销毁两个 OSD Region。
 // 本服务从不接受外部 logo URL、字体路径或任意 Region 句柄。
@@ -178,7 +178,7 @@ static void cubee_device_request(struct cubee_device_service *s, int fd)
     // 抓图和 OSD 都在此独立线程执行，视频编码回调没有被借作工作线程。
     // OSD 本身成功不返回图像；抓图和检测继续使用已有有界输出区域。
     // 后端错误时本轮输出长度作废，避免泄露此前保留的 JPEG 或检测字节。
-    // 本服务不保存模式意图，持久化及失败回滚归 Go 属性事务所有。
+    // 本服务不保存模式意图，持久化及失败回滚归主控属性事务所有。
     size_t written = 0;
     result = s->backend->control ? s->backend->control(s->backend->context, header[4], input, n,
                                                        s->output, sizeof(s->output), &written)
@@ -272,7 +272,10 @@ int cubee_device_service_open(const char *path, struct cubee_media_backend *back
         free(s);
         return -errno;
     }
-    if (listen(s->listener, 1)) {
+    // 检测、封面、时钟水印与属性刷新可能同时连接。单槽积压会让检测在
+    // 非阻塞 connect 时取得 EAGAIN，进而错误地卸载模型并退避五秒。
+    // 四个等待位置只保留本地连接。仍由一个线程串行操作硬件和复用输出区。
+    if (listen(s->listener, 4)) {
         result = -errno;
         goto fail;
     }

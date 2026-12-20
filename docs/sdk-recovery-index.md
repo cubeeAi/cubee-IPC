@@ -44,7 +44,7 @@ libss_mpi.so 的 ELF 为 ARM32 little-endian / EABI5，含 ARMv7、Thumb-2、VFP
 - 公开接口为 ss_mpi_venc_query_status、ss_mpi_venc_get_stream、ss_mpi_venc_release_stream、ss_mpi_venc_request_idr 和 ss_mpi_venc_get_fd。
 - get_stream 第三个参数是 td_s32 milli_sec。样例某些位置传 TD_TRUE，实际数值为 1；不能把这个接口理解为旧 SDK 的阻塞布尔值。自有实时循环须使用有界等待并检查返回码。
 - 样例将 venc_attr.is_by_frame 设为 TD_TRUE，查询 cur_packs 后分配 ot_venc_pack 数组，通过 stream.pack_cnt 取包；pack 包含 addr、len、offset、pts、is_frame_end、data_type 和 pack_info。
-- 后续须检查 offset <= len、包数量、整数溢出和聚合长度，将本帧全部有效包聚合成完整 Annex B access unit，再交给 C/Go bridge。单个 pack/NAL 不能直接代表一帧；关键帧须包含 SPS/PPS。
+- 后续须检查 offset <= len、包数量、整数溢出和聚合长度，将本帧全部有效包聚合成完整 Annex B access unit，再经 CIPC 交给主控。单个 pack/NAL 不能直接代表一帧；关键帧须包含 SPS/PPS。
 - 在 release_stream 前完成有界复制，释放后不借用 SDK 地址；取流成功后的错误路径同样须释放。PTS 单位、时钟及 timestamp_us 映射仍待对照 API 说明和实机核对。
 - 厂家 RTSP 修改逐 pack 发送并跳过 SEI，不是本工程完整帧协议的现成实现。没有运行 RTSP/UVC 样例或占用采集通道。
 
@@ -67,7 +67,7 @@ nand_burn_table.xml 的 SHA-256 为 fcfe01a411acb2b257242f5cca85a63a7282ce9d3583
 
 - 名为 uImage 的文件以 0xd00dfeed 开头，实际是 FIT/FDT 容器，FDT version=17，声明总长度与文件大小一致；包含 fdt-1（15901 字节）和 linux_kernel（3449584 字节）。本轮解析未发现内嵌 hash 节点，不声称做过内嵌哈希或签名验证。最初按旧 uImage CRC 解析不适用，已纠正并保留该尝试记录。FIT 格式参考 [U-Boot 官方说明](https://docs.u-boot.org/en/latest/usage/fit/source_file_format.html)。
 - .ubifs 文件实际以 UBI# 开头，是 UBI EC 头封装；厂家 mkubiimg.sh 也先 mkfs.ubifs，再调用 ubinize，最终把 UBI 容器命名为 .ubifs。不能把它直接当成未封装 UBIFS 数据。
-- 这些是厂家分区镜像，不是当前板卡整片 NAND/OOB/坏块及设备个性化数据的备份。现有分区只覆盖 37 MiB，其余区域用途仍未核对。
+- 这些是厂家分区镜像，不是当前板卡整片 NAND/OOB/坏块及设备个性化数据的备份。出厂四个分区覆盖前 37 MiB，实板其余空间的应用卷布局见[板卡基线](board-baseline.md)。
 
 ## 恢复资料与待补项
 

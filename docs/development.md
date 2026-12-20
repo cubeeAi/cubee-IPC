@@ -1,75 +1,67 @@
-# 后续开发入口
+# 开发与验证
 
-更新日期：2026-11-17。当前实现和部署以 [直播联调](live-bringup-20261116.md)、[固定内存](memory-layout-20261116.md)、[版本上报](version-reporting-20261116.md) 为准，完整年度范围见 [路线图](roadmap.md)。
+## 当前工作范围
 
-## 当前已完成
+`controller/` 是设备主控，`media/` 是独立媒体服务。两者都使用 C11，当前主控依赖随 ARMv7 目标一起交叉编译。固定依赖见[第三方组件](../THIRD_PARTY.md)，模块边界见[架构说明](architecture.md)。
 
-- 固定工具链/Go 与配套 MPP V1.0.2.0 B051；主机、ARMv7 和真实 C 媒体构建通过。
-- MQTT TLS、getConfig、实际版本、按次观看/停止、持久幂等与有界消息路径已有实现。
-- SC4336P → H.264 完整 AU → C/Go Unix socket → LiveKit → 手机真实画面已通过，含重开与固定内存重启回归。
-- Linux/MMZ 64/64 已固定，overcommit=0。型号 CB-CAM-001，芯片 Hi3516CV610，单一 MAIN / FIRMWARE，当前板端版本 0.2.0。
-- 开机 DHCP / 阿里 NTP/RTC / 私有凭据 / 主控监督已通过一次正常重启，stderr 接线修正后手机直播/退出通过，当前 PID 1342 / 监控 1378 挂测；[断电冷启动/RTC 保持仍待验证](boot-acceptance-20261117.md)。
-- 直播、听音和对讲按用户 2026-11-17 的确认作为已完成基线；板端现已安装 0.3.0 并持续全时视频录像。AEC、事件检测、云存及 OTA 尚未实现。OpenIPC 目录仍只有集成说明，当前运行厂家内核/根文件系统。
+MAIN 0.3.55 已在 CB-CAM-001 的应用 B 槽运行。主机和 QEMU 覆盖协议、文件格式及失败恢复。四档直播、事件回放、Linux 内存、MMZ 与检测恢复的[实测记录](c-controller.md)来自串口和观看端，未做断电冷启动和长时间压力测试。TF 卡存储容量与 MMZ 属于不同资源。
 
-## 当前任务：TF 本地录像
+## 本机构建
 
-执行顺序为存储预检、共享采集、视频分段、循环覆盖与恢复、AAC 及计划录制、组合实板验收。任务、验证和当前执行状态见 [录像实施计划](recording-plan-20261117.md)。
+从仓库根目录使用 Linux 或 WSL2 Bash。主控需要 Git、Make、C11 工具链、CMake 3.20+、Ninja、Python 3.12+ 和 OpenSSL 命令行工具。首次准备固定依赖需要访问上游，完成后复用 `third_party/` 内校验过的源码。每个生成目录的 `licenses/` 保留第三方声明。
 
-TF 已准备为 FAT32，运行时挂载与有限同步/重挂载读回见 [介质验收](tf-storage-verification-20261117.md)。0.3.0 共享采集、全时 fMP4 写入、时间索引/定位和循环覆盖已部署，8 MiB 小配额实卡回收、完整录像及按索引分片解码通过，正常 60 秒/95% 水位持续运行。事件模式、AAC、远程回放、自动挂载/冷启动及长时间组合验收仍未完成，真实结果见 [录像实施记录](recording-implementation-20261117.md)。
-
-以下保留此前直播/音频阶段的工作顺序及当时实测；当前任务以上述计划为准。
-
-## 此前只读复核（0.1.0）
-
-旧 MAIN 0.1.0 进程 PID 4852 在该轮复核时已在线约 55 分钟，OOM 计数为 0；当前 RSS 20340 KiB、Linux 可用 33908 KiB、MMZ 已回到 392 KiB。日志中有一次约 55 秒的实际推流及释放，主要挂测时段为待机。这不是 24 小时连续直播或过夜稳定性结论。证据位于 build/next-stage-review-20261116/board-current-readonly.json。
-
-U 盘已切至 Host 并自动挂载 /mnt/sda1，29.3 GiB、可用约 28.1 GiB；内核有上次未正常卸载提示。本次没有格式化、修复或做写入测试。TF 为 exFAT，尚未挂载；二者都不能据此宣称录像已实现。
-
-## 历史阶段：稳定直播基础，再接声音和对讲
-
-| 优先级 | 工作 | 完成标准 |
-| --- | --- | --- |
-| P0 | 长时与故障验证 | 分别记录 24 小时在线待机及持续真实视频负载；无崩溃/OOM、无持续增长，停止后 MMZ/通道/队列回收；实际测量首帧和恢复耗时 |
-| P0 | 幂等记录与观看生命周期 | 源码已修复 128 条耗尽，主机已验证累计 513 条及防重放/ACK 保护；现已部署 0.1.1，ARM 独立回归 8/8、手机直播与迁移保留通过；继续验证第二路 BUSY、匹配停止和故障回收 |
-| P0 | 开机运行和部署收口 | 正常重启的 DHCP、NTP/RTC、主控启动和日志修正后直播通过，12项集成回归通过；继续受管挂测，并准备断电保持、持续视频与故障恢复验证 |
-| P0 | 资源与存储预算 | 给出 Go/C 各自和整机 CPU/RSS/MMZ 的实测口径；明确 NAND 约 3.6 MiB 余量、应用/日志落点及外置盘不可用行为，保持数据与产物校验 |
-| P1 | 麦克风和扬声器单独验证 | 配件到位后核对偏置/接线/音量；真实录音和回放可辨识，无削波；先证明硬件通路，不把环回听见声音当作 AEC |
-| P1 | 音频进 LiveKit | C 层处理采集及 Opus 编解码，扩展既有有界帧路径，Go 发布实际音轨；手机同时看到画面、听到真实声音；采样率/帧长和 Opus RTP 时钟分别明确 |
-| P1 | 授权对讲与 AEC | 与服务端对齐谁能发话、发送者身份与停止语义；只播放获授权来源，手机说话板端出声；之后做双方同时说话及远近/音量/结构变化测试，明确回声效果和组合资源预算 |
-
-长时测试需要把“服务在线”与“持续采集/编码/发布/真实客户端接收”分开，只有当前样本不能判定无泄漏。CPU 的累计 tick 在核对目标时钟与单双核口径后再换算，不直接填百分比。必要资源数字写联调文档，不新增 TSL 未定义属性。
-
-命令日志源码修复已完成有界回收、时间边界防重放、旧格式 ID 迁移和最终 ACK 额度预留；详细策略、主机回归及候选产物见 [验证记录](command-journal-verification-20261116.md)。上游没有明确命令去重 TTL，本次没有自行假定过期时长。后续已授权只重启主控上线 0.1.1（PID 6813），旧 32 条生产命令原样保留，手机确认画面与退出回收；[部署记录](command-journal-deployment-20261116.md) 区分 ARM 独立回归与生产 MQTT 端到端验证，后者连续超过 128 条压测尚未执行。
-
-本次已安装消除开机手工注密钥、设地址和校时的启动配置；身份为 0600 数据文件，网络为 DHCP，首次阿里 NTP 成功后启动应用；TLS 继续校验。后续已获准一次正常重启，自动地址为 192.168.0.102，系统与 RTC 校时成功；日志接线修复后主控服务切换并完成手机复验，详见 [重启验收](boot-acceptance-20261117.md)。断电和完整新版本整机回归另行安排。外置盘用于开发资料和日志前先确认状态；是否承担应用/录像存储另行确定，不能把可拔盘当成必定存在的启动依赖。当前不调整分区或启动固件。
-
-## 配件未到时先做什么
-
-先分析现有挂测，整理连续视频与故障用例，修正幂等耗尽问题，并按 [已安装方案](startup-network-time-20261117.md) 准备后续冷启动验收；音频协议、授权和 C/Go 帧接口可并行核对。保持当前板端进程在线，不为了验证计划立即重启、断网或启动厂家样例争用 MPP。
-
-## 阶段版本与后续范围
-
-- 0.1.x：按实际修复内容收敛当前直播基础、部署与恢复问题。
-- 0.2.0：以新增真实收音、播放和授权对讲能力为目标；全双工 AEC 单独列验收，不与基础通话混淆。
-- 然后进入本地分段录像、索引/时间轴、检测事件，再按路线图推进云存。
-- OTA 当前不做；以后单独启动时仍按一个 MAIN 应用升级对象设计。
-- OpenIPC 镜像替换和 NAND 恢复演练属于后续独立工作，不因应用已经直播而宣称系统集成完成。
-
-## 构建入口
-
-在 WSL Bash 中使用固定环境：
-
-~~~sh
-source scripts/dev-env.sh
-make build-go
+```sh
+make test-controller
 make build-media
-make build-go-arm
-make build-media-arm MPP_ROOT=/matching/SDK/smp/a7_linux/source
+./build/host/cubee-ipc --config configs/device.example.json
+./build/host/cubee-ipc --probe-rtc
+```
+
+`make build-controller` 单独构建主机程序，`make test-controller` 另执行 `build/controller-host/` 内的 CTest。`make build-media` 生成 `build/media-host/` 下的主机 stub，不能用于验证海思硬件。仅校验配置或运行 `--probe-rtc` 无需真实身份或平台连接。
+
+修改存储、属性或导出时，构建后可执行以下局部回归。
+
+```sh
+ctest --test-dir build/controller-host --output-on-failure \
+  -R '^controller-(config|storage|fat|maintenance|journal|properties|settings|export)$'
+```
+
+测试使用临时目录、合成 FAT 镜像及模拟设备边界。`controller-settings` 还覆盖自检失败后撤权、无卡启动后插卡、变更失败保留旧策略及日志失败时的重复轮询。
+
+## ARMv7 交叉编译
+
+开发机使用配套的 `gcc-20250305-arm-v01c02-linux-musleabi` 工具链。首次准备时将下方归档路径替换为本机已有的配套文件。若已安装到项目默认位置，可直接从 `source` 开始。
+
+```sh
+python3 scripts/setup-dev-env.py --toolchain-archive /path/to/gcc-20250305-arm-v01c02-linux-musleabi.tar.gz
+source scripts/dev-env.sh
+make build-controller-arm
+make build-media-arm MPP_ROOT=/path/to/SDK/smp/a7_linux/source
 make prepare-inventory
-~~~
+```
 
-build-media 是明确失败的 host stub；build-media-arm 才使用匹配 SDK 的真实后端。prepare-inventory 只为实际 ARM 产物生成 MAIN/版本和组件摘要，不安装、不打包 OTA；已存在输出会拒绝覆盖。构建通过、主机测试和真实板卡验证分别记录。
+使用外部工具链时，可直接设置含末尾连字符的 `CROSS_COMPILE` 绝对前缀。真实媒体构建需要与内核驱动匹配的 MPP SDK、Opus 和 AAC 解码依赖，见[板卡基线](board-baseline.md)和 [SDK 资料](sdk-recovery-index.md)。
 
-## 全时录像部署进展（2026-11-17）
+| 目标 | 产物或用途 |
+| --- | --- |
+| `build-controller-arm` | `build/controller-armv7/` 保存原始构建，`build/armv7/cubee-ipc` 是裁剪后的主控 |
+| `build-media-arm` | `build/media-armv7/` 保存原始构建，`build/armv7/cubee-media` 是真实媒体服务 |
+| `prepare-inventory` | 根据这两个 ARM 产物生成 `build/install-metadata/` 下的安装清单和组件摘要。拒绝覆盖已有记录 |
+| `build-storage-probe`、`build-storage-probe-arm` | 分别生成 `build/host/cubee-storage-probe` 和 `build/armv7/cubee-storage-probe`。工具只读取存储状态 |
 
-MAIN 0.3.0 已实现共享采集消费者、H.264 fMP4 写入、持久时间索引、本地分页/定位、最旧已完成文件循环回收和提交边界恢复，主机竞态、静态检查及 ARM 构建通过；已部署 0.3.0，真实 TF 全时写入、小配额最旧回收、时间定位及完整/分片解码均通过，正常参数持续录像。旧配置不自动开启录像，事件模式/AAC/远程回放没有伪支持。配置、内存/目录预算、故障与平台合同边界见 [实施记录](recording-implementation-20261117.md)。
+以上目标不会执行安装到板、重启、刷机或生成 OTA 包。实际运行 `--connect` 会访问平台并按配置恢复本地属性和设备工作，不能用于单纯检查配置。
+
+## 模拟器和隔离房间测试
+
+`make test-controller-arm` 使用 `build/controller-qemu/` 和对应 SDK 的 musl sysroot。若 `qemu-arm` 已在 PATH 中，可省略 `QEMU_ARM` 参数。SFU 测试另需开发机可执行的 LiveKit Server，以及允许创建用户和网络命名空间的 Linux 环境。
+
+```sh
+source scripts/dev-env.sh
+export QEMU_ARM=/path/to/qemu-arm
+make test-controller-arm
+export LIVEKIT_SERVER=/path/to/livekit-server
+make test-controller-sfu
+make test-controller-arm-sfu
+```
+
+隔离测试单独启动本地 SFU，使用临时房间和测试凭据。服务端互通不能替代生产平台、实机传感器和用户客户端的联合验收。详细步骤见[C 主控复测](c-controller.md)。
