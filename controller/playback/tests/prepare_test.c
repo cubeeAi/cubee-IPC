@@ -111,6 +111,60 @@ static void cubee_queue(unsigned seq,const char *kind,unsigned generation,const 
     received.size=(size_t)n;
 }
 
+// 模拟预热会话先收到查询，再得知观看者已 ACTIVE。
+// 两种入房顺序由测试明确指定，不借用外部服务。
+struct cubee_room {
+    unsigned polls, snapshots;
+    bool restricted, already_active;
+};
+static struct cubee_room warm;
+static atomic_bool finished;
+
+// 回放预热只建立纯数据连接，不能提前暴露媒体。
+int __wrap_cubee_room_open(struct cubee_room **out,const struct cubee_admission *auth,
+                           const struct cubee_frame *first,bool audio)
+{
+    assert(!*out && auth && !first && !audio);
+    *out=&warm;
+    return 0;
+}
+
+// 初始状态和补发都只能定向发送给允许的观看者。
+int __wrap_cubee_room_restrict(struct cubee_room *r,const char *viewer)
+{
+    assert(r==&warm && !strcmp(viewer,scope.viewer));
+    r->restricted=true;
+    return 0;
+}
+
+// 第一轮请求到达时下行尚未同步，第二轮才完成名册更新。
+bool __wrap_cubee_room_active(struct cubee_room *r,const char *viewer)
+{
+    assert(r==&warm && !strcmp(viewer,scope.viewer));
+    return r->already_active || r->polls>=2;
+}
+
+// 发生 ACTIVE 转换时在第三轮取消，确保补发无需等到定时器到期。
+// 若入场前已 ACTIVE，则让有界事件循环运行到第一轮定时补发。
+int __wrap_cubee_room_service(struct cubee_room *r,int wait)
+{
+    assert(r==&warm && r->restricted && wait>0);
+    if (++r->polls==1) cubee_queue(1,"state.get",0,"");
+    if (r->already_active) {
+        if (r->snapshots>=2) atomic_store(&finished,true);
+        else cubee_wait();
+    } else if (r->polls==3) atomic_store(&finished,true);
+    return 0;
+}
+
+// 关闭后不允许继续使用预热房间。
+int __wrap_cubee_room_close(struct cubee_room **r)
+{
+    assert(*r==&warm);
+    *r=NULL;
+    return 0;
+}
+
 // 每次只交付测试实际排入的一条控制。
 // 空队列需显式返回零，不能重复返回上一条指令。
 int __wrap_cubee_room_receive(struct cubee_room *r,struct cubee_user_data *out)
@@ -129,7 +183,6 @@ int __wrap_cubee_room_receive(struct cubee_room *r,struct cubee_user_data *out)
 int __wrap_cubee_room_data(struct cubee_room *r,const char *viewer,const char *topic,
                            const uint8_t *data,size_t size)
 {
-    (void)r;
     // 即便主题匹配，也不能将回执投递给其他观看者。
     // 全量检查同样覆盖状态通知。
     assert(!strcmp(viewer,scope.viewer) && !strcmp(topic,CUBEE_PLAY_TOPIC) && size<=4096);
@@ -137,7 +190,13 @@ int __wrap_cubee_room_data(struct cubee_room *r,const char *viewer,const char *t
     // 只有 ACK 写入历史，状态通知不能挤占断言位置。
     yyjson_doc *doc=yyjson_read((const char *)data,size,0);
     assert(doc);
-    if (yyjson_equals_str(yyjson_obj_get(yyjson_doc_get_root(doc),"type"),"ack")) {
+    // 首次查询 ACK 与能力快照分开计数，不能把上行查询当作下行已就绪。
+    yyjson_val *root=yyjson_doc_get_root(doc);
+    if (r==&warm && yyjson_equals_str(yyjson_obj_get(root,"type"),"playback.state")) {
+        assert(r->restricted && yyjson_is_obj(yyjson_obj_get(yyjson_obj_get(root,"payload"),"capabilities")));
+        ++r->snapshots;
+    }
+    if (yyjson_equals_str(yyjson_obj_get(root,"type"),"ack")) {
         assert(acks<24);
         // 发送缓冲区只借用至调用返回。
         // 保存字节副本才能在原有缓存更新后继续比较。
@@ -171,7 +230,16 @@ int __wrap_cubee_room_tracks(struct cubee_room *r,const struct cubee_frame *f,bo
 
 // 只核对调用次数和媒体代次。收发链路另由双端 SFU 测试验收。
 int __wrap_cubee_room_pause(struct cubee_room *r) { (void)r; return 0; }
-bool __wrap_cubee_room_idr(struct cubee_room *r) { (void)r; return false; }
+// PLI 是一次性事件，不能把同一请求重复消费为多次补发。
+static bool pli;
+static uint64_t last_pts;
+bool __wrap_cubee_room_idr(struct cubee_room *r)
+{
+    (void)r;
+    bool pending=pli;
+    pli=false;
+    return pending;
+}
 const char *__wrap_cubee_room_video_sid(const struct cubee_room *r) { (void)r; return "TR_test"; }
 // 记录实际交付的帧数，和轨道创建次数分别断言。
 // 只接收已改为发送时间线的帧。
@@ -179,6 +247,7 @@ int __wrap_cubee_room_frame(struct cubee_room *r,const struct cubee_frame *f)
 {
     (void)r;
     assert(f->timestamp_us);
+    last_pts=f->timestamp_us;
     ++frames;
     return 0;
 }
@@ -296,5 +365,39 @@ int main(void)
     // 测试直接构造会话，没有调用外层会话退出函数。
     // 按正式退出路径释放回执缓存持有的动态字节。
     for (unsigned i=0;i<62;++i) free(p.cache[i].wire);
+    // 新会话只查询状态。主动补发不得重放 ACK、开卡或发布新轨道。
+    unsigned previous_opens=atomic_load(&opens);
+    struct cubee_admission auth={.session="session"};
+    struct cubee_storage_options storage={0};
+    atomic_bool prepared=ATOMIC_VAR_INIT(false);
+    assert(!cubee_playback_run(&auth,&scope,&storage,"demo",NULL,&prepared,&finished));
+    assert(atomic_load(&prepared) && warm.snapshots==2 && acks==15);
+    assert(atomic_load(&opens)==previous_opens && tracks==2 && frames==1);
+    // 第二种顺序中不会再有 ACTIVE 边沿。仅有上行查询仍需允许补发，
+    // 既不能重建播放窗口，也不能增加原请求的业务回执次数。
+    warm=(struct cubee_room){.already_active=true};
+    atomic_store(&finished,false);
+    // 新会话使用全新的回执缓存。相同编号的查询应由当前会话接收，
+    // 不得因为上一轮已完成而跳过这个观看者的能力通知。
+    atomic_store(&prepared,false);
+    assert(!cubee_playback_run(&auth,&scope,&storage,"demo",NULL,&prepared,&finished));
+    assert(atomic_load(&prepared) && warm.snapshots==2 && acks==16);
+    assert(atomic_load(&opens)==previous_opens && tracks==2 && frames==1);
+    // 首帧刚送达时发生 PLI。不等待真实网络，直接让读者处于首帧借用窗口。
+    // 补发不能推进录像位置或倒退 RTP 时钟，下一帧之前也不能再次发送。
+    int64_t now=cubee_play_time(CLOCK_MONOTONIC);
+    p=(struct cubee_player){.reader=&reader,.first_at=now,.deadline=now+33333,
+        .position=123,.previous_end=123+33333,.pts=33334,.cancel=&cancel};
+    p.frame.frame=(struct cubee_frame){.duration_us=33333,.flags=CUBEE_FRAME_FLAG_KEYFRAME};
+    pli=true;
+    assert(!cubee_play_tick(&p));
+    assert(!pli && !p.first_at && frames==2 && p.position==123 && last_pts>1 && last_pts+33333==p.pts);
+    // 未出现 PLI 时窗口会自行结束，无额外发送，也不因预热延迟而突发读卡。
+    // 将借用起点移到窗口之外，模拟本轮没有收到刷新请求。
+    // 只调整播放器使用的本地截止时间，保留上一轮已经提交的帧数。
+    p.first_at=now-300000;
+    p.deadline=now-300000+33333;
+    assert(!cubee_play_tick(&p));
+    assert(!p.first_at && p.deadline>now && frames==2);
     return 0;
 }

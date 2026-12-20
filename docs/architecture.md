@@ -1,6 +1,6 @@
 # 设备端架构
 
-设备端包含两个 C 程序。`cubee-ipc` 管理平台连接、权限、媒体会话和本地存储，`cubee-media` 独占海思 MPP 采集与编解码。两者通过本机 Unix socket 交换完整帧和控制消息。当前目标为 Hi3516CV610 的 ARMv7 Linux musl。CB-CAM-001 的原监督服务已从应用 B 槽启动 MAIN 0.3.55，实测范围及限制见[C 主控复测](c-controller.md)。
+设备端包含两个 C 程序。`cubee-ipc` 管理平台连接、权限、媒体会话和本地存储，`cubee-media` 独占海思 MPP 采集与编解码。两者通过本机 Unix socket 交换完整帧和控制消息。当前目标为 Hi3516CV610 的 ARMv7 Linux musl。CB-CAM-001 的原监督服务已从应用 B 槽启动 MAIN 0.3.56，实测范围及限制见[C 主控复测](c-controller.md)。
 
 ```text
 Cubee 平台 <── MQTT/TLS ──> cubee-ipc <── WSS / WebRTC ──> LiveKit SFU <──> Web / App

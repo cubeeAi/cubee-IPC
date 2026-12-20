@@ -49,6 +49,10 @@ int cubee_peer_answer(struct cubee_publisher *p, const char *sdp);
 // 候选字符串交给核心同步解析，调用者继续持有它的存储。
 int cubee_peer_candidate(struct cubee_publisher *p, char *candidate);
 
+// 取出一条 SDK 生成的候选 JSON，成功后调用方负责 free。
+// -EAGAIN 表示仍在收集，-ENODATA 表示队列已排空且收集结束。
+int cubee_peer_local(struct cubee_publisher *p, char **out);
+
 // 序号只在可靠数据通道实际接收消息之后递增。
 // 两个调用由同一发布工作者执行，中间不允许插入第二次发送。
 int cubee_peer_sequence(struct cubee_publisher *p, uint32_t *next);

@@ -45,6 +45,8 @@ struct cubee_room {
     // audio 决定需要等待的轨道集合。
     // ready 还要求当前传输处于可用状态。
     bool audio, ready;
+    // 收集结束且本地队列排空后，媒体循环不再访问候选锁。
+    bool local_done;
     // 短期 Token 仅控制入房，active_until 控制已经建立的会话。
     time_t active_until;
     // 这个区域只能由当前房间工作者串行使用。
@@ -274,6 +276,18 @@ static int cubee_event(struct cubee_room *r, int wait)
     int rc = cubee_ping(r);
     if (rc) return rc;
     size_t size = 0;
+    // 首次进入事件循环时 Offer 已发送。后续候选可与 Answer、DTLS 并行，
+    // 就绪后仍继续取出较晚出现的中继候选，直到本轮 ICE 收集结束。
+    // 每轮最多发送四条，给接收信令、心跳和媒体提交保留调度机会。
+    for (unsigned i=0; !r->local_done && i<4; ++i) {
+        rc = cubee_local_trickle(r->pub, r->buf, sizeof(r->buf), &size);
+        if (rc == -EAGAIN) break;
+        if (rc == -ENODATA) {
+            r->local_done = true;
+            break;
+        }
+        if (rc || (rc = cubee_signal_send(r->signal, r->buf, size))) return rc;
+    }
     // 信令读函数只会在没有消费数据时报告空闲。
     // 分片中断则结束整个会话。
     rc = cubee_signal_read(r->signal, r->buf, &size, wait);
@@ -469,7 +483,8 @@ int cubee_room_open(struct cubee_room **out, const struct cubee_admission *a,
             goto fail;
         }
         // 小段等待使握手回调在没有新消息时也能推动就绪判断。
-        rc = cubee_event(r, 100);
+        // 仅在握手阶段缩短等待，尽快转发 SDK 异步交付的首批候选。
+        rc = cubee_event(r, 25);
         if (rc) goto fail;
     }
     // 所有条件满足后一次性交付房间。

@@ -38,6 +38,17 @@ struct cubee_publisher {
     // 订阅连接只响应远端 Offer。
     // 纯数据发布连接仍由设备主动发起协商。
     bool receiver;
+    // 每条发布连接只启动一次 ICE，切档和回放换轨复用同一传输。
+    // 本地候选总数沿用 KVS_ICE_MAX_LOCAL_CANDIDATE_COUNT。
+    // 只有有效候选才分配字符串，回调和取出操作共用 lock。
+    // ice_started 仅由生成 Offer 的线程更新。订阅连接走独立的应答路径。
+    bool ice_started;
+    // local_read 之前的槽位所有权已转移，不能解引用或再次释放。
+    // 队尾不回绕，限制的是整轮候选总数，包含已发往服务端的条目。
+    char *local[100];
+    unsigned local_read, local_count;
+    // 第一条错误保留至连接销毁，即使后续收集结束也不能报告正常排空。
+    int local_error;
     // 连接由本对象持有。
     // 完成资源释放后才允许回收回调的上下文。
     PRtcPeerConnection pc;
@@ -134,13 +145,46 @@ int cubee_peer_data(struct cubee_publisher *p, uint8_t *bytes, size_t size)
     return 0;
 }
 
-// cubee_ice_done 等待完整候选列表；空候选是本轮收集结束信号。
+// 发布端通过 LiveKit Trickle 交付本地候选。订阅端仍把候选放在 Answer 内。
+// SDK 持有内部锁并临时借出 JSON，回调不能等待网络或反调 PeerConnection。
 static void cubee_ice_done(UINT64 arg, PCHAR candidate)
 {
     struct cubee_publisher *p = (void *)(uintptr_t)arg;
-    // 非空字符串由 SDK 临时借出。
-    // 本模式让核心把全部候选写入最终 SDP。
-    if (!candidate) atomic_store(&p->gathered, true);
+    // 核心在同一条收集回调链中先报告有效候选，最后用空指针通知结束。
+    // 订阅者等待这个原子标志，发布者还需排空信令队列。
+    if (!candidate) {
+        atomic_store(&p->gathered, true);
+        return;
+    }
+    if (p->receiver) return;
+    // 与远端候选使用同一长度上限。队列耗尽或复制失败时终止本次协商，
+    // 避免在需要中继的网络中因静默丢失 TURN 候选而一直等到超时。
+    pthread_mutex_lock(&p->lock);
+    if (!p->local_error) {
+        if (p->local_count == sizeof(p->local)/sizeof(p->local[0])) p->local_error = -ENOSPC;
+        else if (strnlen(candidate, 2049) > 2048) p->local_error = -EMSGSIZE;
+        else {
+            char *copy = strdup(candidate);
+            if (copy) p->local[p->local_count++] = copy;
+            else p->local_error = -ENOMEM;
+        }
+    }
+    pthread_mutex_unlock(&p->lock);
+}
+
+// 只有信令工作者可以取候选，锁外编码并释放取走的字符串。
+// 先检查积压条目，再识别 SDK 的结束通知，不能丢掉最后一批候选。
+int cubee_peer_local(struct cubee_publisher *p, char **out)
+{
+    if (!p || p->receiver || !out || *out) return -EINVAL;
+    pthread_mutex_lock(&p->lock);
+    int rc = p->local_error;
+    if (!rc) {
+        if (p->local_read < p->local_count) *out = p->local[p->local_read++];
+        else rc = atomic_load(&p->gathered) ? -ENODATA : -EAGAIN;
+    }
+    pthread_mutex_unlock(&p->lock);
+    return rc;
 }
 
 // cubee_state 仅让已完成握手的连接接纳帧，失去连接后需要新的恢复点。
@@ -186,10 +230,13 @@ int cubee_publisher_close(struct cubee_publisher **pub)
         if (freePeerConnection(&p->pc) != STATUS_SUCCESS) return -EIO;
     }
     // SDK 已退出网络线程，残余帧不再可能被新回调引用。
+    // 因此无需再持有队列锁。提前关闭时也必须处理从未出队的本地候选。
     // 已交付的槽位会清空指针。
     // 关闭时只有未交付的数据仍然占用内存。
     for (unsigned i=0;i<32;++i) free(p->input[i].payload);
     for (unsigned i=0;i<4;++i) free(p->voice[i].payload);
+    // 会话可能在候选收集过程中取消。已取走的字符串归信令线程释放。
+    for (unsigned i=p->local_read; i<p->local_count; ++i) free(p->local[i]);
     pthread_mutex_destroy(&p->lock);
     free(p);
     *pub = NULL;
@@ -446,7 +493,7 @@ int cubee_peer_open(struct cubee_publisher **out, uint8_t kind, uint16_t width,
         return -ENOMEM;
     }
     cfg->iceTransportPolicy = ICE_TRANSPORT_POLICY_ALL;
-    // 核心默认收集窗口为十秒，必须在外层三秒截止前交付结束通知。
+    // 保持原两秒候选收集窗口。发布端可提前协商，订阅端仍受三秒外层截止限制。
     cfg->kvsRtcConfiguration.iceLocalCandidateGatheringTimeout = 2 * HUNDREDS_OF_NANOS_IN_A_SECOND;
     // RTP 的分片由核心按 MTU 处理。
     // 上层始终提交完整 AU。
@@ -552,7 +599,7 @@ int cubee_peer_track(const struct cubee_publisher *p, bool audio, uint16_t *widt
     return 0;
 }
 
-// cubee_peer_offer 等待候选收集的总预算为三秒。仅信令工作者可调用此同步接口。
+// cubee_peer_offer 先生成首轮 Offer，再启动本地收集，避免同一候选同时进入两种消息。
 // 离线探测跳过 setLocalDescription，避免主动收集或发送网络候选。
 int cubee_peer_offer(struct cubee_publisher *p, bool gather, cubee_sdp_writer writer,
                      uint8_t *buf, size_t capacity, size_t *written)
@@ -564,32 +611,15 @@ int cubee_peer_offer(struct cubee_publisher *p, bool gather, cubee_sdp_writer wr
     RtcSessionDescriptionInit *desc = calloc(1, sizeof(*desc));
     if (!desc) return -ENOMEM;
     int rc = -EIO;
-    // 离线探测既不监听候选也不等待网络。
-    // 生成结果无法开启真实的 Answer 流程。
-    if (gather) {
-        if (setLocalDescription(p->pc, desc) != STATUS_SUCCESS) { rc=-EIO; goto finish; }
-        // 收集结束由网络回调通知。
-        // 使用单调时钟限制异常回调缺失引起的等待。
-        struct timespec end, now;
-        if (clock_gettime(CLOCK_MONOTONIC, &end)) goto finish;
-        end.tv_sec += 3;
-        while (!atomic_load(&p->gathered)) {
-            // 到达秒边界时还需比较纳秒部分。
-            // 不能将整个最后一秒提前判为超时。
-            if (clock_gettime(CLOCK_MONOTONIC, &now)) goto finish;
-            if (now.tv_sec > end.tv_sec || (now.tv_sec == end.tv_sec && now.tv_nsec >= end.tv_nsec)) {
-                rc = -ETIMEDOUT;
-                goto finish;
-            }
-            // 短暂休眠让出处理器给 ICE 线程。
-            // 信号中断交给下一轮重新检查。
-            const struct timespec delay = {.tv_nsec = 10000000};
-            if (nanosleep(&delay, NULL) && errno != EINTR) goto finish;
-        }
+    // 首轮不等待 STUN 或 TURN，后续重协商由核心沿用已有连接。
+    // 只在真实发布且 Offer 成功生成后启动收集，离线探测不占网络资源。
+    if (createOffer(p->pc, desc) != STATUS_SUCCESS) goto finish;
+    // setLocalDescription 可能使 SDK 立即回调。此时信令线程还未写出 Offer，
+    // 只有稍后进入房间事件循环才可以消费这些候选。
+    if (gather && !p->ice_started) {
+        if (setLocalDescription(p->pc, desc) != STATUS_SUCCESS) goto finish;
+        p->ice_started = true;
     }
-    // 收集完成后生成包含候选的描述。
-    // 无需逐条向 WebSocket 发送本地候选。
-    if (createOffer(p->pc, desc) != STATUS_SUCCESS) { rc=-EIO; goto finish; }
     rc=cubee_offer_order(&p->layout,desc->sdp);
     if (rc) goto finish;
     // 只替换本地音视频轨道的 msid 与 label 两字节字段。

@@ -27,6 +27,9 @@ int cubee_track_named(struct cubee_publisher *,bool audio,bool playback,uint8_t 
 int cubee_track_request(struct cubee_publisher *pub, bool audio, uint8_t *buf,
                         size_t capacity, size_t *written);
 
+// 只编码发布连接的待发候选，未就绪与收集完成分别返回 -EAGAIN、-ENODATA。
+int cubee_local_trickle(struct cubee_publisher *pub, uint8_t *buf, size_t capacity, size_t *written);
+
 // cubee_offer 生成发布端的 SignalRequest.offer。gather=false 仅作离线诊断。
 // 真实协商使用有界 ICE 收集，不添加隐式 STUN 或 TURN。
 int cubee_offer(struct cubee_publisher *pub, bool gather, uint8_t *buf,

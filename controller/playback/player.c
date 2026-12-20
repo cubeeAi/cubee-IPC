@@ -27,6 +27,7 @@ int cubee_release_reader(struct cubee_player *p)
     p->frame=(struct cubee_playback_frame){0};
     // 旧的间隙判断只能在同一窗口内使用。
     // 重新定位后不得拿上次位置判定为丢帧。
+    p->first_at=0;
     p->previous_end=0;
     p->need_key=false;
     return rc;
@@ -93,6 +94,27 @@ int cubee_play_tick(struct cubee_player *p)
     if (p->job || p->pending.action) return cubee_prepare_next(p);
     if (!p->reader) return 0;
     int64_t now=cubee_play_time(CLOCK_MONOTONIC);
+    // SFU 转发首帧时浏览器可能尚未订阅。实板首次 PLI 约在提交后 200 ms 到达。
+    // 最多保留 250 ms 的读者借用期，不复制整帧，也不阻塞控制消息和撤销。
+    if (p->first_at>0) {
+        int64_t elapsed=now-p->first_at;
+        bool resend=cubee_room_idr(p->room);
+        if (!resend && elapsed<250000) return 0;
+        p->first_at=0;
+        // 读取游标仍在首帧，未向对端发送后继图像。重复恢复点不破坏参考链。
+        // 下一帧和首批音频同步后移，避免重复解码 AAC 或追赶旧发送期限。
+        struct cubee_frame first=p->frame.frame;
+        int64_t shift=now+first.duration_us-p->deadline;
+        if (resend && shift<(int64_t)first.duration_us) shift=first.duration_us;
+        if (shift>0) {
+            p->deadline+=shift;
+            p->pts+=shift;
+        }
+        if (resend) {
+            first.timestamp_us=p->pts-first.duration_us;
+            if (cubee_room_frame(p->room,&first)) return cubee_end(p,NULL,"INTERNAL_ERROR");
+        }
+    }
     // 及时处理视频间隙中到期的音频。
     // 静音模式的音频队列始终为空。
     if (cubee_play_opus(p,now)) return cubee_end(p,NULL,"INTERNAL_ERROR");
@@ -169,16 +191,21 @@ int cubee_playback_run(const struct cubee_admission *auth,const struct cubee_pla
     }
     fprintf(stderr,"playback viewer ready=%d result=%d\n",cubee_room_present(p->room,scope->viewer),rc);
     // JOINED 只表示对端登记过身份，浏览器可能尚未完成首次 ICE。
-    // 不阻塞已经可以工作的旧服务端，最多等待一秒 ACTIVE。
+    // 只有平台已指定首片时才短暂等待 ACTIVE，防止过早发布真实媒体。
+    // 预热会话先限制订阅者，再处理查询，不让首个控制请求卡在等待循环里。
     int64_t start=cubee_play_time(CLOCK_MONOTONIC);
-    while (!rc && !atomic_load(cancel) && !cubee_room_active(p->room,scope->viewer) &&
+    while (!rc && !atomic_load(cancel) && *scope->id && !cubee_room_active(p->room,scope->viewer) &&
            cubee_play_time(CLOCK_MONOTONIC)-start<1000000)
         rc=cubee_room_service(p->room,25);
-    fprintf(stderr,"playback viewer active=%d result=%d\n",cubee_room_active(p->room,scope->viewer),rc);
+    bool active=cubee_room_active(p->room,scope->viewer);
+    fprintf(stderr,"playback viewer active=%d result=%d\n",active,rc);
     if (!rc && !atomic_load(cancel)) rc=cubee_room_restrict(p->room,scope->viewer);
     p->heartbeat=cubee_play_time(CLOCK_MONOTONIC);
     // SCTP 可靠交付只覆盖设备至 SFU 这一段。
-    // 新入房的一端尚未订阅成功时，由设备在首次有效请求前补发有限次能力快照。
+    // 浏览器上行能发 state.get 时，房间名册和下行数据可能尚未同步。
+    // 即使设备已经看见 ACTIVE，观看端也可能尚未收到发布者的身份更新。
+    // 对预热空窗口保留补发机会，首次选片后立即停止这项补偿。
+    bool prewarm=!*scope->id;
     int64_t retry_at=p->heartbeat+500000;
     unsigned retries=0;
     if (!rc && !atomic_load(cancel)) {
@@ -201,10 +228,15 @@ int cubee_playback_run(const struct cubee_admission *auth,const struct cubee_pla
         if (!rc) rc=cubee_play_control(p);
         if (!rc && !atomic_load(cancel)) rc=cubee_play_tick(p);
         // 只补发当前事实，不重复准备或定位动作，避免多次打开同一录像。
-        if (!rc && !atomic_load(cancel) && !p->watermark && retries<4 &&
-            cubee_play_time(CLOCK_MONOTONIC)>=retry_at) {
-            rc=cubee_play_emit(p,"playback.state",NULL,NULL,true,NULL);
-            retry_at=cubee_play_time(CLOCK_MONOTONIC)+(1000000LL<<retries++);
+        if (!rc && !atomic_load(cancel) && retries<4 && (!p->watermark || (prewarm && !p->generation))) {
+            // 名册转为 ACTIVE 时优先补发，不额外增加次数。
+            // 没有 ACTIVE 更新的服务端仍沿用原有退避与总预算。
+            bool became_active=!active && cubee_room_active(p->room,scope->viewer);
+            if (became_active || cubee_play_time(CLOCK_MONOTONIC)>=retry_at) {
+                if (became_active) active=true;
+                rc=cubee_play_emit(p,"playback.state",NULL,NULL,true,NULL);
+                retry_at=cubee_play_time(CLOCK_MONOTONIC)+(1000000LL<<retries++);
+            }
         }
     }
     fprintf(stderr,"playback exit result=%d phase=%s cancelled=%d\n",rc,p->phase,(int)atomic_load(cancel));

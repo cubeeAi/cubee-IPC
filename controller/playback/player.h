@@ -92,6 +92,9 @@ struct cubee_player {
     // 完成首个索引检查后才允许声明文件中是否存在音频。
     // 丢帧后必须等待能独立解码的关键帧。
     bool known,need_key;
+    // 首片建轨后读者仍持有恢复帧，首次读下一帧前可响应一次订阅端 PLI。
+    // 使用单调微秒，零表示窗口已关闭。
+    int64_t first_at;
     // 62 份回复按每份 4096+128 字节计，总预算不超过 256 KiB。
     struct cubee_saved cache[62];
     struct cubee_user_data input;

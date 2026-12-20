@@ -172,9 +172,9 @@ static void cubee_negotiate(struct cubee_publisher *pub, PRtcPeerConnection pc)
     pb_istream_t in = pb_istream_from_buffer(buf, size);
     assert(pb_decode(&in, LIVEKIT_PB_SIGNAL_REQUEST_FIELDS, &req));
     assert(req.which_message == LIVEKIT_PB_SIGNAL_REQUEST_OFFER_TAG);
-    // 缺少实际网络候选会使两端无法互连。
-    // 提前检查可以区分收集失败和握手失败。
-    assert(req.message.offer.sdp && strstr(req.message.offer.sdp, "a=candidate:"));
+    // 首轮 Offer 在本地收集开始前生成。后续通过独立的 Trickle 消息连接两端。
+    // 离线能力探测和真实回环都不能借用上一连接的候选。
+    assert(req.message.offer.sdp && !strstr(req.message.offer.sdp, "a=candidate:"));
     size_t n = strlen(req.message.offer.sdp);
     assert(n < sizeof(s->sdp));
     // 复制时包含末尾 NUL。
@@ -189,8 +189,34 @@ static void cubee_negotiate(struct cubee_publisher *pub, PRtcPeerConnection pc)
     memset(s, 0, sizeof(*s));
     assert(setLocalDescription(pc, s) == STATUS_SUCCESS);
     cubee_wait(ICE);
-    // 等待收集完成后生成带候选的响应。
-    // 此测试不注入独立的 trickle 消息。
+    // 在接收端实际应用发布者的 Trickle 请求，包括晚于首条消息到达的候选。
+    // 只等待本地接口，不访问外部 STUN 服务。
+    unsigned count = 0;
+    const struct timespec pause = {.tv_nsec=10000000};
+    for (unsigned i=0; i<400; ++i) {
+        int next = cubee_local_trickle(pub, buf, 32768, &size);
+        if (next == -ENODATA) break;
+        if (next == -EAGAIN) {
+            assert(!nanosleep(&pause, NULL));
+            continue;
+        }
+        assert(!next && size);
+        livekit_pb_signal_request_t msg = {0};
+        pb_istream_t stream = pb_istream_from_buffer(buf, size);
+        assert(pb_decode(&stream, LIVEKIT_PB_SIGNAL_REQUEST_FIELDS, &msg));
+        assert(msg.which_message == LIVEKIT_PB_SIGNAL_REQUEST_TRICKLE_TAG);
+        assert(msg.message.trickle.target == LIVEKIT_PB_SIGNAL_TARGET_PUBLISHER);
+        // 用真实 SDK 检查 JSON、字段长度与实际地址的兼容性。
+        char *json = msg.message.trickle.candidate_init;
+        RtcIceCandidateInit ice = {0};
+        assert(json && deserializeRtcIceCandidateInit(json, (UINT32)strlen(json), &ice) == STATUS_SUCCESS);
+        assert(addIceCandidate(pc, ice.candidate) == STATUS_SUCCESS);
+        pb_release(LIVEKIT_PB_SIGNAL_REQUEST_FIELDS, &msg);
+        ++count;
+    }
+    // 收集结束后不能重复编码最后一条，旧缓冲的长度也要归零。
+    assert(count && cubee_local_trickle(pub, buf, 32768, &size) == -ENODATA && !size);
+    // 接收端维持原来的完整 Answer 路径，独立验证两种候选交付方式。
     assert(createAnswer(pc, s) == STATUS_SUCCESS);
     livekit_pb_signal_response_t res = {0};
     res.which_message = LIVEKIT_PB_SIGNAL_RESPONSE_ANSWER_TAG;

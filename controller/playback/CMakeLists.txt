@@ -10,7 +10,10 @@ if(BUILD_TESTING)
     cubee_test(cubee-playback-test tests/prepare_test.c cubee_playback cubee_recording cubee_capture cubee_fields)
     # 只在测试可执行文件的链接阶段替换阻塞边界，库的对外接口保持不变。
     # 控制器和序列化模块依旧直接使用正式符号。
+    # 房间开启、名册更新和关闭由同一个测试会话驱动。
+    # 首次入房与后续选片共享控制循环，避免依赖外部 SFU 的消息到达顺序。
     foreach(boundary IN ITEMS recording_open_playback recording_next recording_close_playback
+            room_open room_close room_service room_restrict room_active
             room_receive room_data room_present room_tracks room_pause room_idr room_video_sid room_frame)
         target_link_options(cubee-playback-test PRIVATE "-Wl,--wrap=cubee_${boundary}")
     endforeach()

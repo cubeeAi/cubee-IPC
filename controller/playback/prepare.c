@@ -166,6 +166,10 @@ static int cubee_ready(struct cubee_player *p,const char *code)
             else {
                 p->phase="playing";
                 code=cubee_write_frame(p);
+                // 仅首个播放窗口等待新订阅者，不给拖动或恢复播放增加延迟。
+                // 状态与终态回执仍在首帧提交后立即返回。
+                if (!code && p->generation==1 && p->frame.frame.flags==CUBEE_FRAME_FLAG_KEYFRAME)
+                    p->first_at=cubee_play_time(CLOCK_MONOTONIC);
             }
         }
     } else if (!code) p->phase="paused";
