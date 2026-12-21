@@ -4,11 +4,14 @@
 #define CUBEE_DEVICE_CONTROL_H
 #include <stddef.h>
 #include "cubee_media.h"
+#include "cubee_zones.h"
 
 // 控制操作只用于本地 IPC，不扩展平台 MQTT 消息。
 enum { CUBEE_DEVICE_CLOCK = 1, CUBEE_DEVICE_SNAPSHOT = 2, CUBEE_DEVICE_NIGHT = 3,
        CUBEE_DEVICE_DETECT = 4, CUBEE_DEVICE_DETECT_STOP = 5, CUBEE_DEVICE_OSD = 6 };
-// 请求体最多 32 字节，响应固定上限覆盖一个小尺寸 JPEG。
+// 操作 1～6 保持 32 字节，操作 7 的区域载荷有独立上限。
+// 继承的 Unix 数据包套接字在打开硬件前只接收一条 CCP1 区域快照。
+int cubee_device_initial_zones(int fd, struct cubee_zones *out);
 enum { CUBEE_DEVICE_INPUT_MAX = 32, CUBEE_DEVICE_OUTPUT_MAX = 512 * 1024 };
 // cubee_device_service 是不透明所有者，调用者不能复制其线程和描述符。
 // 原始 backend 由调用者拥有，借用时间必须覆盖 open 到 close 完成。

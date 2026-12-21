@@ -236,6 +236,24 @@ static int cubee_stop_child(struct cubee_capture *c)
     return rc;
 }
 
+// 在 fork 前将唯一一份 CCP1 快照放入有边界的 Unix 数据包套接字。
+// 不占用可见文件名，也不经 argv 暴露坐标。实际确认依赖后端成功启动并交付 IDR。
+// 新旧两端任意一侧不支持协议时均不能退回无遮挡启动。
+static int cubee_zone_socket(const struct cubee_zones *z)
+{
+    uint8_t packet[12+CUBEE_ZONE_LIMIT] = {'C','C','P','1',CUBEE_ZONE_OP};
+    size_t n = cubee_zones_encode(z,packet+12);
+    if (!n) return -EINVAL;
+    cubee_put32(packet+8,(uint32_t)n);
+    int pair[2];
+    if (socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair)) return -errno;
+    ssize_t sent = send(pair[0],packet,12+n,MSG_DONTWAIT|MSG_NOSIGNAL);
+    int rc = sent<0 ? -errno : (size_t)sent!=12+n ? -EIO : 0;
+    if (close(pair[0]) && !rc) rc = -errno;
+    if (rc) { close(pair[1]); return rc; }
+    return pair[1];
+}
+
 // 子进程不继承平台密钥环境。父线程在 fork 后立即核对进程身份，
 // 避免父进程刚好在设置 PDEATHSIG 前退出留下孤立媒体服务。
 // 本函数只在第一份租约进入时运行。
@@ -248,12 +266,21 @@ static int cubee_connect_child(struct cubee_capture *c)
     // 按板端二进制约定传入板型配置和主套接字。
     // 避免通过 shell 重新解释路径。
     // 子进程没有向平台申请凭据的职责。
-    char *args[]={(char *)c->cfg.executable,(char *)c->cfg.board_config,(char *)c->cfg.socket_path,NULL};
+    // 老配置没有区域时无需额外描述符，保留原诊断程序和媒体服务的三参数入口。
+    bool configured = c->zones.privacy.present || c->zones.detection.present;
+    int zones = configured ? cubee_zone_socket(&c->zones) : -1;
+    if (configured && zones<0) return zones;
+    char *args[]={(char *)c->cfg.executable,(char *)c->cfg.board_config,(char *)c->cfg.socket_path,
+                  configured ? "--zones" : NULL,NULL};
     char *env[]={"PATH=/sbin:/bin:/usr/sbin:/usr/bin","LANG=C",NULL};
     // 保存原始父进程号。
     // 设置死亡信号后再次检查，覆盖两个系统调用之间的竞争窗口。
     pid_t parent=getpid(), child=fork();
-    if (child<0) return -errno;
+    if (child<0) {
+        int failed = -errno;
+        if (zones>=0) close(zones);
+        return failed;
+    }
     if (!child) {
         // 采集服务独立成组。
         // 把诊断输出转到标准错误，控制命令的标准输出保持可解析。
@@ -261,10 +288,13 @@ static int cubee_connect_child(struct cubee_capture *c)
             dup2(STDERR_FILENO,STDOUT_FILENO)<0) _exit(126);
         // 子进程只调用启动所需的系统接口。
         // 禁止执行父进程的退出处理器或刷新继承的流。
+        // 输入端点仅交给本次 exec，原始描述符仍带 CLOEXEC。
+        if (zones>=0 && dup2(zones,STDIN_FILENO)<0) _exit(126);
         execve(args[0],args,env);
         _exit(127);
     }
     c->pid=child;
+    if (zones>=0 && close(zones)) return -errno;
     // 连接重试和等待首帧共用一个启动预算。
     // 服务监听成功不会重新计时。
     struct timespec end=cubee_after_ms(12000);

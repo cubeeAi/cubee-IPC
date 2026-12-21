@@ -124,7 +124,13 @@ int cubee_dispatch_poll(struct cubee_runtime *r)
     int rc = cubee_view_poll(&r->view,r->journal);
     if (!rc) rc = cubee_export_poll(&r->transfer,r->journal);
     // 设置完成后让下轮遥测立即比较新状态。
-    if (!rc) rc = cubee_settings_poll(r->settings,r->view && !cubee_view_playback(r->view));
+    // 只在观看工作者确认已撤下旧轨道并交还相机后推进隐私事务。
+    // 即使写入失败也等待控制线程完成回滚，致命错误直接收回会话。
+    if (!rc) {
+        bool hold = cubee_settings_privacy_changing(r->settings);
+        bool active = cubee_view_hold(r->view,hold);
+        rc = cubee_settings_poll(r->settings,active);
+    }
     if (busy && !cubee_settings_busy(r->settings)) r->sample = 0;
     if (rc) {
         r->fatal = true;

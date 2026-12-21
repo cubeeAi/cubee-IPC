@@ -15,6 +15,10 @@ struct cubee_live;
 int cubee_live_start(struct cubee_live **out, const struct cubee_admission *auth,
                      const struct cubee_view_options *o,uint8_t kind,const char *session);
 
+// 隐私事务只保留原授权的信令连接，恢复时重新确认轨道和关键帧。
+int cubee_live_pause(struct cubee_live *);
+int cubee_live_resume(struct cubee_live *);
+
 // cubee_live_step 每轮推进信令和至多一帧视频。无帧可用时正常返回。
 // published 只在本轮成功提交视频时为真。负值表示本次观看必须结束。
 int cubee_live_step(struct cubee_live *live, bool *published);

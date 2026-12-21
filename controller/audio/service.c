@@ -330,6 +330,20 @@ int cubee_voice_service(struct cubee_voice *v,struct cubee_quality_state *q,
     return cubee_voice_state(v);
 }
 
+// 视频隐私代际切换会释放实际媒体进程，旧音频许可不可隐式重放。
+// 保留请求去重表，明确结束尚未获得首包确认的操作，并通知当前用户。
+int cubee_voice_pause(struct cubee_voice *v)
+{
+    if (!v || (!v->talk && !v->listen && !v->talk_pending && !v->mic_pending)) return 0;
+    struct cubee_voice_request stop={0};
+    const char *a=cubee_listen(v,&stop);
+    const char *b=cubee_talk(v,&stop);
+    if (strcmp(a,"COMPLETED") || strcmp(b,"COMPLETED")) return -EIO;
+    int rc=cubee_finish_pending(v,false,"MEDIA_ERROR");
+    if (!rc) rc=cubee_finish_pending(v,true,"MEDIA_ERROR");
+    return rc ? rc : cubee_voice_state(v);
+}
+
 // 能力来自 .audio 查询，不允许由观看请求自行声明。
 // 构造时只借用当前相机和房间。
 // 请求表、轨道历史和授权标记不会跨会话共享。

@@ -25,7 +25,7 @@ int main(void)
     // 空本地配置模拟没有用户设置的首次启动。
     // 默认时区和画面显示方式应来自本机定义。
     struct cubee_config cfg = {0};
-    struct cubee_properties p, loaded;
+    struct cubee_properties p, loaded; // 两个实例不共享解码后的列表。
     assert(!cubee_properties_load("state",&cfg,&p));
     assert(!strcmp(p.osd,"timeLogo") && !strcmp(p.zone,"Asia/Shanghai"));
     // 真实时区文件仅写入测试目录。路径穿越不能作为 IANA 标识。
@@ -40,16 +40,56 @@ int main(void)
     assert(!cubee_apply(&p,"{\"identifier\":\"osdMode\",\"value\":\"off\"}"));
     assert(!cubee_apply(&p,"{\"identifier\":\"timeFormat\",\"value\":\"12h\"}"));
     assert(!cubee_apply(&p,"{\"identifier\":\"detectionSettings\",\"value\":[]}"));
+    // 同时保留两份选区。框边界属于隐私，侦测三角形边界仍可命中。
+    assert(!cubee_apply(&p,"{\"identifier\":\"privacyZones\",\"value\":[{\"channel\":0,"
+        "\"enabled\":true,\"regions\":[{\"x1\":1,\"y1\":2,\"x2\":100,\"y2\":100}]}]}"));
+    assert(!cubee_apply(&p,"{\"identifier\":\"detectionZones\",\"value\":[{\"channel\":0,"
+        "\"enabled\":true,\"regions\":[{\"points\":[{\"x\":0,\"y\":0},{\"x\":10000,\"y\":0},"
+        "{\"x\":0,\"y\":10000}]}]}]}"));
+    assert(!cubee_zone_contains(&p.options.zones,100,100)); // 两个区域重叠，矩形右下角仍不可触发。
+    assert(cubee_zone_contains(&p.options.zones,5000,5000)); // 三角形斜边允许命中。
+    assert(!cubee_zone_contains(&p.options.zones,5001,5000)); // 沿横轴越界一个单位。
+    // 任一无效字段、退化或自交均不能部分覆盖现行策略。
+    assert(cubee_apply(&p,"{\"identifier\":\"privacyZones\",\"value\":[{\"channel\":0,"
+        "\"enabled\":true,\"regions\":[]}]}")==-EINVAL);
+    assert(cubee_apply(&p,"{\"identifier\":\"privacyZones\",\"value\":[{\"channel\":0,"
+        "\"enabled\":false,\"regions\":[{\"x1\":1.5,\"y1\":0,\"x2\":999,\"y2\":100}]}]}")==-EINVAL);
+    assert(cubee_apply(&p,"{\"identifier\":\"privacyZones\",\"value\":[{\"channel\":0,"
+        "\"enabled\":true,\"regions\":[{\"x1\":1,\"y1\":0,\"x2\":1,\"y2\":100}]}]}")==-EINVAL);
+    assert(cubee_apply(&p,"{\"identifier\":\"detectionZones\",\"value\":[{\"channel\":0,"
+        "\"enabled\":true,\"regions\":[{\"points\":[{\"x\":0,\"y\":0},{\"x\":30,\"y\":20},"
+        "{\"x\":0,\"y\":20},{\"x\":20,\"y\":0}]}]}]}")==-EINVAL);
+    // 空通道数组是清除操作，未知通道与重复通道均不能等价于清除。
+    assert(cubee_apply(&p,"{\"identifier\":\"privacyZones\",\"value\":[{\"channel\":1,"
+        "\"enabled\":false,\"regions\":[]}]}")==-ENOTSUP);
+    assert(cubee_apply(&p,"{\"identifier\":\"privacyZones\",\"value\":[{\"channel\":0,"
+        "\"enabled\":false,\"regions\":[]},{\"channel\":0,\"enabled\":false,\"regions\":[]}]}")==-EINVAL);
+    // 前面被拒绝的所有写入都不能改变已确认状态。
+    assert(p.options.privacy_epoch==1 && p.options.zones.privacy.enabled && p.options.zones.detection.enabled);
     // 写入和重新载入使用不同实例，防止旧内存残留掩盖缺字段。
     // 未下发录像策略的设备不应在重启时自动获得一份策略。
     assert(!cubee_properties_save("state",&p));
     assert(!cubee_properties_load("state",&cfg,&loaded));
+    // 代际只在本地持久化，不随物模型上报给平台。
+    assert(loaded.options.privacy_epoch==1 && !cubee_zone_contains(&loaded.options.zones,1,2));
     assert(!strcmp(loaded.osd,"off") && !strcmp(loaded.format,"12h") && !loaded.options.policy.present);
     // 明确的空检测数组不能被默认人员规则覆盖。
     char *a = cubee_properties_json(&p,true), *b = cubee_properties_json(&loaded,true);
     // 对外上报的字段也必须在重启前后一致。
     // 这样可以检查本地字段转换是否改变远程可见的值。
-    assert(a && b && !strcmp(a,b));
+    assert(a && b && !strcmp(a,b) && !strstr(a,"privacyEpoch"));
+    // 清空隐私后恢复原有侦测范围，同时使前一代封面失效。
+    assert(!cubee_apply(&loaded,"{\"identifier\":\"privacyZones\",\"value\":[]}"));
+    assert(loaded.options.privacy_epoch==2 && cubee_zone_contains(&loaded.options.zones,1,2));
+    // 损坏的本地快照必须拒绝。只改字段名，保留其他有效字段和文件长度。
+    char *local = cubee_properties_json(&p,false); // 使用当前版本实际写盘格式。
+    assert(local && strstr(local,"privacyZones"));
+    *strstr(local,"privacyZones") = 'X';
+    FILE *file = fopen("state","wb");
+    assert(file && fwrite(local,1,strlen(local),file)==strlen(local) && !fclose(file));
+    free(local);
+    // 失败时不允许上层打开媒体服务。
+    assert(cubee_properties_load("state",&cfg,&loaded)==-EINVAL);
     free(a);
     free(b);
     assert(!unlink("zone") && !unlink("state"));

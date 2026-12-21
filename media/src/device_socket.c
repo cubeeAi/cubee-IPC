@@ -47,6 +47,20 @@
 #include <time.h>
 #include <unistd.h>
 
+// 启动快照通过独立 Unix socketpair 传递，父进程先写后 fork，永不等待外部连接。
+// 精确核对数据包总长，拒绝短包、保留位和额外字节。解析失败时不打开摄像头。
+// 后续更新走 .control，禁止在旧媒体进程上直接替换已经生效的隐私遮挡。
+int cubee_device_initial_zones(int fd, struct cubee_zones *out)
+{
+    unsigned char packet[12+CUBEE_ZONE_LIMIT+1];
+    ssize_t n = recv(fd,packet,sizeof(packet),MSG_DONTWAIT);
+    if (n < 0) return -errno;
+    if (n < 12 || memcmp(packet,"CCP1",4) || packet[4] != CUBEE_ZONE_OP ||
+        packet[5] || packet[6] || packet[7] || packet[10] || packet[11] ||
+        n-12 != packet[8]+256*packet[9]) return -EPROTO;
+    return cubee_zones_decode(out,packet+12,(size_t)n-12);
+}
+
 // 服务只拥有自己 bind 的路径，绝不删除别的实例留下的对象。
 struct cubee_device_service {
     // listener 仅由服务对象持有，close 在工作者 join 之后执行。
@@ -140,7 +154,7 @@ static int cubee_device_io(int fd, unsigned char *p, size_t n, int writing, int6
 // 请求验证早于任何 SDK 操作；只接受已发布版本、操作和长度。
 static void cubee_device_request(struct cubee_device_service *s, int fd)
 {
-    unsigned char header[12], input[CUBEE_DEVICE_INPUT_MAX], reply[8];
+    unsigned char header[12], input[CUBEE_ZONE_LIMIT], reply[8];
     // 收取头和体共用一秒预算，半包客户端不能分阶段延长占用。
     // SDK 执行和响应发送另设有界阶段，不把网络等待加入硬件借用期。
     int64_t input_start = cubee_device_ms();
@@ -162,11 +176,11 @@ static void cubee_device_request(struct cubee_device_service *s, int fd)
     // 操作是否合法与具体载荷是否正确分层检查，服务层不解析字体或日期。
     // 无效版本、保留位或长度立即关闭本连接，不尝试重新同步任意字节流。
     uint32_t n = cubee_device_u32(header + 8);
-    if (memcmp(header, "CCP1", 4) || header[4] < 1 || header[4] > CUBEE_DEVICE_OSD || header[5] || header[6] ||
-        header[7] || n > sizeof(input)) {
+    if (memcmp(header, "CCP1", 4) || header[4] < 1 || header[4] > CUBEE_ZONE_OP || header[5] || header[6] ||
+        header[7] || n > (header[4] == CUBEE_ZONE_OP ? sizeof(input) : CUBEE_DEVICE_INPUT_MAX)) {
         return;
     }
-    // 模式字节计入三十二字节总长，零长度旧命令仍可交给兼容后端处理。
+    // 只有区域命令放宽载荷。零长度旧命令仍可交给兼容后端处理。
     // 只有完整请求体收齐后才允许操作硬件，半包不能产生局部 Region 更新。
     // 这里继续使用头部阶段的绝对期限，不给每个字符重新增加一秒。
     if (n && cubee_device_io(fd, input, n, 0, input_until)) {

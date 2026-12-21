@@ -830,8 +830,9 @@ int cubee_room_pause(struct cubee_room *r)
     return rc;
 }
 
-// 回放准备阶段只连接数据，拿到实际文件的首个恢复帧后再向 SFU 增加发布轨道。
-int cubee_room_tracks(struct cubee_room *r,const struct cubee_frame *first,bool audio)
+// 回放与隐私切换共享重新协商逻辑，选用各自的固定来源名。
+// 只有实际收到新发布回执后才允许提交第一帧。
+static int cubee_room_republish(struct cubee_room *r,const struct cubee_frame *first,bool audio,bool playback)
 {
     if (!r || !r->ready || !first) return -EINVAL;
     // 发布轨道不能与上一代重叠。
@@ -846,7 +847,7 @@ int cubee_room_tracks(struct cubee_room *r,const struct cubee_frame *first,bool 
     for (unsigned i=0;i<(audio ? 2u : 1u);++i) {
         // 轨道申请先于第二轮 Offer。
         // SID 由服务端分配，不能从文件标识推断。
-        rc=cubee_track_named(r->pub,i==1,true,r->buf,sizeof(r->buf),&n);
+        rc=cubee_track_named(r->pub,i==1,playback,r->buf,sizeof(r->buf),&n);
         if (rc || (rc=cubee_signal_send(r->signal,r->buf,n))) return rc;
     }
     rc=cubee_offer(r->pub,true,r->buf,sizeof(r->buf),&n);
@@ -861,6 +862,19 @@ int cubee_room_tracks(struct cubee_room *r,const struct cubee_frame *first,bool 
         rc=cubee_event(r,100);
     }
     return rc;
+}
+
+// 历史回放保持原轨道名称，不从相机取帧。
+int cubee_room_tracks(struct cubee_room *r,const struct cubee_frame *first,bool audio)
+{
+    return cubee_room_republish(r,first,audio,true);
+}
+
+// 直播只有旧媒体被暂停且授权仍有效时才能从新的 IDR 恢复。
+int cubee_room_live_tracks(struct cubee_room *r,const struct cubee_frame *first,bool audio)
+{
+    int rc=cubee_room_service(r,1);
+    return rc ? rc : cubee_room_republish(r,first,audio,false);
 }
 
 // 仅返回已经收到真实发布回执的音轨 SID。

@@ -64,6 +64,8 @@ int cubee_room_packet(struct cubee_room *, const uint8_t *protobuf, size_t size)
 // 暂停和切换录像时撤销上一代轨道，保留已建立的数据通道。
 int cubee_room_pause(struct cubee_room *);
 int cubee_room_tracks(struct cubee_room *,const struct cubee_frame *first,bool audio);
+// 隐私切换后重新发布实时轨道，保留实时来源名称与原房间授权。
+int cubee_room_live_tracks(struct cubee_room *,const struct cubee_frame *first,bool audio);
 // 切档须完成新轨确认并交付首个 IDR 后才可返回成功。
 int cubee_room_switch(struct cubee_room *,const struct cubee_frame *first);
 int cubee_room_resize(struct cubee_room *,const struct cubee_frame *first);

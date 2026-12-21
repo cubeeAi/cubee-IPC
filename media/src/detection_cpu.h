@@ -22,6 +22,8 @@ struct cubee_motion_region {
 // cubee_motion 由单个分析工作者拥有。固定工作区避免在控制线程栈上放置整张标记网格。
 // 帧不连续时调用者清零 ready，下一次取样同时丢弃旧亮度基线和区域轨迹。
 struct cubee_motion {
+    // 零初始化表示全画面参与。排除点既不能参与投票也不能提供邻域亮度参考。
+    unsigned char excluded[CUBEE_MOTION_WIDTH * CUBEE_MOTION_HEIGHT];
     unsigned char previous[CUBEE_MOTION_WIDTH * CUBEE_MOTION_HEIGHT];
     unsigned char changed[CUBEE_MOTION_WIDTH * CUBEE_MOTION_HEIGHT]; // 先存局部差分掩码，再由连通分析消费。
     int16_t delta[CUBEE_MOTION_WIDTH * CUBEE_MOTION_HEIGHT];
@@ -30,6 +32,10 @@ struct cubee_motion {
     unsigned count, sensitivity;
     int ready;
 };
+
+struct cubee_zones;
+// 初始化或更换选区时重建网格，旧轨迹和亮度不能参与第一次比较。
+void cubee_motion_zones(struct cubee_motion *state, const struct cubee_zones *zones);
 
 // cubee_motion_sample 从 640×360 的亮度平面采样；调用者保证 stride 足以覆盖每行。
 // 首帧仅更新基线；返回 0、1、2 分别表示未确认、已确认移动和已确认强移动。

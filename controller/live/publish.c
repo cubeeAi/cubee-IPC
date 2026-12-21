@@ -30,17 +30,14 @@ struct cubee_live {
     uint64_t last_pts,offset;
 };
 
-// cubee_live_stop 在关闭房间前回收媒体借用，防止工作者结束后还有读帧。
-// 返回错误时只有未清空的句柄需要调用者继续处理。
-int cubee_live_stop(struct cubee_live **live)
+// 正常关播和隐私切换共用释放顺序。隐私切换保留信令房间与控制请求历史。
+static int cubee_release_source(struct cubee_live *s,bool pause)
 {
-    if (!live || !*live) return 0;
-    struct cubee_live *s = *live;
     // 取流线程不持有任何房间引用。
     // 一个资源清理失败时仍可以尝试释放另一个。
     // 先关闭监听和扬声器。
     // 保证媒体子进程仍能处理最后的音频方向关闭回执。
-    int rc=cubee_voice_close(&s->voice);
+    int rc=pause ? cubee_voice_pause(s->voice) : cubee_voice_close(&s->voice);
     int closed=cubee_source_close(&s->source);
     if (!rc) rc=closed;
     // 释放查看租约不会影响仍在录制的主流消费者。
@@ -52,6 +49,22 @@ int cubee_live_stop(struct cubee_live **live)
         if (!rc) rc=released;
         s->acquired=false;
     }
+    return rc;
+}
+
+// 撤销旧轨道并等待协商回执，再交还相机，禁止复用旧采集队列。
+int cubee_live_pause(struct cubee_live *s)
+{
+    int rc=cubee_room_pause(s->room); // 只有撤轨成功才能通知控制线程暂停完成。
+    return rc ? rc : cubee_release_source(s,true); // 撤轨失败时由 stop 走完整关闭流程。
+}
+
+// 正常退出时还需要关闭房间，失败时保留未回收的句柄。
+int cubee_live_stop(struct cubee_live **live)
+{
+    if (!live || !*live) return 0;
+    struct cubee_live *s = *live;
+    int rc=cubee_release_source(s,false);
     int err = cubee_room_close(&s->room);
     // 未能释放的句柄不能丢失。
     // 外层根据是否为空决定能否归还观看槽。
@@ -125,6 +138,39 @@ static int cubee_activate(struct cubee_live *s,enum cubee_live_quality q,const s
         fprintf(stderr,"live source generation=%llu primary=%d width=%u height=%u\n",
                 (unsigned long long)state.generation,!s->source,state.width,state.height);
     }
+    return rc;
+}
+
+// 只在原观看工作线程调用，使用同一档位并重新获取恢复点。
+// 轨道建立失败时结束本次观看，不沿用旧首帧、音频授权或已失效的 SID。
+int cubee_live_resume(struct cubee_live *s)
+{
+    struct cubee_capture *capture=s->options->capture;
+    // 成功后即使重新建轨失败，也由统一退出路径归还本次租约。
+    int rc=cubee_capture_acquire(capture,CUBEE_VIEWER);
+    if (rc) return rc;
+    s->acquired=true;
+    rc=cubee_capture_format(capture,&s->format);
+    unsigned caps=0;
+    if (!rc && cubee_sound_capabilities(capture,&caps)) caps=0;
+    struct cubee_capture_frame copy={0};
+    const struct cubee_frame *first=NULL;
+    // 副路的首帧由 source 持有，主路则由 copy 持有并在函数结尾释放。
+    // 重新选源也会按新媒体进程的能力决定是否暂时释放检测资源。
+    if (!rc) rc=cubee_choose_source(s,s->current,&first,&copy);
+    // 保留原房间重新发布，音频能力来自新采集进程。
+    if (!rc) rc=cubee_room_live_tracks(s->room,first,(caps&1)!=0);
+    // 在首个新 IDR 之前处理协商期间排队的房间消息。
+    if (!rc) rc=cubee_room_service(s->room,1);
+    if (!rc) rc=cubee_room_frame(s->room,first);
+    if (!rc) {
+        s->last_pts=first->timestamp_us;
+        s->offset=0;
+        // 新轨道从本次采集时间起算，档位间的时间补偿不跨进程继承。
+        // 首帧交付后更新质量版本与 SID。
+        rc=cubee_activate(s,s->current,first);
+    }
+    free((void *)copy.frame.payload);
     return rc;
 }
 

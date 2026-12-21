@@ -5,6 +5,7 @@
 #define CUBEE_RECORDING_H
 #include "cubee_storage.h"
 #include "cubee_frame.h"
+#include "cubee_zones.h"
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -52,6 +53,9 @@ struct cubee_recording_options {
     bool audio, stop_when_inactive, cover;
     unsigned pre_record_sec, post_record_sec, retrigger_sec;
     struct cubee_detection_settings policy;
+    // 写者持有这一次采集的配置副本，切换时随旧事件和预录队列一起回收。
+    struct cubee_zones zones;
+    uint64_t privacy_epoch;
     // 自动挂载时借用设备的启动检查入口，保持同一份 FAT 修复状态。
     // 上下文须存活至 stop 返回，重取写者时会在工作线程中同步调用。
     int (*prepare)(void *context);
@@ -147,6 +151,8 @@ int cubee_recording_report_mark(const struct cubee_storage_options *, const char
 struct cubee_cover {
     char file_id[65], recording_id[65];
     uint64_t pts;
+    // 旧封面缺省为零，隐私策略改变后不得再上传旧图片。
+    uint64_t privacy_epoch;
     size_t size;
     char sha256[65], request_id[65], media_ref[257], expires_at[65];
     // 重试保留原始请求时间，下一次调度只比较 next_at。
@@ -156,6 +162,13 @@ struct cubee_cover {
     bool done, result_sent;
     char result[2049];
 };
+
+// 隐私代际与有界上传互斥。更新者用 end 提交，上传者只读检查后用 release 解锁。
+// 已完成的上报结果仍可重投，历史本地封面不被改写。
+void cubee_cover_policy_begin(void);
+void cubee_cover_policy_end(uint64_t epoch);
+bool cubee_cover_current(const struct cubee_cover *cover);
+void cubee_cover_policy_release(void);
 
 // next 仅交付已到重试时间或尚未确认结果的记录。
 // 调用者负责释放读取的 JPEG，修改状态后显式调用 update 原子提交。

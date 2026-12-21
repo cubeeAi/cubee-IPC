@@ -179,6 +179,59 @@ static int cubee_display_apply(struct cubee_settings *s, const struct cubee_prop
     return rc;
 }
 
+// 调用者持有 writer，期间不能由插卡监控重开录像。关闭旧写者会等待分析、
+// 抓图和预录队列清理完成，旧时间轴与新选择的区域不共享命中或轨迹。
+static int cubee_regions_apply(struct cubee_settings *s, const struct cubee_properties *p)
+{
+    const struct cubee_properties *old = &s->active;
+    bool recording = s->recorder != NULL, privacy = s->kind == CUBEE_PRIVACY;
+    // 两份均已按协议校验过，按实际编码比较，忽略内存中的对齐填充。
+    // 相同设置用新请求号重发也无需停录、清空预录或重置正在跟踪的目标。
+    uint8_t previous[CUBEE_ZONE_LIMIT], next[CUBEE_ZONE_LIMIT];
+    size_t n = cubee_zones_encode(&old->options.zones,previous);
+    if (!n) return -EINVAL;
+    if (n==cubee_zones_encode(&p->options.zones,next) && !memcmp(previous,next,n)) return 0;
+    bool leased = false;
+    int rc = 0;
+    if (recording) {
+        rc = cubee_recorder_stop(s->recorder);
+        s->recorder = NULL;
+    }
+    // 有直播时只允许热切换侦测区域，隐私变更必须已经归还全部引用。
+    // 相机关闭时绝不借设置命令打开采集，下次启用前仍经过相同验证。
+    if (!rc) rc = cubee_capture_zones(s->capture,&p->options.zones);
+    if (!rc && p->camera) {
+        rc = cubee_capture_acquire(s->capture,CUBEE_VERIFY);
+        leased = !rc; // 自检失败时租约内部已经完成清理。
+    }
+    // VERIFY 只收确认过参数集的 IDR，不允许候选帧进入录像或新直播。
+    // 先让旧上传完成，再同时提交磁盘策略和封面代际，重启也能拒绝旧图。
+    if (!rc) {
+        if (privacy) cubee_cover_policy_begin(); // 侦测区变化不影响旧图的可见范围。
+        rc = cubee_properties_save(s->path,p);
+        // 改名后同步目录也可能失败，必须恢复旧文件才能继续对外供帧。
+        if (rc && cubee_properties_save(s->path,old)) rc = -EUCLEAN;
+        if (privacy) cubee_cover_policy_end(rc ? old->options.privacy_epoch : p->options.privacy_epoch);
+    }
+    if (rc) {
+        // 放弃尝试时先终止试用中的媒体进程，恢复失败由上层停止服务。
+        if (leased && cubee_capture_release(s->capture,CUBEE_VERIFY)) rc = -EUCLEAN;
+        // 控制应答可能丢失，即使没有收到成功结果也必须恢复旧配置。
+        if (cubee_capture_zones(s->capture,&old->options.zones)) rc = -EUCLEAN;
+        if (rc!=-EUCLEAN && recording && cubee_recorder_apply(s,old)) rc = -EUCLEAN;
+        return rc;
+    }
+    // 仅在磁盘已提交后开放实际写者。复用验证租约消除第二次初始化的空窗。
+    // 卡在切换期间离线时，监控线程按新策略恢复，不能因此撤销已生效的隐私保护。
+    if (recording) {
+        int started = cubee_recorder_apply(s,p);
+        if (started) fprintf(stderr,"region recording restart deferred (%d)\n",started);
+    }
+    // 写者已经申请租约时只减少引用，否则下一位使用者按已提交快照启动。
+    if (leased && cubee_capture_release(s->capture,CUBEE_VERIFY)) return -EUCLEAN;
+    return 0;
+}
+
 // 录像开关和检测设置分别处理，单独改变检测不应触发重新建轨。
 // 权限变更的磁盘提交由主线程负责，媒体线程不能操作业务日志。
 void *cubee_property_thread(void *ctx)
@@ -212,6 +265,11 @@ void *cubee_property_thread(void *ctx)
             if (cubee_capture_microphone(s->capture,false)) rc = -EUCLEAN;
             if (recording && p->options.audio && cubee_recorder_apply(s,&s->active)) rc = -EUCLEAN;
         }
+        break;
+    // 两个属性共享完整区域快照，不能只给媒体进程传半份策略。
+    case CUBEE_PRIVACY:
+    case CUBEE_REGIONS:
+        rc = cubee_regions_apply(s,p);
         break;
     // 实时检测先等待录像器确认，再提交用户属性。
     // 写盘失败时恢复上一次已确认的检测策略。

@@ -179,6 +179,31 @@ int main(void)
     assert(!cubee_finish(s) && cubee_camera_allowed(j));
     cubee_confirm(s,"DONE");
     assert(atomic_load(&started)==0);
+    // 直播未停稳不能验证新遮挡。模拟硬件不可用后，旧文件与旧代际仍必须生效。
+    const char *rect = "[{\"channel\":0,\"enabled\":true,\"regions\":["
+        "{\"x1\":2000,\"y1\":2000,\"x2\":8000,\"y2\":8000}]}]";
+    struct cubee_properties saved;
+    atomic_store(&camera,false); // 只有此次验证租约失败，原日志许可仍有效。
+    cubee_send(s,"cover-fail","privacyZones",rect);
+    assert(cubee_settings_privacy_changing(s) && !cubee_settings_poll(s,true) && !s->running);
+    assert(!cubee_finish(s));
+    cubee_confirm(s,"MEDIA_ERROR");
+    // 校验持久文件，避免内存回退掩盖磁盘上的错误值。
+    assert(!cubee_properties_load(s->path,&cfg,&saved) && !saved.options.zones.privacy.enabled);
+    // 更换请求号重新执行。只允许成功提交一次，后续失败的录像改动不得抹去选区。
+    atomic_store(&camera,true);
+    cubee_send(s,"cover-ok","privacyZones",rect); // 上次错误不能阻止正常重试。
+    assert(!cubee_finish(s));
+    cubee_confirm(s,"DONE");
+    assert(!cubee_properties_load(s->path,&cfg,&saved) && saved.options.privacy_epoch==1);
+    assert(saved.options.zones.privacy.enabled);
+    // 相同值换一个请求号仍须响应，但不能重新申请硬件或递增代际。
+    // 通过计数独立检查媒体没有中断。
+    unsigned before = atomic_load(&checks);
+    cubee_send(s,"same-cover","privacyZones",rect); // 走同一条业务命令入口。
+    assert(!cubee_settings_privacy_changing(s) && !cubee_finish(s));
+    cubee_confirm(s,"DONE");
+    assert(atomic_load(&checks)==before && s->current.options.privacy_epoch==1);
     // 无卡时尝试替换策略需要真实就绪，失败后继续保留原有事件录像。
     // 没有需要回滚的旧租约，不能因第二次打开同一张缺失的卡而结束控制服务。
     const char *continuous =
@@ -194,6 +219,8 @@ int main(void)
     assert(!cubee_settings_close(&s));
     // 重新打开服务后由属性文件恢复事件模式，硬件自检依照已提交的许可再次运行。
     assert(!cubee_settings_open(&s,&cfg,j,"zone") && cubee_settings_enabled(s));
+    // 重启时自检和录像器读取同一份已确认快照。
+    assert(s->current.options.zones.privacy.enabled && s->current.options.privacy_epoch==1);
     cubee_settings_sample(s);
     assert(!atomic_load(&started));
     // 给观察者连续两次就绪信号，不能产生两份写者。

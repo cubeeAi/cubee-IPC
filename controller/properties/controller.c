@@ -56,6 +56,11 @@ static int cubee_start(struct cubee_settings *s)
     if (rc) return rc;
     // 先将持久的拾音许可传给共享音频服务。
     // 允许采集本身不创建监听订阅，也不直接启动音频输入。
+    // 在第一次 VERIFY 之前安装区域，监督重启和离线启动都从同一份文件恢复。
+    rc = cubee_capture_zones(s->capture,&s->current.options.zones);
+    if (rc) return rc;
+    cubee_cover_policy_begin();
+    cubee_cover_policy_end(s->current.options.privacy_epoch);
     s->current.microphone = cubee_microphone_allowed(s->journal);
     rc = cubee_capture_microphone(s->capture,s->current.microphone);
     if (rc) return rc;
@@ -224,6 +229,8 @@ static int cubee_advance(struct cubee_settings *s, bool live_active)
         // 操作以业务接单回执送达为起点。
         // 网络重连后若仍有待发回执，就继续等待队列推进。
         if (cubee_journal_waiting(s->journal,s->id)) return 0;
+        // 观看线程已经停止推流并归还媒体租约后才允许更换隐私代际。
+        if (s->kind==CUBEE_PRIVACY && live_active) return 0;
         if (s->kind==CUBEE_CAMERA && !s->candidate.camera) {
             // 自检失败时实际相机已关闭，旧日志仍可能允许启动。
             // 不能用本次运行状态跳过持久撤销，重复设置同值由日志内部消除。
@@ -312,6 +319,11 @@ bool cubee_settings_stopping(struct cubee_settings *s)
            !cubee_journal_waiting(s->journal,s->id);
 }
 // 业务忙状态覆盖等待确认、硬件执行和提交最终状态的整个阶段。
+// 与平台接单送达保持相同边界。终态提交失败时继续阻断旧会话。
+bool cubee_settings_privacy_changing(struct cubee_settings *s)
+{
+    return s && *s->id && s->kind==CUBEE_PRIVACY && !cubee_journal_waiting(s->journal,s->id);
+}
 bool cubee_settings_busy(struct cubee_settings *s) { return s && *s->id; }
 // 只有已提交的录像与检测策略才能决定下一次直播的默认档位。
 // 读主线程持有的快照，避免与工作线程尚未落盘的设置交叉。

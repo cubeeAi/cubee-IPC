@@ -16,8 +16,13 @@ struct cubee_properties {
 
 // 每类变更具有独立的硬件操作和回滚范围。
 enum cubee_change {
-    CUBEE_ZONE, CUBEE_DISPLAY, CUBEE_DETECT, CUBEE_RECORD, CUBEE_CAMERA, CUBEE_MIC
+    CUBEE_ZONE, CUBEE_DISPLAY, CUBEE_DETECT, CUBEE_RECORD, CUBEE_CAMERA, CUBEE_MIC,
+    CUBEE_PRIVACY, CUBEE_REGIONS
 };
+
+// 单通道数组按整份替换。解析返回后不保留消息中的任何指针。
+int cubee_regions_read(yyjson_val *, struct cubee_zones *, bool privacy);
+bool cubee_regions_write(yyjson_mut_doc *, yyjson_mut_val *, const struct cubee_zones *, bool privacy);
 
 // 启动读取和原子保存只操作设备配置指定的属性文件。
 int cubee_properties_load(const char *path, const struct cubee_config *, struct cubee_properties *);

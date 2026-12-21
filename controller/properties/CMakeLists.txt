@@ -1,5 +1,5 @@
 # 持久化与硬件操作分开测试。属性文件不持有平台连接和 RTC 状态。
-add_library(cubee_properties STATIC state.c files.c worker.c controller.c monitor.c)
+add_library(cubee_properties STATIC state.c regions.c files.c worker.c controller.c monitor.c)
 # 时区文件和目录操作需要 Linux 扩展，仅对本模块开启。
 target_compile_definitions(cubee_properties PRIVATE _GNU_SOURCE)
 target_include_directories(cubee_properties PUBLIC include)

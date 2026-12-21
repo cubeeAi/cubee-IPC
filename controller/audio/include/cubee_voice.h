@@ -23,6 +23,8 @@ typedef const char *(*cubee_switch_quality)(void *context,const char *name,struc
 int cubee_voice_open(struct cubee_voice **out,struct cubee_capture *,struct cubee_room *,
                      const char *device,const char *session,unsigned caps);
 int cubee_voice_service(struct cubee_voice *,struct cubee_quality_state *,cubee_switch_quality,void *context);
+// 采集重建前关闭本次监听和对讲，保留会话的请求去重及退役轨道记录。
+int cubee_voice_pause(struct cubee_voice *);
 // 释放前关闭当前观看的音频方向，不停止本地录音。
 int cubee_voice_close(struct cubee_voice **out);
 #endif

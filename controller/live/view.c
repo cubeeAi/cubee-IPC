@@ -37,6 +37,8 @@ struct cubee_view {
     int error, cleanup;
     // 首帧、撤销和退出分别同步。停止中的晚到首帧不得改变命令结果。
     atomic_bool first, cancel, ended;
+    // 控制线程请求暂停，观看线程独占房间并在资源全部归还后响应。
+    atomic_bool hold, paused;
 };
 
 // cubee_view_cancel 仅通知工作者，不在控制线程直接销毁连接。
@@ -50,6 +52,14 @@ bool cubee_view_playback(struct cubee_view *v)
 void cubee_view_cancel(struct cubee_view *v)
 {
     if (v) atomic_store(&v->cancel,true);
+}
+
+// 仅实时会话参加隐私切换。恢复指令发出后仍视作占用，不能与关机并行。
+bool cubee_view_hold(struct cubee_view *v, bool hold)
+{
+    if (!v || v->playback) return false;
+    atomic_store(&v->hold,hold); // 控制线程只更新意图，不能跨线程操作房间。
+    return !hold || !atomic_load(&v->paused); // 短暂恢复期也计为占用。
 }
 
 // cubee_view_worker 负责一次发布，任何错误都必须先回收取流和房间。
@@ -75,6 +85,24 @@ static void *cubee_view_worker(void *arg)
     // 令牌在进入实时循环前销毁。
     cubee_watch_release(&v->watch);
     while (!v->error && !atomic_load(&v->cancel)) {
+        // 暂停后只推进心跳和授权时限。断线、超时或取消不允许自动重连。
+        if (atomic_load(&v->hold)) {
+            v->error = cubee_live_pause(v->live);
+            if (v->error) break;
+            // 两次隐私写入可能在一次心跳间隔内交接。
+            // 先撤销已暂停状态，再检查新请求。若主线程已经看到旧的暂停确认，
+            // 必须留在等待循环，避免在第二份策略尚未提交时重新取得租约。
+            do {
+                atomic_store(&v->paused,true);
+                while (!v->error && atomic_load(&v->hold) && !atomic_load(&v->cancel))
+                    v->error = cubee_room_service(cubee_live_room(v->live),20);
+                atomic_store(&v->paused,false);
+            } while (!v->error && atomic_load(&v->hold) && !atomic_load(&v->cancel));
+            if (v->error || atomic_load(&v->cancel)) break;
+            // 暂停期间若观看授权已撤销，上面的退出路径会直接回收会话。
+            v->error = cubee_live_resume(v->live);
+            if (v->error) break;
+        }
         bool sent = false;
         // 工作线程独占所有信令和视频提交操作。
         // 媒体生产者通过有界队列供帧。
@@ -178,6 +206,8 @@ static int cubee_start_view(struct cubee_view **slot, struct cubee_journal *j,
     v->playback=(*watch)->playback;
     v->scope=(*watch)->scope;
     memcpy(v->session,id,strlen(id)+1);
+    atomic_init(&v->hold,false);
+    atomic_init(&v->paused,false);
     atomic_init(&v->cancel,false);
     atomic_init(&v->first,false);
     atomic_init(&v->ended,false);

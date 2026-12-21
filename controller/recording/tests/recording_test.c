@@ -494,6 +494,7 @@ static void cubee_test_cover(void)
     // 不会申请真实摄像头。
     struct cubee_recorder *r = cubee_test_writer(false,false);
     r->opt.cover = r->leased = true;
+    r->opt.privacy_epoch = 7;
     int64_t utc = cubee_record_now()/1000*1000;
     cubee_test_frame(r,utc,0,false);
     cubee_test_frame(r,utc,1,false);
@@ -503,6 +504,16 @@ static void cubee_test_cover(void)
     assert(cubee_cover_next(&storage,&c) == -ENOENT);
     assert(!cubee_engine_finish(r,"stop"));
     assert(!cubee_cover_next(&storage,&c));
+    // 旧图可在本地读取，但不能再以新策略上传。
+    assert(c.privacy_epoch==7);
+    cubee_cover_policy_begin();
+    cubee_cover_policy_end(8);
+    cubee_cover_policy_begin();
+    assert(!cubee_cover_current(&c));
+    cubee_cover_policy_release();
+    ++c.privacy_epoch;
+    assert(cubee_cover_update(&storage,&c)==-ESTALE);
+    --c.privacy_epoch;
     // 已提交任务应能取回原始图片。
     // 读取者负责释放自己的图片副本。
     uint8_t *jpeg;

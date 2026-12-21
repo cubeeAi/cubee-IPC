@@ -1,5 +1,6 @@
 // 主机只验证正式 CPU 算法；输入使用可重现的像素与分数，不借用任何设备资源。
 #include "detection_cpu.h"
+#include "cubee_zones.h"
 #include <assert.h>
 #include <errno.h>
 #include <math.h>
@@ -319,6 +320,50 @@ static void cubee_check_motion_confirmation(void)
     assert(!cubee_motion_observe(&high, 100));
 }
 
+// 对同一条运动轨迹切换侦测选区，验证基线失效和隐私优先级。
+static void cubee_check_zones(void)
+{
+    struct cubee_motion motion = {0};
+    // 初始只选左半幅，隐私矩形先保留但关闭。
+    // 使用相同的运动参数，在初始允许的场景中先证明轨迹足够明显。
+    struct cubee_zones z = {
+        .detection = {.present=true,.enabled=true,.count=1,
+            .regions={{4,{{0,0},{5000,0},{5000,10000},{0,10000}}}}},
+        .privacy = {.present=true,.count=1,.regions={{2,{{0,0},{5000,10000}}}}}
+    };
+    // 完整组合明显超过旧控制命令上限。额外字节、未知版本和截断都要保留原值。
+    uint8_t wire[CUBEE_ZONE_LIMIT] = {0};
+    z.detection.count = 2; // 重叠选区应按并集处理。
+    z.detection.regions[1] = z.detection.regions[0]; // 完全重叠也不能将有效点抵消。
+    size_t n = cubee_zones_encode(&z,wire); // 只传实际载荷长度，不携带尾部空槽。
+    struct cubee_zones read = {0}; // 后续运动测试直接使用接收端结果。
+    assert(n>32 && !cubee_zones_decode(&read,wire,n));
+    // 枚举所有可能断点，覆盖数量、单个坐标和第二个列表头。
+    for (size_t i=0; i<n; ++i) assert(cubee_zones_decode(&read,wire,i)==-EINVAL);
+    assert(cubee_zones_decode(&read,wire,n+1)==-EINVAL); // 末尾的零也不应被当成对齐填充。
+    wire[0] = 2; // 测试未知的区域载荷版本，外层 CCP1 版本未变。
+    assert(cubee_zones_decode(&read,wire,n)==-EINVAL && read.detection.count==2);
+    // 遮挡在左上边缘饱和，右边界覆盖安全余量，两端均对齐偶数。
+    unsigned l,t,r,b; // 此处使用源像素，与下方移动网格的行列数无关。
+    cubee_zone_pixels(&read.privacy.regions[0],2560,1440,&l,&t,&r,&b);
+    assert(l==0 && t==0 && r==1312 && b==1440); // 右边界为半幅加 32 像素。
+    // 前两轮分别在区内、区外移动，第三轮给区内加隐私，最后一轮关闭选区限制。
+    for (unsigned i=0; i<4; ++i) {
+        unsigned x = i%2 ? 52 : 12; // 远离分界，避免目标横跨两侧。
+        read.privacy.enabled = i==2; // 第三轮即使像素仍有变化也必须排除。
+        read.detection.enabled = i!=3; // 第四轮右侧不再受选区限制。
+        cubee_motion_zones(&motion,&read); // 沿用上一轮实例以暴露未清空的基线或投票。
+        memset(yplane,100,sizeof(yplane));
+        assert(!cubee_motion_observe(&motion,100));
+        cubee_motion_rect(x,10,5,7,121); // 首次观察不够确认小目标。
+        assert(!cubee_motion_observe(&motion,100));
+        memset(yplane,100,sizeof(yplane));
+        cubee_motion_rect(x+4,10,5,7,121); // 同一目标在下一次采样向右移动四格。
+        // 命中应为强移动。仅断言非零会漏掉分类退化。
+        assert(cubee_motion_observe(&motion,100)==((i==0 || i==3) ? 2 : 0));
+    }
+}
+
 // cubee_check_scored 核对新请求的逐类门槛、真实分数和不同版本的框长度。
 static void cubee_check_scored(void)
 {
@@ -342,6 +387,7 @@ static void cubee_check_scored(void)
 // main 依次验证两种检测输出、环境干扰序列及现有 NV21 转换和候选边界。
 int main(void)
 {
+    cubee_check_zones();
     cubee_check_scored();
     cubee_check_policy();
     cubee_check_motion_light();

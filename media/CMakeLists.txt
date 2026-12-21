@@ -51,7 +51,7 @@ if(CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$" AND NOT CMAKE_C_FLAGS MATCHES "(^
 endif()
 # 后端静态库由同一个媒体服务独占。
 # 函数与数据分节供最终链接移除未用代码。
-add_library(cubee_media_backend STATIC ${BACKEND_SOURCE})
+add_library(cubee_media_backend STATIC ${BACKEND_SOURCE} src/zones.c)
 target_include_directories(cubee_media_backend PUBLIC include)
 target_compile_options(cubee_media_backend PRIVATE -Wall -Wextra -Wpedantic -ffunction-sections -fdata-sections)
 if(CUBEE_MEDIA_BACKEND STREQUAL "hi3516")
@@ -122,8 +122,8 @@ if(BUILD_TESTING AND CUBEE_MEDIA_BACKEND STREQUAL "stub" AND NOT CMAKE_CROSSCOMP
     add_test(NAME audio-capture COMMAND cubee-audio-capture-test)
     set_tests_properties(audio-capture PROPERTIES TIMEOUT 5)
     # 使用生产 CPU 核核对像素、类别竞争和候选上限，合成输入无需摄像头或 NPU。
-    add_executable(cubee-detection-cpu-test tests/detection_cpu_test.c src/detection_cpu.c)
-    target_include_directories(cubee-detection-cpu-test PRIVATE src)
+    add_executable(cubee-detection-cpu-test tests/detection_cpu_test.c src/detection_cpu.c src/zones.c)
+    target_include_directories(cubee-detection-cpu-test PRIVATE src include)
     target_compile_options(cubee-detection-cpu-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
     target_link_libraries(cubee-detection-cpu-test PRIVATE m)
     add_test(NAME detection-cpu COMMAND cubee-detection-cpu-test)
@@ -141,7 +141,7 @@ if(BUILD_TESTING AND CUBEE_MEDIA_BACKEND STREQUAL "stub" AND NOT CMAKE_CROSSCOMP
     set_tests_properties(osd PROPERTIES TIMEOUT 5)
     # 设备控制测试使用真实 Unix 字节流，空后端必须显式失败。
     # 此测试不会执行 MPP、抓图、GPIO 或外部网络操作。
-    add_executable(cubee-device-wire-test tests/device_socket_test.c src/device_socket.c)
+    add_executable(cubee-device-wire-test tests/device_socket_test.c src/device_socket.c src/zones.c)
     target_include_directories(cubee-device-wire-test PRIVATE include)
     target_compile_options(cubee-device-wire-test PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(cubee-device-wire-test PRIVATE pthread)

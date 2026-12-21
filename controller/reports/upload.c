@@ -241,7 +241,7 @@ int cubee_cover_result(struct cubee_cover *c,const char *reason)
     // 失败最多尝试三次，后续按次数退避。
     c->result_sent = false;
     c->attempts++;
-    c->done = !*reason || c->attempts>=3;
+    c->done = !*reason || c->attempts>=3 || !strcmp(reason,"PRIVACY_POLICY_CHANGED");
     c->next_at = now.tv_sec + c->attempts*30;
     return 0;
 }
@@ -297,7 +297,12 @@ int cubee_upload(struct cubee_reports *r, struct cubee_cover *c, uint8_t *jpeg)
             strcpy(c->expires_at,yyjson_get_str(GET(g,"expiresAt")));
             // 持久状态必须先绑定本次授权，再向远端发送图片。
             // 写入失败时不能在未知状态下继续上传。
-            if (!cubee_cover_update(o,c)) reason = cubee_put(r,g,jpeg,c->size);
+            if (!cubee_cover_update(o,c)) {
+                // 授权等待期间可能已切换策略，在发送首字节前再验证并与提交互斥。
+                cubee_cover_policy_begin();
+                reason = cubee_cover_current(c) ? cubee_put(r,g,jpeg,c->size) : "PRIVACY_POLICY_CHANGED";
+                cubee_cover_policy_release();
+            }
         }
     }
     // 在工作线程结束前释放含签名的临时文档。

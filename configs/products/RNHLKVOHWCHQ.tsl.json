@@ -755,6 +755,201 @@
       "sortOrder": 70
     },
     {
+      "identifier": "privacyZones",
+      "name": "通道隐私遮挡区域",
+      "dataType": "array",
+      "specs": {
+        "element": {
+          "specs": {
+            "children": [
+              {
+                "name": "通道",
+                "specs": {
+                  "max": 15,
+                  "min": 0
+                },
+                "dataType": "int",
+                "required": true,
+                "identifier": "channel"
+              },
+              {
+                "name": "启用隐私遮挡",
+                "specs": {},
+                "dataType": "bool",
+                "required": true,
+                "identifier": "enabled"
+              },
+              {
+                "name": "黑色遮挡矩形",
+                "specs": {
+                  "element": {
+                    "specs": {
+                      "children": [
+                        {
+                          "name": "左边界 X",
+                          "specs": {
+                            "max": 10000,
+                            "min": 0
+                          },
+                          "dataType": "int",
+                          "required": true,
+                          "identifier": "x1"
+                        },
+                        {
+                          "name": "上边界 Y",
+                          "specs": {
+                            "max": 10000,
+                            "min": 0
+                          },
+                          "dataType": "int",
+                          "required": true,
+                          "identifier": "y1"
+                        },
+                        {
+                          "name": "右边界 X",
+                          "specs": {
+                            "max": 10000,
+                            "min": 0
+                          },
+                          "dataType": "int",
+                          "required": true,
+                          "identifier": "x2"
+                        },
+                        {
+                          "name": "下边界 Y",
+                          "specs": {
+                            "max": 10000,
+                            "min": 0
+                          },
+                          "dataType": "int",
+                          "required": true,
+                          "identifier": "y2"
+                        }
+                      ]
+                    },
+                    "dataType": "object"
+                  },
+                  "maxCount": 4,
+                  "minCount": 0
+                },
+                "dataType": "array",
+                "required": true,
+                "identifier": "regions"
+              }
+            ]
+          },
+          "dataType": "object"
+        },
+        "maxCount": 16,
+        "minCount": 0
+      },
+      "accessMode": "rw",
+      "required": false,
+      "description": "按通道配置，整份数组替换，本机channel=0。以通道最大分辨率完整画面（本机2560×1440）为基准，左上为原点，向右为X、向下为Y。坐标为0～10000整数，X=横向像素位置×10000/最大宽度，Y=纵向像素位置×10000/最大高度，10000表示右或下边界。启用时每通道1～4个不透明黑色矩形，x1<x2、y1<y2，边界向外对齐。遮挡直播、新录像、封面和侦测输入，历史录像和封面不变。",
+      "riskLevel": 1,
+      "riskDescription": "缩小或关闭隐私区域可能暴露原先遮挡的画面，仅限有权限的用户修改。",
+      "requireConfirm": false,
+      "confirmText": null,
+      "writable": true,
+      "sortOrder": 71
+    },
+    {
+      "identifier": "detectionZones",
+      "name": "通道侦测区域",
+      "dataType": "array",
+      "specs": {
+        "element": {
+          "specs": {
+            "children": [
+              {
+                "name": "通道",
+                "specs": {
+                  "max": 15,
+                  "min": 0
+                },
+                "dataType": "int",
+                "required": true,
+                "identifier": "channel"
+              },
+              {
+                "name": "限制侦测区域",
+                "specs": {},
+                "dataType": "bool",
+                "required": true,
+                "identifier": "enabled"
+              },
+              {
+                "name": "侦测多边形",
+                "specs": {
+                  "element": {
+                    "specs": {
+                      "children": [
+                        {
+                          "name": "依次连接的顶点",
+                          "specs": {
+                            "element": {
+                              "specs": {
+                                "children": [
+                                  {
+                                    "name": "横坐标 X",
+                                    "specs": {
+                                      "max": 10000,
+                                      "min": 0
+                                    },
+                                    "dataType": "int",
+                                    "required": true,
+                                    "identifier": "x"
+                                  },
+                                  {
+                                    "name": "纵坐标 Y",
+                                    "specs": {
+                                      "max": 10000,
+                                      "min": 0
+                                    },
+                                    "dataType": "int",
+                                    "required": true,
+                                    "identifier": "y"
+                                  }
+                                ]
+                              },
+                              "dataType": "object"
+                            },
+                            "maxCount": 8,
+                            "minCount": 3
+                          },
+                          "dataType": "array",
+                          "required": true,
+                          "identifier": "points"
+                        }
+                      ]
+                    },
+                    "dataType": "object"
+                  },
+                  "maxCount": 4,
+                  "minCount": 0
+                },
+                "dataType": "array",
+                "required": true,
+                "identifier": "regions"
+              }
+            ]
+          },
+          "dataType": "object"
+        },
+        "maxCount": 16,
+        "minCount": 0
+      },
+      "accessMode": "rw",
+      "required": false,
+      "description": "按通道配置，整份数组替换，本机channel=0。以通道最大分辨率完整画面（本机2560×1440）为基准，左上为原点，向右为X、向下为Y。坐标为0～10000整数，X=横向像素位置×10000/最大宽度，Y=纵向像素位置×10000/最大高度，10000表示右或下边界。启用时每通道1～4个多边形，每个3～8个顶点，不得自交或退化。侦测范围为选区并集，关闭时取全画面，均扣除隐私区。总开关由detectionSettings控制。",
+      "riskLevel": 0,
+      "riskDescription": null,
+      "requireConfirm": false,
+      "confirmText": null,
+      "writable": true,
+      "sortOrder": 72
+    },
+    {
       "identifier": "microphoneEnabled",
       "name": "麦克风采集开关",
       "dataType": "bool",

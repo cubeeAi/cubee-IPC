@@ -10,7 +10,7 @@
 // 所有坐标在反序列化时检查范围。
 struct cubee_box {
     // 位置取底边中点，用于人员脚点和车辆接地位置。
-    // 宽高仅参与同类候选的尺度匹配。
+    // 宽高参与轨迹匹配；宠物判区时另由高度还原框中心。
     int x, y, w, h;
     // 分数以整数百分比表示。
     // 类型编号与媒体响应保持一致。
@@ -221,12 +221,18 @@ static unsigned cubee_filter_boxes(struct cubee_recorder *r, struct cubee_filter
         tr.pts = f->pts;
         tr.box = b;
         unsigned bit = 1u<<(b.type-1);
-        if (tr.confirmed) mask |= bit;
+        // 区外跟踪仍更新轨迹，目标首次出现在区内也能走原有跨帧确认。
+        // 仅限制事件事实和在场区间，不改变越线使用的底边锚点。
+        int y = b.type == 3 ? b.y-(b.h+1)/2 : b.y;
+        bool inside = cubee_zone_contains(&r->opt.zones,b.x,y);
+        if (inside && tr.confirmed) mask |= bit;
         // 进入确认前也要更新空间规则。
         // 否则第二次观察已越界的目标会漏掉首次穿越。
         for (unsigned j = 0; j < r->opt.detection.count; ++j) {
             const struct cubee_detection_rule *rule = &r->opt.detection.rules[j];
-            tr.crossed[j] |= cubee_cross(rule,&tr.side[j],b.x,b.y);
+            bool crossed = cubee_cross(rule,&tr.side[j],b.x,b.y);
+            // 区外发生或未确认的行为不能留到再次进区时补发。
+            tr.crossed[j] = inside && (tr.crossed[j] || crossed);
             if (!tr.confirmed || !tr.crossed[j]) continue;
             // 同类目标同时越界只记一次。
             // 数组剩余空间在请求下一次采样前统一检查。

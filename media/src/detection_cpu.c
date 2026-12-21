@@ -1,5 +1,6 @@
 // 固定 OM 的 CPU 预处理和后处理只借用调用方缓冲，不依赖 VPSS 或 ACL 的生命周期。
 #include "detection_cpu.h"
+#include "cubee_zones.h"
 #include <errno.h>
 #include <math.h>
 #include <stdlib.h>
@@ -115,6 +116,29 @@ static int cubee_motion_residual(int value, int a, int b)
     return value > high ? value - high : 0;
 }
 
+// 取与 640×360 亮度采样完全相同的网格中心，万分比四舍五入。
+// 只在装入策略时执行多边形测试，不在帧循环内反复遍历所有边。
+void cubee_motion_zones(struct cubee_motion *s, const struct cubee_zones *z)
+{
+    s->ready = 0;
+    // 每格覆盖 8×8 原始亮度像素，网格中心不受模型上下补边影响。
+    // 整个掩码重新生成，关闭选区时会清除之前的禁用位。
+    for (unsigned y = 0; y < CUBEE_MOTION_HEIGHT; ++y)
+        for (unsigned x = 0; x < CUBEE_MOTION_WIDTH; ++x)
+            s->excluded[y*CUBEE_MOTION_WIDTH+x] = !cubee_zone_contains(z,
+                ((8*x+4)*10000+320)/640, ((8*y+4)*10000+180)/360);
+}
+
+// 一侧参考点在选区外时用有效的另一侧，两侧都不可用时使用零变化。
+// 区外运动不会改变区内亮度残差，也不能跨越掩码连接两个孤立噪点。
+static int cubee_motion_axis(const struct cubee_motion *s, int value, unsigned a, unsigned b)
+{
+    // 参考点按当前轴给出，水平和垂直方向各自决定可用样本。
+    // 单侧有效时将参考区间收缩到这一点，避免引入另一侧的亮度。
+    int left = s->excluded[a] ? (s->excluded[b] ? 0 : s->delta[b]) : s->delta[a];
+    return cubee_motion_residual(value,left,s->excluded[b] ? left : s->delta[b]); // 残差计算沿用原有噪声门槛。
+}
+
 // cubee_motion_mark 保留在横向或纵向明显偏离局部光照变化的网格点。
 // 从两侧相隔六格处取参考，物体位移形成的局部轮廓仍可进入下一步连通分析。
 static void cubee_motion_mark(struct cubee_motion *s, int noise)
@@ -127,11 +151,13 @@ static void cubee_motion_mark(struct cubee_motion *s, int noise)
             unsigned left = x >= radius ? x - radius : 0;
             unsigned right = x + radius < width ? x + radius : width - 1;
             unsigned i = y * width + x;
+            if (s->excluded[i]) {
+                s->changed[i] = 0;
+                continue;
+            }
             int value = s->delta[i]; // 使用带符号的帧差，变暗与变亮使用相同门槛。
-            int horizontal = cubee_motion_residual(value, s->delta[y * width + left],
-                                                   s->delta[y * width + right]);
-            int vertical = cubee_motion_residual(value, s->delta[top * width + x],
-                                                 s->delta[bottom * width + x]);
+            int horizontal = cubee_motion_axis(s,value,y*width+left,y*width+right);
+            int vertical = cubee_motion_axis(s,value,top*width+x,bottom*width+x);
             int residual = abs(horizontal) >= abs(vertical) ? horizontal : vertical; // 保留仅沿一个方向可见的窄轮廓。
             s->changed[i] = residual <= -noise ? 1 : residual >= noise ? 2 : 0;
         }

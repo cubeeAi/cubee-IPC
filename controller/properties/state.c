@@ -28,6 +28,22 @@ int cubee_properties_patch(struct cubee_properties *p, yyjson_val *payload, enum
     const char *key = cubee_text(payload,"identifier",128);
     yyjson_val *v = yyjson_obj_get(payload,"value");
     if (!key || !*key || !v) return -EINVAL;
+    if (!strcmp(key,"privacyZones") || !strcmp(key,"detectionZones")) {
+        // 隐私更新必须隔离旧画面，仅改变检测选区时仍可维持观看。
+        bool privacy = key[0]=='p';
+        struct cubee_zones next = p->options.zones; // 新属性不可覆盖另一组原有区域。
+        int rc = cubee_regions_read(v,&next,privacy);
+        if (rc) return rc;
+        *kind = cubee_privacy_equal(&p->options.zones,&next) ? CUBEE_REGIONS : CUBEE_PRIVACY;
+        // 只有实际遮挡发生变化才需要中断直播并使旧封面过期。
+        if (*kind==CUBEE_PRIVACY) {
+            // 仅本地使用的封面代际，与同一份策略文件原子落盘。
+            if (p->options.privacy_epoch==UINT64_MAX) return -EOVERFLOW;
+            ++p->options.privacy_epoch;
+        }
+        p->options.zones = next;
+        return 0;
+    }
     if (!strcmp(key,"recordingSettings") || !strcmp(key,"detectionSettings")) {
         // 完整键名确认后才用首字符区分处理线程中的两类操作。
         // 录像设置可能需要重启录制，检测设置优先在线替换。
@@ -103,11 +119,12 @@ int cubee_properties_load(const char *path, const struct cubee_config *cfg, stru
     const char *zone = cubee_optional(obj,"timeZone",64);
     const char *osd = cubee_optional(obj,"osdMode",8);
     const char *night = cubee_optional(obj,"nightVisionMode",8);
+    uint64_t schema = yyjson_get_uint(yyjson_obj_get(obj,"schemaVersion"));
     // 旧版无 osdMode 时按小时制存在与否恢复。
     // 明确的 null 或空字符串不等同于省略。
     if (!CUBEE_KEYS(obj,"schemaVersion","recordingSettings","detectionSettings","timeZone",
-                    "timeFormat","osdMode","nightVisionMode") ||
-        yyjson_get_uint(yyjson_obj_get(obj,"schemaVersion")) != 1 ||
+                    "timeFormat","osdMode","nightVisionMode","privacyZones","detectionZones","privacyEpoch") ||
+        (schema != 1 && schema != 2) ||
         !zone || (*zone && !cubee_zone_data(zone,NULL)) || !format ||
         (*format && strcmp(format,"12h") && strcmp(format,"24h")) || !osd ||
         (yyjson_obj_get(obj,"osdMode") && strcmp(osd,"off") && strcmp(osd,"time") && strcmp(osd,"timeLogo")) ||
@@ -117,6 +134,20 @@ int cubee_properties_load(const char *path, const struct cubee_config *cfg, stru
     if (!rc) rc = cubee_settings(yyjson_obj_get(obj,"recordingSettings"),p,false);
     yyjson_val *detect = yyjson_obj_get(obj,"detectionSettings");
     if (!rc && detect) rc = cubee_settings(detect,p,true);
+    // 旧固件没有区域字段，允许整组缺省。新快照缺任一字段都不能安全放行。
+    yyjson_val *privacy = yyjson_obj_get(obj,"privacyZones"), *areas = yyjson_obj_get(obj,"detectionZones");
+    yyjson_val *epoch = yyjson_obj_get(obj,"privacyEpoch");
+    // 只接受完全不含新字段的旧版文件。即使三个新字段都丢失，
+    // 版本二也不能按首次启动处理，否则相机可能从损坏文件恢复成无遮挡状态。
+    if (!rc && schema==1 && (privacy || areas || epoch)) rc = -EINVAL;
+    if (!rc && schema==2) {
+        if (!yyjson_is_uint(epoch)) rc = -EINVAL;
+        if (!rc) rc = cubee_regions_read(privacy,&p->options.zones,true);
+        if (!rc) rc = cubee_regions_read(areas,&p->options.zones,false);
+        if (!rc) p->options.privacy_epoch = yyjson_get_uint(epoch);
+        // 零代际只属于从未应用遮挡的旧图片，关闭遮挡也不能回退到零。
+        if (!rc && p->options.zones.privacy.enabled && !p->options.privacy_epoch) rc = -EINVAL;
+    }
     if (!rc) {
         // 空时区保留启动默认值。
         // 其余值均在释放文档前复制，不能让持久属性指向解析器内部。
@@ -176,6 +207,8 @@ char *cubee_properties_json(const struct cubee_properties *p, bool telemetry)
     // 兼容旧设备尚未设置时间格式或夜视模式的状态。
     // 对未提供的可选字符串省略字段，避免凭空产生一个枚举值。
     bool ok = cubee_write_options(d,obj,&p->options) &&
+        cubee_regions_write(d,obj,&p->options.zones,true) &&
+        cubee_regions_write(d,obj,&p->options.zones,false) &&
         yyjson_mut_obj_add_str(d,obj,"timeZone",p->zone) &&
         yyjson_mut_obj_add_str(d,obj,"osdMode",p->osd) &&
         (!*p->format || yyjson_mut_obj_add_str(d,obj,"timeFormat",p->format)) &&
@@ -184,7 +217,9 @@ char *cubee_properties_json(const struct cubee_properties *p, bool telemetry)
     // 分离这两组字段，恢复文件就不会覆盖控制日志中较新的隐私许可。
     if (telemetry) ok = ok && yyjson_mut_obj_add_bool(d,obj,"cameraEnabled",p->camera) &&
                               yyjson_mut_obj_add_bool(d,obj,"microphoneEnabled",p->microphone);
-    else ok = ok && yyjson_mut_obj_add_uint(d,obj,"schemaVersion",1);
+    // 本地快照单独升级，平台 MQTT 的 schemaVersion 保持不变。
+    else ok = ok && yyjson_mut_obj_add_uint(d,obj,"schemaVersion",2) &&
+                     yyjson_mut_obj_add_uint(d,obj,"privacyEpoch",p->options.privacy_epoch);
     // 任何子字段失败都禁止返回部分编码。
     // 最终字符串独立分配，临时文档在这里统一销毁。
     char *data = ok ? yyjson_mut_write(d,0,NULL) : NULL;

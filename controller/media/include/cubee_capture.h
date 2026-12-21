@@ -4,6 +4,7 @@
 #define CUBEE_CAPTURE_H
 
 #include "cubee_frame.h"
+#include "cubee_zones.h"
 #include "cubee_media_config.h"
 #include <stdbool.h>
 
@@ -53,6 +54,10 @@ int cubee_capture_format(struct cubee_capture *, struct cubee_frame *metadata);
 // 未预留时的普通切档和重复释放不等待下一次采样。
 // 解除后由检测线程根据最新策略重新装载，不触发无授权的检测。
 int cubee_capture_hold_detection(struct cubee_capture *, bool hold);
+
+// 写者停稳后装载完整快照。已有采集引用时只能热切换侦测选区。
+// 首次租约由启动协议把同一份配置交给子进程。
+int cubee_capture_zones(struct cubee_capture *, const struct cubee_zones *);
 
 // 设备操作遵循 CCP1，遵守各自应答上限；截图返回调用者负责 free 的 JPEG。
 int cubee_capture_control(struct cubee_capture *, unsigned op, const void *in, size_t len,

@@ -29,6 +29,8 @@ struct cubee_sound;
 // 多个业务通过租约共享它。
 struct cubee_capture {
     struct cubee_media_config cfg;
+    // operation 串行化策略替换和第一份租约，创建线程读取期间不会修改。
+    struct cubee_zones zones;
     int (*prepare)(void *);
     void *context;
     // operation 串行处理租约和子进程，线程不会反向申请。

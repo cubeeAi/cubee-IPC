@@ -17,6 +17,7 @@
 #include "cubee_device_control.h"
 #include "detection_hi3516.h"
 #include "device_osd.h"
+#include "ss_mpi_region.h"
 #include "sample_comm.h"
 #include "ot_buffer.h"
 
@@ -74,6 +75,10 @@ struct cubee_hi3516 {
     unsigned char display[32];
     // 只由设备控制线程取帧，退出清理先于销毁 VPSS 组。
     struct cubee_detector *detector;
+    // 隐私在本进程内不可改写。只有串行控制线程能替换侦测选区。
+    struct cubee_zones zones; // 按值保存，控制线程不借用调用方的解码缓冲。
+    // 记录已创建和已绑定的连续句柄，允许第 N 个失败时逆序回收。
+    unsigned covers, attached; // 创建成功但绑定失败时两个计数会相差一。
 
     // vi 保存传感器的实际采集配置，销毁时交回 sample 停止接口。
     sample_vi_cfg vi;
@@ -105,6 +110,18 @@ static int cubee_device_dispatch(void *opaque,unsigned operation,const unsigned 
     unsigned char *output,size_t capacity,size_t *written)
 {
     struct cubee_hi3516 *s=opaque;
+    if (operation == CUBEE_ZONE_OP) {
+        // 先校验再切换。热更新只接受相同遮挡，改变隐私必须重建采集链路。
+        // 关闭分析通道同时舍弃旧帧和运动基线，新掩码在下次取样时建立。
+        struct cubee_zones next; // 候选策略不会覆盖正在使用的掩码。
+        int rc = cubee_zones_decode(&next,input,length); // 控制端点独立校验几何和协议版本。
+        if (rc) return rc;
+        // 即使只是关闭一个矩形，也不能让旧编码器继续提供新画面。
+        if (!cubee_privacy_equal(&s->zones,&next)) return -EBUSY;
+        rc = cubee_detector_close(&s->detector); // 与取帧同线程，退出时不存在借用中的检测结果。
+        if (!rc) s->zones = next; // 释放失败保留旧策略，交给主控回退。
+        return rc;
+    }
     if (operation == CUBEE_DEVICE_DETECT || operation == CUBEE_DEVICE_DETECT_STOP) {
         if (operation == CUBEE_DEVICE_DETECT_STOP)
             return length ? -EINVAL : cubee_detector_close(&s->detector); // 停止命令没有策略载荷，格式错误时不触碰现有通道。
@@ -116,7 +133,7 @@ static int cubee_device_dispatch(void *opaque,unsigned operation,const unsigned 
             if (length == 6 && (input[3] > 100 || input[4] > 100 || input[5] > 100)) // 每项都是无符号百分制，超过一百即拒绝整个新请求。
                 return -EINVAL;
         }
-        return cubee_detector_read(&s->detector, length ? input : NULL, output, capacity, written); // 空载荷以空指针选择最早的三类目标兼容布局。
+        return cubee_detector_read(&s->detector, &s->zones, length ? input : NULL, output, capacity, written); // 空载荷以空指针选择最早的三类目标兼容布局。
     }
     int lock = pthread_mutex_lock(&s->live_mutex);
     if (lock) return -lock;
@@ -201,6 +218,56 @@ static int cubee_sdk_error(const char *stage, td_s32 code)
     return -EIO;
 }
 
+// 句柄 0～3 留给 VENC 水印。组级 COVER 在通道缩放、抓图和分析分流前生效。
+// 创建、绑定、回读逐项检查，任一失败都由 destroy 回收，禁止进入编码与监听。
+enum { CUBEE_COVER_BASE = 20 }; // 与时间和 Logo 的句柄空间分离。
+// 使用 B051 的组级设备接口；这里的零不表示只遮主路。
+static const ot_mpp_chn cubee_cover_group = {OT_ID_VPSS,0,0};
+
+// 坐标使用组输入的完整尺寸，主副路共用，不按当前直播档位重复转换。
+// 以读回的实心标志、颜色和矩形确认当前驱动接受了请求。
+static int cubee_install_covers(struct cubee_hi3516 *s)
+{
+    const struct cubee_zone_list *list = &s->zones.privacy; // 侦测多边形只限制事件，不参与硬件画面处理。
+    if (!list->enabled) return 0; // 停用时仍可保留矩形，不能据数量启用。
+    for (unsigned i = 0; i < list->count; ++i) {
+        unsigned x,y,right,bottom; // 右、下边界是排他坐标。
+        // 统一在传感器有效像素空间外扩一次。
+        // VPSS 后面的通道负责缩放，不能按 VENC 输出分辨率再次取整。
+        cubee_zone_pixels(&list->regions[i],s->video->capture_width,s->video->capture_height,
+                          &x,&y,&right,&bottom);
+        ot_rect rect = {(td_s32)x,(td_s32)y,right-x,bottom-y}; // SDK 使用左上角和正宽高。
+        ot_rgn_handle id = CUBEE_COVER_BASE+i; // 连续编号保证部分成功时可逆序释放。
+        ot_rgn_attr a = {.type=OT_RGN_COVER}; // 区域创建时只指定类型，几何由绑定决定。
+        // 读回对象与期望值分离，防止未返回字段被请求值掩盖。
+        ot_rgn_chn_attr target = {.is_show=TD_TRUE,.type=OT_RGN_COVER}, actual = {0};
+        ot_rgn_cover_chn_attr *c = &target.attr.cover_chn;
+        c->coord = OT_COORD_ABS; // 传入像素坐标，避免 SDK 二次进行比例换算。
+        c->layer = i; // 重叠时各层颜色一致。
+        c->cover.type = OT_COVER_RECT;
+        c->cover.color = 0; // 实心黑色，不依赖透明度或叠加位图。
+        // 实心标志负责填充区域，线宽字段按 SDK 下限初始化。
+        c->cover.rect_attr = (ot_rect_cover){TD_TRUE,OT_RGN_COVER_MIN_THICK,rect};
+        td_s32 rc = ss_mpi_rgn_create(id,&a);
+        if (rc != TD_SUCCESS) return cubee_sdk_error("cover_create",rc);
+        ++s->covers; // 从这里开始即使绑定失败也必须销毁句柄。
+        rc = ss_mpi_rgn_attach_to_dev(id,&cubee_cover_group,&target);
+        if (rc != TD_SUCCESS) return cubee_sdk_error("cover_attach",rc);
+        ++s->attached; // 回读出错时也必须先解除组绑定。
+        rc = ss_mpi_rgn_get_dev_display_attr(id,&cubee_cover_group,&actual);
+        if (rc != TD_SUCCESS) return cubee_sdk_error("cover_read",rc);
+        // 不能只检查调用返回值，设备还必须报告当前显示状态。
+        // 如果实际坐标有裁切或实心标志丢失，则禁止继续创建编码器。
+        const ot_rgn_cover_chn_attr *check = &actual.attr.cover_chn;
+        const ot_rect *got = &check->cover.rect_attr.rect; // 逐字段比对以避开 SDK 结构体填充。
+        if (actual.type != OT_RGN_COVER || !actual.is_show || check->coord != OT_COORD_ABS ||
+            check->cover.type != OT_COVER_RECT || !check->cover.rect_attr.is_solid || check->cover.color ||
+            got->x != rect.x || got->y != rect.y || got->width != rect.width || got->height != rect.height)
+            return -EIO;
+    }
+    return 0;
+}
+
 // cubee_stop 先取消运行标志，再等待采集线程返回。
 // 等待完成后不再发生帧回调，销毁阶段可以安全释放缓冲。
 static void cubee_stop(void *opaque)
@@ -235,6 +302,11 @@ static void cubee_destroy(void *opaque)
     /* get_fd is borrowed from MPI; channel destruction/process exit owns it. */
     if (s->venc) { CUBEE_CLEAN(ss_mpi_venc_destroy_chn(0)); }
     if (s->bound_vi) { CUBEE_CLEAN(ss_mpi_sys_unbind(&vi, &vpss)); }
+    // 采集已解绑，最后才解除遮挡。失败只清理本实例取得的句柄。
+    // VPSS 组必须活到最后一次解绑完成。
+    // 先撤回全部可见区域再销毁句柄，部分初始化时不能解绑未挂载的项。
+    while (s->attached) CUBEE_CLEAN(ss_mpi_rgn_detach_from_dev(CUBEE_COVER_BASE+(--s->attached),&cubee_cover_group));
+    while (s->covers) CUBEE_CLEAN(ss_mpi_rgn_destroy(CUBEE_COVER_BASE+(--s->covers)));
     if (s->vpss_started) { CUBEE_CLEAN(ss_mpi_vpss_stop_grp(0)); }
     if (s->vpss) { CUBEE_CLEAN(ss_mpi_vpss_disable_chn(0, 0)); CUBEE_CLEAN(ss_mpi_vpss_destroy_grp(0)); }
     if (s->vi_started) { sample_comm_vi_stop_vi(&s->vi); }
@@ -731,7 +803,7 @@ int cubee_media_backend_open(const struct cubee_media_options *options, struct c
     if (!options || !backend || !options->board_config_path || !options->socket_path) { return -EINVAL; }
     // 输出接口先清空，失败时不留半套可用操作。
     memset(backend, 0, sizeof(*backend));
-    const struct cubee_video_profile *video;
+    const struct cubee_video_profile *video = NULL;
     int result = cubee_board_config(options->board_config_path, &video);
     if (result) { return result; }
     ot_mpp_version version = {0};
@@ -746,6 +818,12 @@ int cubee_media_backend_open(const struct cubee_media_options *options, struct c
     if (result) { free(s); return -result; }
     s->stream_fd = -1; s->lock_fd = -1;
     s->video = video;
+    if (options->zones) {
+        // 除进程通信外也保护直接调用后端的诊断工具。
+        if (!cubee_zone_valid(&options->zones->privacy,true) ||
+            !cubee_zone_valid(&options->zones->detection,false)) { cubee_destroy(s); return -EINVAL; }
+        s->zones = *options->zones; // 后端生命周期可能超过启动参数所在的函数。
+    }
     // 所有原子状态在创建线程前初始化。
     atomic_init(&s->running, 0); atomic_init(&s->want_idr, 0);
     // 锁文件禁止跟随符号链接且不等待已有所有者。
@@ -821,6 +899,9 @@ int cubee_media_backend_open(const struct cubee_media_options *options, struct c
     CUBEE_CALL("vpss_chn_attr", ss_mpi_vpss_set_chn_attr(0, 0, &channel));
     CUBEE_CALL("vpss_enable", ss_mpi_vpss_enable_chn(0, 0));
     CUBEE_CALL("vpss_start", ss_mpi_vpss_start_grp(0)); s->vpss_started = 1;
+    // 编码器还未创建，VI 尚未绑定，首个可读 IDR 不会来自旧策略。
+    result = cubee_install_covers(s); // 先确认全部区域，再允许绑定视频源。
+    if (result) goto fail;
     ot_venc_chn_attr encoder = cubee_encoder_attr(video->kind, video->width, video->height, video->fps, video->bitrate, video->gop);
     // 仅在本板的在线主路启用帧存复用。发生超大帧重编后硬件可能插入 I 帧，
     // 仍由编码器提供关键帧及参数集，保持原有码率、码流环和取流上限。

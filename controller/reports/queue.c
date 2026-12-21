@@ -136,7 +136,13 @@ static int cubee_next_cover(struct cubee_reports *r)
         // 读取层重新核对本地媒体覆盖和图片摘要。
         // 文件已失效时生成可识别的本地失败结果。
         uint8_t *jpeg = NULL;
-        if (cubee_cover_image(o,&c,&jpeg)) rc = cubee_cover_result(&c,"LOCAL_COVER_UNAVAILABLE");
+        // 历史封面保留在卡上，待上传的旧图片终止重试，不再申请上传凭证。
+        cubee_cover_policy_begin();
+        bool current = cubee_cover_current(&c);
+        cubee_cover_policy_release();
+        if (!current) {
+            rc = cubee_cover_result(&c,"PRIVACY_POLICY_CHANGED");
+        } else if (cubee_cover_image(o,&c,&jpeg)) rc = cubee_cover_result(&c,"LOCAL_COVER_UNAVAILABLE");
         else rc = cubee_upload(r,&c,jpeg);
         free(jpeg);
     }

@@ -1,5 +1,9 @@
 # 外层 media 服务拥有硬件，本模块只共享帧布局及档位编号。
+# 两端直接编译同一份整数几何和 CCP1 编解码，主控不依赖海思 SDK。
+add_library(cubee_zones STATIC ../../media/src/zones.c)
+target_include_directories(cubee_zones PUBLIC ../../media/include)
 add_library(cubee_frames INTERFACE)
+target_link_libraries(cubee_frames INTERFACE cubee_zones)
 # 此接口仅提供类型定义，不引入厂商库或 MPP 链接选项。
 target_include_directories(cubee_frames INTERFACE ../../media/include)
 

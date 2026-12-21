@@ -26,6 +26,8 @@ int cubee_settings_command(struct cubee_settings *,const struct cubee_message *)
 // 正在等待回执或线程完成时保留请求，由主循环继续推进。
 int cubee_settings_poll(struct cubee_settings *,bool live_active);
 bool cubee_settings_stopping(struct cubee_settings *);
+// 仅隐私代际切换时暂停直播，历史回放不占用相机。
+bool cubee_settings_privacy_changing(struct cubee_settings *);
 // 正在等待业务接单确认的请求也占用唯一的属性执行位置。
 bool cubee_settings_busy(struct cubee_settings *);
 // 只读已提交的策略，不触发硬件查询。

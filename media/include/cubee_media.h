@@ -13,6 +13,8 @@ struct cubee_media_options {
     const char *board_config_path;
     // socket_path 用于同机进程通信，不是公网监听地址。
     const char *socket_path;
+    // 仅在 open 期间借用，后端必须在放行任何输出前验证并应用完整策略。
+    const struct cubee_zones *zones;
 };
 
 // 画质和编码共同选择副路配置。与主路规格完全匹配时由 Go 复用主路。

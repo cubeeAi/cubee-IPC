@@ -88,19 +88,19 @@ int cubee_local_io(int fd, void *buffer, size_t bytes, bool send_data, int64_t d
 
 // CCP1 的检测结果最多包含 32 个目标，关闭检测和设置 OSD 不带返回体。
 // 先检查协议上限和调用方容量，再读取数据。
-// 请求只有一个操作字节和不超过三十二字节的参数区。
+// 旧操作仍限三十二字节，只有完整区域配置使用独立的载荷预算。
 // 异常操作码在接触设备之前拒绝。
 static int cubee_device_request(struct cubee_capture *c, unsigned op, const void *in, size_t len,
                           void *out, size_t capacity, size_t *written)
 {
-    if (!c || !op || op>6 || len>32 || (len && !in) || (capacity && !out)) return -EINVAL;
+    if (!c || !op || op>CUBEE_ZONE_OP || len>(op==CUBEE_ZONE_OP ? CUBEE_ZONE_LIMIT : 32) || (len && !in) || (capacity && !out)) return -EINVAL;
     if (written) *written=0;
     if (!cubee_capture_running(c)) return -ENODEV;
     int fd = cubee_local_connect(c->cfg.socket_path,".control");
     if (fd<0) return fd;
     // 首部其余保留位通过零初始化清空。
     // 长度是输入参数字节数，不含首部。
-    uint8_t packet[44] = {'C','C','P','1',(uint8_t)op};
+    uint8_t packet[12+CUBEE_ZONE_LIMIT] = {'C','C','P','1',(uint8_t)op};
     cubee_put32(packet+8,(uint32_t)len);
     if (len) memcpy(packet+12,in,len);
     int64_t end = cubee_clock_us(CLOCK_MONOTONIC)+3000000;
@@ -141,6 +141,23 @@ int cubee_capture_control(struct cubee_capture *c, unsigned op, const void *in, 
     int rc=sample && atomic_load(&c->detection_held) ? -EBUSY :
            cubee_device_request(c,op,in,len,out,capacity,written);
     pthread_mutex_unlock(&c->detection_lock);
+    return rc;
+}
+
+// 隐私变更要求所有引用已归还，防止旧编码器发送已排队的画面。
+// 仅有直播引用时，侦测修改通过串行控制端点生效，不影响直播取流。
+// 未启动时保存内存快照，由第一份租约在公开视频端点前验证硬件。
+int cubee_capture_zones(struct cubee_capture *c, const struct cubee_zones *z)
+{
+    uint8_t data[CUBEE_ZONE_LIMIT];
+    size_t size = cubee_zones_encode(z,data);
+    if (!c || !size) return -EINVAL;
+    pthread_mutex_lock(&c->operation);
+    int rc = 0;
+    if (c->owners && (c->owners!=CUBEE_VIEWER || !cubee_privacy_equal(&c->zones,z))) rc = -EBUSY;
+    else if (c->owners) rc = cubee_device_request(c,CUBEE_ZONE_OP,data,size,NULL,0,NULL);
+    if (!rc) c->zones = *z;
+    pthread_mutex_unlock(&c->operation);
     return rc;
 }
 

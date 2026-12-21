@@ -317,7 +317,8 @@ int main(int argc, char **argv)
     struct cubee_runtime run={0};
     // listener 无效值区分尚未启动与有效的 fd 0。
     struct cubee_live_socket live = {.listener = -1};
-    struct cubee_media_options options;
+    struct cubee_media_options options={0}; // 兼容未配置区域的普通启动和独占诊断。
+    struct cubee_zones zones; // 栈上快照借给本次后端打开过程，后端自行复制。
     struct sigaction action;
     int listener=-1, result=1, socket_owned=0;
     const char *socket_path=NULL;
@@ -336,8 +337,18 @@ int main(int argc, char **argv)
         if (errno || *end || !seconds || seconds>30) { return 2; }
         run.probe=1;
         options.board_config_path=argv[2]; options.socket_path="/run/cubee-unused-camera-probe.sock";
-    } else if (argc==3) { options.board_config_path=argv[1]; options.socket_path=argv[2]; socket_path=argv[2]; }
-    else { fprintf(stderr,"usage: %s BOARD_CONFIG UNIX_SOCKET | --probe BOARD_CONFIG SECONDS\n",argv[0]); return 2; }
+    } else if (argc==3 || (argc==4 && !strcmp(argv[3],"--zones"))) {
+        // 旧服务不接受第四个参数。配置缺失时直接退出，不能退回无遮挡输出。
+        if (argc==4) {
+            // 父进程在启动前放入完整数据包，此时尚未建立任何媒体端点。
+            // 此路径只读取一次，后续的侦测更新改走控制通道。
+            int status=cubee_device_initial_zones(STDIN_FILENO,&zones);
+            if (close(STDIN_FILENO) || status) return 2; // 拒绝缺失、截断及未知版本。
+            options.zones=&zones; // 只传递已完整验证的快照。
+        }
+        options.board_config_path=argv[1]; options.socket_path=argv[2]; socket_path=argv[2];
+    }
+    else { fprintf(stderr,"usage: %s BOARD_CONFIG UNIX_SOCKET [--zones] | --probe BOARD_CONFIG SECONDS\n",argv[0]); return 2; }
     // 未接入消费者时不能把默认零当有效描述符。
     run.client=-1;
     memset(&action,0,sizeof(action)); action.sa_handler=cubee_signal;

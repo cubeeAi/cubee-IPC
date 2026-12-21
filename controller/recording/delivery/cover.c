@@ -1,6 +1,35 @@
 // 封面仅缓存帧内截图。上传授权和网络逻辑归设备层，录像层不保存临时凭据。
 #include "runner.h"
 
+// 设备只有一份录像策略。锁限于隐私提交与实际有界 PUT，不持有目录锁或等待 MQTT。
+// 重启时先从属性恢复代际，再开放报告线程，旧文件的缺省代际为零。
+static pthread_mutex_t cubee_policy_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t cubee_privacy_epoch;
+
+// 更新者在原子保存策略前等待旧上传结束。调用者保证不在此锁内申请上传授权。
+void cubee_cover_policy_begin(void)
+{
+    pthread_mutex_lock(&cubee_policy_lock);
+}
+
+// 提交新代际或回滚到仍有效的代际，随后才允许下一张图片上传。
+void cubee_cover_policy_end(uint64_t epoch)
+{
+    cubee_privacy_epoch = epoch;
+    pthread_mutex_unlock(&cubee_policy_lock);
+}
+
+// 仅在配置已同步且持有策略锁时检查，防止校验与 PUT 之间变更策略。
+bool cubee_cover_current(const struct cubee_cover *cover)
+{
+    return cover->privacy_epoch == cubee_privacy_epoch;
+}
+
+void cubee_cover_policy_release(void)
+{
+    pthread_mutex_unlock(&cubee_policy_lock);
+}
+
 // JPEG 的 SOF 包含真实尺寸。只接受可解析的单帧 1920×1080 以内图片。
 static bool cubee_jpeg(const uint8_t *p, size_t n)
 {
@@ -95,7 +124,8 @@ static int cubee_cover_read(struct cubee_directory *d, const char *id, struct cu
     // 验证版本、图片身份和大小后再恢复上传进度。
     // 卡内声明不能突破重试上限或指定网络地址。
     if (!FIELDS(v,"schemaVersion","recordingId","pts","size","sha256","requestId","requestTs","mediaRef",
-        "expiresAt","attempts","nextAt","done","result","resultSent") ||
+        "expiresAt","attempts","nextAt","done","result","resultSent","privacyEpoch") ||
+        !cubee_uint(v,"privacyEpoch",UINT64_MAX,&c->privacy_epoch,true) ||
         yyjson_get_uint(GET(v,"schemaVersion")) != 1 || !TEXT(v,"recordingId",c->recording_id) ||
         !cubee_logical(c->recording_id) || !cubee_uint(v,"pts",UINT64_MAX,&c->pts,false) || !c->pts ||
         !cubee_uint(v,"size",5242880,&size,false) || !size || !TEXT(v,"sha256",c->sha256) ||
@@ -138,6 +168,7 @@ static int cubee_cover_write(struct cubee_directory *d, const struct cubee_cover
     // 状态和结果共享同一模式版本。
     // 可选的请求字段仅在授权流程启动后出现。
     bool ok = NUM(doc,v,"schemaVersion",1) && STR(doc,v,"recordingId",c->recording_id) &&
+        (!c->privacy_epoch || NUM(doc,v,"privacyEpoch",c->privacy_epoch)) &&
         NUM(doc,v,"pts",c->pts) && NUM(doc,v,"size",c->size) && STR(doc,v,"sha256",c->sha256) &&
         (!*c->request_id || STR(doc,v,"requestId",c->request_id)) &&
         (!c->request_ts || NUM(doc,v,"requestTs",c->request_ts)) &&
@@ -251,7 +282,7 @@ int cubee_store_cover(struct cubee_recorder *r, const struct cubee_index *x)
     // 过期或损坏的候选直接释放。
     if (!cubee_contains(x,r->jpeg_pts) || !cubee_jpeg(r->jpeg,r->jpeg_size)) rc = -EBADMSG;
     if (!rc) {
-        struct cubee_cover c = {.size=r->jpeg_size,.pts=r->jpeg_pts};
+        struct cubee_cover c = {.size=r->jpeg_size,.pts=r->jpeg_pts,.privacy_epoch=r->opt.privacy_epoch};
         // 本地图片用物理身份定位。
         // 网络授权使用跨文件稳定的逻辑身份。
         strcpy(c.file_id,x->id);
@@ -483,7 +514,9 @@ int cubee_cover_update(const struct cubee_storage_options *o, const struct cubee
     // 先比对原始身份、采集时间和摘要。
     struct cubee_cover prior;
     rc = cubee_cover_read(&d,c->file_id,&prior);
-    if (!rc && (!EQ(prior.recording_id,c->recording_id) || prior.pts != c->pts || !EQ(prior.sha256,c->sha256))) rc = -ESTALE;
+    // 上传进度不能为旧图补写新的隐私代际。
+    if (!rc && (!EQ(prior.recording_id,c->recording_id) || prior.pts != c->pts ||
+        prior.privacy_epoch != c->privacy_epoch || !EQ(prior.sha256,c->sha256))) rc = -ESTALE;
     // 仅覆盖状态文件，不改变原图。
     // 写入错误优先于随后关闭的错误。
     if (!rc) rc = cubee_cover_write(&d,c);

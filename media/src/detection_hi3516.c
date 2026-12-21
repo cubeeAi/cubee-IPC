@@ -251,7 +251,8 @@ static int cubee_detector_open(struct cubee_detector *s, int objects)
 }
 
 // CCP1 操作 4 的版本化结果头固定 12 字节；单个有效观察也可以包含零个框。
-int cubee_detector_read(struct cubee_detector **owner, const unsigned char *policy, unsigned char *out, size_t cap,
+int cubee_detector_read(struct cubee_detector **owner, const struct cubee_zones *zones,
+                        const unsigned char *policy, unsigned char *out, size_t cap,
                         size_t *written)
 {
     // 入参版本和长度已经过 dispatch 配对校验；旧调用者只需要九字节框。
@@ -272,6 +273,8 @@ int cubee_detector_read(struct cubee_detector **owner, const unsigned char *poli
         *owner = calloc(1, sizeof(**owner));
         if (!*owner)
             return -ENOMEM;
+        // 只有当前实例读取掩码，控制线程更换选区时先释放整个旧实例。
+        cubee_motion_zones(&(*owner)->motion,zones);
         int rc = cubee_detector_open(*owner, objects);
         if (rc) {
             int cleanup = cubee_detector_close(owner); // 释放异常比初始装载错误更需优先暴露。

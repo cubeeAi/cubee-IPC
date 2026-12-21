@@ -49,6 +49,8 @@ int cubee_view_poll(struct cubee_view **slot, struct cubee_journal *journal);
 // 用于互斥检查，空槽及普通直播均返回 false。
 bool cubee_view_playback(struct cubee_view *slot);
 void cubee_view_cancel(struct cubee_view *slot);
+// 更新实时观看的暂停请求，返回仍可能持有相机的状态，回放始终为假。
+bool cubee_view_hold(struct cubee_view *slot, bool hold);
 // 仅在控制日志失败或进程退出时使用，未完成命令保留在持久化日志供恢复。
 int cubee_view_discard(struct cubee_view **slot);
 
