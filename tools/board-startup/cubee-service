@@ -9,19 +9,23 @@ set -eu
 cubee_check() {
     [ "$(id -u)" = 0 ] || { cubee_fail 'root is required'; return 1; }
     cubee_private "$CUBEE_ETC/runtime.conf" || { cubee_fail 'private runtime configuration required'; return 1; }
-    cubee_private "$CUBEE_ETC/device-secret" || { cubee_fail 'private device credential required'; return 1; }
+    # 无法读取独立身份时停止，避免用公共模板联网。
+    if [ -n "${CUBEE_FACTORY_DIR:-}" ]; then
+        cubee_factory_id || { cubee_fail 'factory identity required'; return 1; }
+    fi
+    cubee_private "$CUBEE_IDENTITY/device-secret" || { cubee_fail 'private device credential required'; return 1; }
     # 目录权限也要校验，不能只检查文件。
     [ "$(stat -c %u:%a "$CUBEE_ETC")" = 0:700 ] || return 1
     # 密钥必须是一行非空、有限长度的可打印数据。
     # read -r 保留原内容，不解释 shell 转义。
-    [ "$(wc -c < "$CUBEE_ETC/device-secret")" -le 513 ] || return 1
-    [ "$(wc -l < "$CUBEE_ETC/device-secret")" = 1 ] || return 1
-    [ -s "$CUBEE_ETC/device-secret" ] || return 1
-    IFS= read -r cubee_check_secret < "$CUBEE_ETC/device-secret" || return 1
+    [ "$(wc -c < "$CUBEE_IDENTITY/device-secret")" -le 513 ] || return 1
+    [ "$(wc -l < "$CUBEE_IDENTITY/device-secret")" = 1 ] || return 1
+    [ -s "$CUBEE_IDENTITY/device-secret" ] || return 1
+    IFS= read -r cubee_check_secret < "$CUBEE_IDENTITY/device-secret" || return 1
     [ -n "$cubee_check_secret" ] || return 1
     # 格式检查完成立即移除临时密钥变量。
     unset cubee_check_secret
-    if LC_ALL=C grep -q '[^ -~]' "$CUBEE_ETC/device-secret"; then return 1; fi
+    if LC_ALL=C grep -q '[^ -~]' "$CUBEE_IDENTITY/device-secret"; then return 1; fi
     # 清单不能替代可执行文件与配置的实际存在性检查。
     [ -x "$CUBEE_APP" ] && [ -r "$CUBEE_APP_CONFIG" ] || return 1
     [ -x "$CUBEE_PREFIX/bin/busybox-net" ] || return 1

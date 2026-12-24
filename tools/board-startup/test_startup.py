@@ -203,6 +203,27 @@ case "$*" in '-o -4 addr show dev eth0') cat "$FIXTURE_ROOT/current-address";; e
         # 权限错误也不能把密钥写入输出。
         self.assertNotIn('test-only-credential',result.stdout+result.stderr)
 
+    # 新镜像即使保留旧凭据也不允许回退。仅编号进入运行配置。
+    # 用临时卷模拟挂载，确认损坏编号不会注入 JSON。
+    def test_factory_identity(self):
+        folder = self.root/'factory'
+        folder.mkdir(mode=0o700)
+        self.config += f'CUBEE_FACTORY_DIR={folder}\n'
+        self.write_config()
+        self.assertNotEqual(self.call('cubee-service','check').returncode, 0)
+        for key, value in [('device-id', 'cam-001'), ('device-secret', 'secret-for-test')]:
+            (folder/key).write_text(value+'\n')
+            (folder/key).chmod(0o600)
+        original = self.root/'app.json'
+        original.write_text('{"device_id": "@CUBEE_DEVICE_ID@"}\n')
+        result = self.call('cubee-service','check')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        subprocess.run(['sh','-ec','. "$CUBEE_PREFIX/libexec/common.sh"; cubee_main_config'],env=self.env,check=True)
+        self.assertEqual((self.run/'device.json').read_text(), '{"device_id": "cam-001"}\n')
+        self.assertIn('@CUBEE_DEVICE_ID@',original.read_text())
+        (folder/'device-id').write_text('bad&sn\n')
+        self.assertNotEqual(self.call('cubee-service','check').returncode, 0)
+
     # test_existing_process_is_not_restarted_and_no_network_action 模拟已有手工进程。
     # 使用本用例创建的 sleep 代表匹配的执行文件与 PID。
     # 该用例改读真实 proc，仅用于核对这个已知子进程。

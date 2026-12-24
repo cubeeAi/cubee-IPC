@@ -18,8 +18,10 @@ case " $(cat "$CUBEE_PROC/cmdline") " in *" mem=64m "*) ;; *) exit 1;; esac
 if cubee_app_running || pidof cubee-ipc >/dev/null; then cubee_fail 'another MAIN already exists'; exit 1; fi
 # 读取前再次核对密钥权限。
 # 凭据是受限单行数据，不作为 shell 源码执行或写入命令参数。
-cubee_private "$CUBEE_ETC/device-secret" || exit 1
-IFS= read -r CUBEE_DEVICE_SECRET < "$CUBEE_ETC/device-secret"
+# 仅新分区布局需要从本机只读身份卷填充编号。
+cubee_main_config || exit 1
+cubee_private "$CUBEE_IDENTITY/device-secret" || exit 1
+IFS= read -r CUBEE_DEVICE_SECRET < "$CUBEE_IDENTITY/device-secret"
 [ -n "$CUBEE_DEVICE_SECRET" ] && [ "${#CUBEE_DEVICE_SECRET}" -le 512 ] || exit 1
 # 密钥只导出给 MAIN。
 # 采集模块单独构造媒体子进程环境，凭据不会传给媒体进程。

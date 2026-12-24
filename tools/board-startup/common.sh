@@ -12,6 +12,31 @@ PATH="$CUBEE_PREFIX/bin:${CUBEE_SYSTEM_PATH:-/sbin:/bin:/usr/sbin:/usr/bin}"
 export PATH CUBEE_PREFIX CUBEE_ETC CUBEE_RUN CUBEE_PROC CUBEE_SYS
 # 新建状态和临时文件默认只允许所有者访问。
 umask 077
+
+# 旧系统从私有配置目录读取凭据。新镜像显式指定只读出厂卷，
+# 缺卷或身份无效时拒绝启动，不能回退到根文件系统中的其他身份。
+CUBEE_IDENTITY=${CUBEE_FACTORY_DIR:-$CUBEE_ETC}
+# cubee_factory_id 只接受适合作为 JSON 字符串字面量的单行编号。
+# 卷根和文件的所有权由制包工具固定，编号和密钥均不得作为脚本执行。
+cubee_factory_id() {
+    [ "$(stat -c %u:%a "$CUBEE_IDENTITY")" = 0:700 ] || return 1
+    cubee_private "$CUBEE_IDENTITY/device-id" || return 1
+    [ "$(wc -c < "$CUBEE_IDENTITY/device-id")" -le 129 ] || return 1
+    IFS= read -r cubee_sn < "$CUBEE_IDENTITY/device-id" || return 1
+    case "$cubee_sn" in ''|*[!A-Za-z0-9_-]*) return 1;; esac
+    [ "$(wc -c < "$CUBEE_IDENTITY/device-id")" -eq "$((${#cubee_sn} + 1))" ]
+}
+
+# cubee_main_config 在私有运行目录派生本次配置，保留受安装清单保护的公共模板。
+# 这里只替换经过字符白名单检查的编号，密钥仍单独读取，不写入 JSON。
+cubee_main_config() {
+    [ -n "${CUBEE_FACTORY_DIR:-}" ] || return 0
+    cubee_factory_id || return 1
+    grep -q '"device_id": "@CUBEE_DEVICE_ID@"' "$CUBEE_APP_CONFIG" || return 1
+    sed "s/@CUBEE_DEVICE_ID@/$cubee_sn/" "$CUBEE_APP_CONFIG" > "$CUBEE_RUN/device.json.tmp" || return 1
+    mv "$CUBEE_RUN/device.json.tmp" "$CUBEE_RUN/device.json" || return 1
+    CUBEE_APP_CONFIG=$CUBEE_RUN/device.json
+}
 # cubee_fail 输出上下文并返回失败。
 # 调用方决定是否终止当前服务。
 cubee_fail() { printf 'Cubee: %s\n' "$*" >&2; return 1; }
