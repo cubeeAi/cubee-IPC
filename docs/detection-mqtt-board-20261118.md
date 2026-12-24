@@ -28,4 +28,4 @@
 - 在同一块板上，用正式 C 后处理比较同一份 64×64 局部亮度变化和同一候选分数 0.20。灵敏度 0、50 均没有移动或人形命中，100 得到强移动及 1 个人形框。另在 ARM 上运行正式 Go 自动确认算法，用受控强弱观察核对强信号即时通过、弱信号两帧确认、重复单帧干扰后仅该类收紧到三帧、连续两个干净窗口后恢复，以及采集时钟中断重新预热。
 - 收尾时板上已恢复人形、车辆、宠物，灵敏度 50，自动关闭。全时录像、录音及 600 秒片长保留。MAIN 安装清单通过校验。
 
-[实板数值记录](../build/detection-mqtt-0312/board-final.txt) · [平台回执](../build/detection-mqtt-0312/platform-done.txt)
+实板数值记录（本地记录 `build/detection-mqtt-0312/board-final.txt`） · 平台回执（本地记录 `build/detection-mqtt-0312/platform-done.txt`）

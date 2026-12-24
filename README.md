@@ -1,12 +1,52 @@
-# cubee-IPC
+# CubeeIPC · 桌面网络摄像头
 
-Cubee IPC 摄像头设备端软件，面向海思平台，提供实时音视频、设备控制、TF 卡录像与录像回放。
+[English](README_EN.md) · [快速开始](#快速开始) · [硬件](docs/board-baseline.md) · [开发与测试](docs/development.md) · [协议](docs/interfaces.md) · [参与贡献](CONTRIBUTING.md)
 
-设备端由 **C 主控**与 **C 媒体服务**组成，当前适配 **Hi3516CV610 + SC4336P**，目标系统为 ARMv7 Linux musl。主控使用 LiveKit 官方 C 协议绑定和可交叉编译的 WebRTC C 核心，媒体服务独占海思 MPP。构建入口、源码分层和依赖版本分别见[开发说明](docs/development.md)、[主控模块](controller/README.md)和[第三方组件](THIRD_PARTY.md)。
+CubeeIPC 是运行在 **海思 Hi3516CV610 + SC4336P** 上的摄像头应用。它把音视频实时传给观看端，在 TF 卡上保存全时或事件录像，还能按时间回看和导出片段。主控与媒体服务均使用 C11，目标系统为 ARMv7 Linux musl。
+
+| 桌面机身 | 机头内部 |
+| :---: | :---: |
+| ![CubeeIPC R3 白色机身与可调转轴](docs/images/r3.webp) | ![背面视角的镜头板、排线和拾音器](docs/images/inside.webp) |
+
+*R3 外壳设计渲染图。镜头、拾音器与走线为装配示意。*
+
+**第一次来，建议先在 Linux 上跑主机测试。** 无需开发板、摄像头或 Cubee 账号。实机运行需要匹配的海思 SDK、已启动的板卡系统和兼容的服务端。仓库提供设备应用源码，不含整机刷机镜像、检测模型、平台后端、设备身份或密钥。
+
+## 快速开始
+
+在 Linux 或 WSL2 的 Bash 中准备 Git、Make、CMake 3.20+、Ninja、C11 编译器、Python 3.12+ 和 OpenSSL 命令行工具。第一次构建需要联网拉取[固定版本的依赖](scripts/prepare-controller-deps.sh)。后续构建可复用已验证的本地依赖。
+
+```sh
+git clone https://github.com/cubeeAi/cubee-IPC.git
+cd cubee-IPC
+make test-controller
+make build-media
+ctest --test-dir build/media-host --output-on-failure
+./build/host/cubee-ipc --config configs/device.example.json
+./build/host/cubee-ipc --probe-rtc
+```
+
+两组测试通过后，最后两条命令分别校验示例配置和本地 WebRTC 协商能力。正常时能看到以下输出。
+
+```text
+configuration loaded device_id=ipc-example-001
+Local LiveKit protobuf and WebRTC offers: H264 H265 Opus SCTP
+```
+
+主机媒体服务使用 stub 后端。测试能检查协议、文件格式和部分异常恢复，无法验证镜头采集、硬件编码或真实对讲。要验证跨端链路，继续阅读[开发与验证](docs/development.md)。
+
+## 选择下一步
+
+| 目标 | 需要准备 | 入口 |
+| --- | --- | --- |
+| 在电脑上修改功能 | 主机依赖和合成测试数据 | [主控](controller/README.md) · [贡献指南](CONTRIBUTING.md) |
+| 在板上采集和编码 | 匹配的内核、MPP、SC4336P 模组与 ARM musl 工具链 | [硬件基线](docs/board-baseline.md) · [构建说明](docs/development.md#armv7-交叉编译) |
+| 实时观看与控制 | 已授权设备身份、MQTT 服务、兼容平台和 LiveKit | [通信与媒体协议](docs/interfaces.md) · [配置样例](configs/device.example.json) |
+| TF 卡录像和回看 | 已备份的 FAT32 卡、录像许可，目标检测另需兼容模型 | [录像和回放](docs/playback.md) · [片段导出](docs/recording-export-webrtc.md) |
 
 ## 功能与验收范围
 
-[MAIN 0.3.57](docs/c-controller.md#main-0357-实板升级) 已安装到 CB-CAM-001 的应用 B 槽，由原监督服务启动。[遮挡实测](docs/vpss-cover-20261221.md)记录了主副路、封面、侦测输入与媒体重启后的首帧。
+[MAIN 0.3.57](docs/c-controller.md#main-0357-实板升级) 已在 CB-CAM-001 上完成实板短测。[遮挡实测](docs/vpss-cover-20261221.md)记录了主副路、封面、侦测输入与媒体重启后的首帧。
 
 | 能力 | 当前实现 |
 | --- | --- |
@@ -66,25 +106,7 @@ flowchart TB
 
 板级参数位于 `boards/`，OpenIPC 系统集成入口位于 `firmware/openipc/`。仓库当前提供应用层组件，板卡与 SDK 配套关系见[板卡基线](docs/board-baseline.md)。
 
-## 快速开始
-
-### 开发环境
-
-在 Linux 或 WSL2 的 Bash 中准备 Git、Make、CMake 3.20+、Ninja、C11 编译器、Python 3.12+ 和 OpenSSL 命令行工具。首次主控构建会按[准备脚本](scripts/prepare-controller-deps.sh)从上游取回固定提交。后续构建复核 `third_party/` 内已有依赖。
-
-### 主机构建与检查
-
-```sh
-git clone https://github.com/cubeeAi/cubee-IPC.git
-cd cubee-IPC
-make test-controller
-make build-media
-./build/host/cubee-ipc --probe-rtc
-```
-
-`make test-controller` 包含 `make build-controller` 和 CTest。仅构建时可单独执行 `make build-controller`。主控输出为 `build/host/cubee-ipc`，主机媒体服务位于 `build/media-host/`，使用 stub 后端。`--probe-rtc` 离线创建本地 WebRTC 描述，无需平台凭据。
-
-### ARMv7 构建
+## ARMv7 构建
 
 准备与板卡匹配的 ARM musl 工具链和海思 MPP SDK。以下命令使用[开发环境脚本](scripts/setup-dev-env.py)已经安装的工具链。实际归档、SDK 路径、QEMU 和隔离 SFU 验证见[开发说明](docs/development.md)。
 
@@ -144,6 +166,14 @@ docs/               设计、协议与验证记录
 | 录像与回放 | [本地录像](docs/interfaces.md#本地录像接口) · [设备端回放](docs/playback.md) |
 | 开发与协作 | [路线图](docs/roadmap.md) · [编码规范](AGENTS.md) |
 
+## 参与项目
+
+遇到问题可先查阅[贡献指南](CONTRIBUTING.md)，再提交包含最小复现步骤的 [Issue](https://github.com/cubeeAi/cubee-IPC/issues)。涉及设备访问、音视频或凭据的安全问题请按[安全报告说明](SECURITY.md)私下反馈。
+
+部分历史记录引用了需要权限的上游平台仓库和开发机路径。构建与协议请以本仓库的[开发说明](docs/development.md)、[接口约定](docs/interfaces.md)和配置样例为准。
+
 ## 依赖与许可
+
+Copyright 2026 CubeeIPC contributors. 本项目自有代码与文档采用 [Apache License 2.0](LICENSE)，署名见 [NOTICE](NOTICE)。
 
 第三方组件的来源、固定版本、许可证和 NOTICE 见 [THIRD_PARTY.md](THIRD_PARTY.md) 与 [licenses/](licenses/)。厂商 SDK 和交叉工具链由开发者自行准备，不随源码仓库分发。

@@ -59,4 +59,4 @@ CPU 以整板双核合计为 100%，扣除 I/O wait，含同板的回放测试�
 
 Go 产品包已通过竞态测试和 vet，主机 C 测试通过。按本次发布的源码重建 ARMv7 主控与媒体程序，SHA-256 均与板上运行进程一致。测试结束时录像与检测继续运行，服务安装清单检查通过。本轮复核针对检测版 0.3.5；工作区同时进行的 OSD 修改独立于该板测构建。
 
-[实测计数及复算脚本](../build/recording-detection-20261118/evidence.zip) · [统计结果 JSON](../build/recording-detection-20261118/results.json) · [接口约定](interfaces.md) · [此前的录像队列诊断](recording-gap-20261118.md)
+实测计数及复算脚本（本地记录 `build/recording-detection-20261118/evidence.zip`） · 统计结果 JSON（本地记录 `build/recording-detection-20261118/results.json`） · [接口约定](interfaces.md) · [此前的录像队列诊断](recording-gap-20261118.md)

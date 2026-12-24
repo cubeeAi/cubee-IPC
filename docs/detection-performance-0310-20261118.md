@@ -45,4 +45,4 @@
 
 开发机保留正式发布包、0.3.9 回退所需的原程序及数值证据。板上删除了两份早期媒体测试程序、已核对的旧发布缓存与回退备份，以及本轮 USB 和 tmpfs 临时文件。清理前后 NAND 可用空间由 2,452 KiB 升至 3,152 KiB，USB 增加 63,904 KiB。收尾复核时 NAND 可用 3,164 KiB。录像 TF 上的操作为只读审计。
 
-[本轮数值证据与复算脚本](../build/detection-board-ab-20261118-2100/evidence.zip) · [正式发布包](../build/detection-board-ab-20261118-2100/release-0310-final.tgz) · [此前检测集成验收](recording-detection-20261118.md)
+本轮数值证据与复算脚本（本地记录 `build/detection-board-ab-20261118-2100/evidence.zip`） · 正式发布包（本地记录 `build/detection-board-ab-20261118-2100/release-0310-final.tgz`） · [此前检测集成验收](recording-detection-20261118.md)

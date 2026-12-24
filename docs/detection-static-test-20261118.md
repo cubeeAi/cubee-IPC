@@ -38,7 +38,7 @@
 
 ## 复核本次结果
 
-工作目录为 `build/detection-synthetic-20261118/`。[六图结果总览](../build/detection-synthetic-20261118/board-640/overview.jpg)和[证据包](../build/detection-synthetic-20261118/evidence.zip)保留了本次样例。包内有原图、生成提示词、人工标注、三档浮点与一档实板逐框 JSON、板端日志及本次探针和评分脚本。使用厂家原包提供模型。
+工作目录为 `build/detection-synthetic-20261118/`。六图结果总览（本地记录 `build/detection-synthetic-20261118/board-640/overview.jpg`）和证据包（本地记录 `build/detection-synthetic-20261118/evidence.zip`）保留了本次样例。包内有原图、生成提示词、人工标注、三档浮点与一档实板逐框 JSON、板端日志及本次探针和评分脚本。使用厂家原包提供模型。
 
 - 厂家 `07_NPU开发配套资料/01_测试例程/02_目标检测/yolo.zip` 内的 `yolo/onnx_model/yolov8n_cpu.onnx`，SHA-256 为 `7f8477d4a161301fddc1e0d14ced7afc42d2b0749e02aef88d04419e56bf070b`。640 使用原图，320/416 沿用权重并重建相应尺寸的网格、步长常量与输入输出尺寸。小尺寸实板 INT8 模型仍待转换和对照。
 - 同一包的 `yolo/model/yolov8_cpu_original.om`，SHA-256 为 `70b787fbaaaea957e8412818d39c501cb7b429cfbae62f2e3a8518d145fb5e5d`。实板输入为 640×640，检测输出为 1×84×8400。六帧输入拼接后的 SHA-256 为 `6eb6f3b79fd36677f1b23da3948348a558b03a8f9b0cec337676d143953ade0c`。
