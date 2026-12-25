@@ -25,10 +25,11 @@ int cubee_audio_sdk(const char *stage, td_s32 result)
     return -EIO;
 }
 
-// 对讲下行优先低延迟，音频输出使用正常0 dB电平；输入队列保持更宽裕。
+// 对讲下行优先低延迟，AO留出驱动余量；输入队列保持更宽裕。
 // AO帧数取SDK允许的下限2，AI仍保留5帧以保护本地录音采集。
+// -6 dB比早期诊断值-12 dB响6 dB，又比0 dB留出余量，避免音量够却先过驱。
 enum { CUBEE_AUDIO_INPUT_FRAMES=5, CUBEE_AUDIO_OUTPUT_FRAMES=2,
-       CUBEE_AUDIO_OUTPUT_VOLUME_DB=0 };
+       CUBEE_AUDIO_OUTPUT_VOLUME_DB=-6 };
 
 // cubee_audio_attributes 固定本板 PCM 格式，AI 与 AO 使用共享时钟。
 // AI 保留五个二十毫秒缓冲承受采集调度抖动，录音编码不能靠缩小队列换延迟。
@@ -100,8 +101,8 @@ int cubee_audio_base_start(struct cubee_audio_device *s)
     // 后续通道失败仍须关闭已开的设备。
     // 准备收音时 AO 只负责共享时钟。
     // 输出先静音，避免初始化噪声外放。
-    // 对讲使用0 dB正常输出；-12 dB只是早期提示音诊断的保守电平，听感偏小。
-    // 保留驱动允许的+6 dB余量，不靠把Codec和AO同时推到上限来制造失真响度。
+    // 早期-12 dB提示音诊断电平听感偏小，0 dB又可能把低余量负载推到破音。
+    // 先用-6 dB留出模拟余量；Codec仍为0 dB，不靠把两级同时推满换响度。
     s->ao = 1;
     if (cubee_audio_sdk("AO volume", ss_mpi_ao_set_volume(0, CUBEE_AUDIO_OUTPUT_VOLUME_DB)) ||
         cubee_audio_sdk("AO mute", ss_mpi_ao_set_mute(0, TD_TRUE, &fade)) ||
