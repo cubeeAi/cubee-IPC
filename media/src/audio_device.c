@@ -25,15 +25,15 @@ int cubee_audio_sdk(const char *stage, td_s32 result)
     return -EIO;
 }
 
-// 对讲下行优先低延迟，AO留出驱动余量；输入队列保持更宽裕。
-// AO帧数取SDK允许的下限2，AI仍保留5帧以保护本地录音采集。
+// 对讲下行优先稳定连续，AO保留驱动余量；输入输出队列均取5帧。
+// 实板把AO降到2帧后偶发播空吞字，实时链路需要100 ms缓冲吸收到达抖动。
 // -6 dB比早期诊断值-12 dB响6 dB，又比0 dB留出余量，避免音量够却先过驱。
-enum { CUBEE_AUDIO_INPUT_FRAMES=5, CUBEE_AUDIO_OUTPUT_FRAMES=2,
+enum { CUBEE_AUDIO_INPUT_FRAMES=5, CUBEE_AUDIO_OUTPUT_FRAMES=5,
        CUBEE_AUDIO_OUTPUT_VOLUME_DB=-6 };
 
 // cubee_audio_attributes 固定本板 PCM 格式，AI 与 AO 使用共享时钟。
-// AI 保留五个二十毫秒缓冲承受采集调度抖动，录音编码不能靠缩小队列换延迟。
-// AO 只保留两个二十毫秒驱动帧，减小对讲下行从解码到出声的固定排队。
+// AI 五个二十毫秒缓冲承受采集调度抖动，录音编码不能靠缩小队列换延迟。
+// AO 也保留五个二十毫秒驱动帧；两帧在实板曾导致断续吞字，稳定性优先。
 // cubee_audio_attributes 返回零初始化的值副本。
 // 采样率与标准 Opus 适配器一致。
 // 位宽不依赖编译器结构体默认值。
