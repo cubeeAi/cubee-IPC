@@ -1,5 +1,5 @@
 // 先证明每条目录链和文件链的完整性，再生成修复计划。
-// 遇到交叉链接、截断需求和长孤链时不推测数据归属。
+// 只恢复声明链最后一簇缺失的 FAT 终止项；其他截断、交叉链接和长孤链不推测数据归属。
 // 录像文件的原始簇链和文件名始终由现有目录决定，快检不会创建替代索引。
 // 双 FAT 的任一副本存在歧义时整卷保留现场，不能仅凭副本序号挑选。
 #include "fat.h"
@@ -43,7 +43,9 @@ static const char *cubee_claim(struct cubee_scan *s, uint32_t cluster, uint32_t 
         if (err) return err;
     }
     *next = cubee_le32(s->window[0]+(cluster-s->first)*4) & CUBEE_MASK;
-    if (*next < CUBEE_END && (*next < 2 || *next >= h->clusters+2)) return invalid;
+    // 零值可能是文件最后一簇缺失终止项；是否能恢复由链长度决定。
+    // 其他小于链尾标记的越界簇号仍是损坏，不能当作正常链接。
+    if (*next && *next < CUBEE_END && (*next < 2 || *next >= h->clusters+2)) return invalid;
     return NULL;
 }
 
@@ -53,8 +55,9 @@ static const char *cubee_chain(struct cubee_scan *s, uint32_t cluster, uint32_t 
     const char *bad = "fat_file_truncation_required";
     // 末簇可能只有部分字节属于文件，其余仍属于该文件的分配空间。
     // 零长度文件可以没有数据簇，存在矛盾分配时不替已有目录项清理链。
-    // 当终点提前出现会缺失录像数据，超长链则需要修改现有文件链。
-    // 两种修法均超出自动操作范围，调用方用同一稳定原因提示需要处理。
+    // 声明中的最后一簇可能因掉电只留下目录项而丢失 FAT 分配，
+    // 此时目录和簇内容仍明确属于该文件，补回链尾不会截掉已声明的数据。
+    // 提前结束、连续缺失和超长链仍必须停止，不能猜测数据归属或修改文件长度。
     uint32_t bytes = s->h->cluster_size*512;
     uint32_t count = size/bytes + (size%bytes != 0);
     // 空文件链以 0 表示没有分配，非零起点可能来自中途提交或目录损坏。
@@ -64,7 +67,11 @@ static const char *cubee_chain(struct cubee_scan *s, uint32_t cluster, uint32_t 
     for (uint32_t i = 0; i < count; ++i) {
         const char *err = cubee_claim(s,cluster,&cluster,bad);
         if (err) return err;
-        if ((cluster >= CUBEE_END) != (i+1 == count)) return bad;
+        bool last = i+1 == count;
+        if (cluster == 0) {
+            // 只有最后一簇缺失终止项可恢复；中间断链没有可验证的后续归属。
+            if (!last) return bad;
+        } else if ((cluster >= CUBEE_END) != last) return bad;
     }
     return NULL;
 }
@@ -223,8 +230,15 @@ static const char *cubee_compare(struct cubee_scan *s, uint32_t pos, unsigned j,
         // 未引用的整链可能仍可人工找回文件，只允许孤立的末簇元数据修整。
         if (cluster == 1) {
             for (unsigned i = 0; i < h->copies; ++i) target[i][7] |= 8;
-        } else if (cluster >= 2 && !(s->used[cluster/8] & (1u<<(cluster%8))) &&
-                   (a&CUBEE_MASK) != CUBEE_BAD) {
+        } else if (cluster >= 2 && (s->used[cluster/8] & (1u<<(cluster%8)))) {
+            // 链验证接受的“最后一簇缺失终止项”在两副本中都读成零。
+            // 只给已登记占用的簇补链尾，保留原目录和声明的文件长度；
+            // 空闲孤簇仍走下方回收，不能借这条路径恢复未知归属的数据。
+            for (unsigned i = 0; i < h->copies; ++i) {
+                unsigned char *p = target[i]+4*k;
+                if (!(cubee_le32(p) & CUBEE_MASK)) cubee_put(p,cubee_le32(p) | CUBEE_END);
+            }
+        } else if (cluster >= 2 && (a&CUBEE_MASK) != CUBEE_BAD) {
             // 链状孤簇可能是断开目录引用的旧文件，不自动回收。
             ++*available;
             if ((a&CUBEE_MASK) && (a&CUBEE_MASK) < CUBEE_END) return "fat_orphan_data_recovery_required";

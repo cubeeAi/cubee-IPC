@@ -7,8 +7,11 @@
 // 发话能力和监听能力互相独立。
 // 扬声器不受本地麦克风开关控制。
 // 开启时仍要经过全双工能力检查。
-static const char *cubee_talk(struct cubee_voice *v,const struct cubee_voice_request *r)
+static const char *cubee_talk(struct cubee_voice *v,const struct cubee_voice_request *r,bool *waiting)
 {
+    // 只有控制循环需要等待轨道传播；停止路径不设置该输出。
+    // 等待时返回空指针且不打开扬声器或消耗 SID，由服务循环继续重试。
+    if (waiting) *waiting=false;
     if (r->enabled) {
         if (!(v->caps&2)) return "UNSUPPORTED_TYPE";
         if (!(v->caps&4)) return "DUPLEX_UNSUPPORTED";
@@ -28,19 +31,25 @@ static const char *cubee_talk(struct cubee_voice *v,const struct cubee_voice_req
         // 退休记录的上限作用于单次观看。
         // 满载时拒绝继续分配，避免旧授权重新生效。
         if (v->used_count>=64) return "BUSY";
-        strcpy(v->used[v->used_count++],r->value);
         // 由房间模块核对当前实际轨道来源。
         // 不能按客户端请求直接接通输出设备。
         int rc=cubee_room_talk(v->room,r->sender,r->value,true);
-        if (rc) return rc==-EACCES ? "TRACK_MISMATCH" : "MEDIA_ERROR";
+        if (rc) {
+            // -EACCES 在名册中尚看不到该轨道，可能只是信令传播落后于控制包。
+            // 控制循环保留 ACCEPTED 并在五秒内重试，不立即判成身份错误。
+            if (rc==-EACCES && waiting) { *waiting=true; return NULL; }
+            return rc==-EACCES ? "TRACK_MISMATCH" : "MEDIA_ERROR";
+        }
         // 若本机扬声器无法启动，立即撤销已递交的订阅。
         // 不能遗留一个无人消费的远端流。
         if (cubee_sound_talk(v->capture,true)) {
             cubee_room_talk(v->room,r->sender,r->value,false);
             return "MEDIA_ERROR";
         }
-        // 只有硬件和订阅申请都通过才记为活动方向。
-        // 最终成功还要等待实际 Opus 到达。
+        // 只有房间确认轨道归属且硬件订阅申请成功，才把 SID 计入退役列表。
+        // 传播延迟或授权失败不能污染该表，否则无状态重试同一 SID 会永久失败。
+        strcpy(v->used[v->used_count++],r->value);
+        // 扬声器方向和订阅已就绪，现在记录唯一活动发话者。
         strcpy(v->sid,r->value);
         strcpy(v->talker,r->sender);
         v->talk=true;
@@ -85,26 +94,40 @@ static bool cubee_same(const struct cubee_voice_request *a,const struct cubee_vo
 
 // 过期检查在精确重放之后执行；水位只在本会话结束时清除。
 // 画质和音频使用独立的容量，画质切换不能抢占停止对讲的请求窗口。
-// 同一次硬件开启可以对应多个独立请求号。
+// 同一次设备麦克风开启可以对应多个独立请求号。
 // 每个请求都需要单独的终态确认。
-static int cubee_finish_pending(struct cubee_voice *v,bool talk,const char *code)
+static int cubee_finish_pending(struct cubee_voice *v,const char *code)
 {
-    // 两个方向的准备等待互不占用名额。
-    // 监听可以在对讲尚未收到第一包时独立启动。
-    unsigned *count=talk ? &v->talk_pending : &v->mic_pending;
-    struct cubee_voice_reply **pending=talk ? v->talking : v->listening;
+    // 只有设备麦克风的实际发布需要等待首个有效样本。
+    // 监听可以在对讲已就绪时独立启动，两个方向的等待不共享名额。
+    struct cubee_voice_reply **pending=v->listening;
     int rc=0;
     // 在编码终态之前移除准备标记。
-    // 保证成功回执读取到 publishing 或 ready 的实际状态。
-    unsigned size=*count;
-    *count=0;
+    // 保证成功回执读取到 publishing 的实际状态。
+    unsigned size=v->mic_pending;
+    v->mic_pending=0;
     for (unsigned i=0;!rc && i<size;++i) {
         // 请求缓存的有效期远大于五秒准备窗口。
         // 等待期间引用保持在同一会话内。
         struct cubee_voice_reply *entry=pending[i];
         rc=cubee_voice_ack(v,&entry->request,code,NULL,entry);
     }
-    *count=0;
+    v->mic_pending=0;
+    return rc;
+}
+
+// 对讲轨道传播期间收到的多个开启请求共享同一次最终确认循环。
+// 停止、暂停或超时统一结束这些等待者；先清空数量避免已结算请求再次调度。
+static int cubee_finish_talking(struct cubee_voice *v,const char *code)
+{
+    unsigned size=v->talk_pending;
+    v->talk_pending=0;
+    int rc=0;
+    for (unsigned i=0;!rc && i<size;++i) {
+        struct cubee_voice_reply *entry=v->talking[i];
+        rc=cubee_voice_ack(v,&entry->request,code,NULL,entry);
+    }
+    v->talk_pending=0;
     return rc;
 }
 
@@ -166,7 +189,7 @@ static int cubee_control(struct cubee_voice *v,struct cubee_quality_state *q,
     if (!entry) {
         if (!quality && !r.enabled) {
             if (!strcmp(r.kind,"audio.mic.set")) cubee_listen(v,&r);
-            if (!strcmp(r.kind,"audio.talk.set")) cubee_talk(v,&r);
+            if (!strcmp(r.kind,"audio.talk.set")) cubee_talk(v,&r,NULL);
         }
         return cubee_voice_ack(v,&r,"BUSY",q,NULL);
     }
@@ -181,22 +204,26 @@ static int cubee_control(struct cubee_voice *v,struct cubee_quality_state *q,
     else if (!strcmp(r.kind,"audio.state.get")) code="COMPLETED";
     else {
         bool talk=!strcmp(r.kind,"audio.talk.set");
-        unsigned *count=talk ? &v->talk_pending : &v->mic_pending;
-        struct cubee_voice_reply **pending=talk ? v->talking : v->listening;
-        // 关闭命令不能等待之前的开启自然成功。
-        // 结束旧的开启等待后再执行硬件停止。
-        if (*count && !r.enabled) {
-            int rc=cubee_finish_pending(v,talk,"BUSY");
+        // 关闭设备麦克风不能等待之前的开启自然成功。
+        // 停止对讲也先取消仍在等待轨道可见的开启请求。
+        if (!talk && v->mic_pending && !r.enabled) {
+            int rc=cubee_finish_pending(v,"BUSY");
             if (rc) return rc;
         }
-        // 重复的同方向开启请求只附加等待者。
-        // 对讲还须确保原始发起人和轨道完全一致。
-        if (r.enabled && *count && (!talk ||
-            (!strcmp(v->talker,r.sender) && !strcmp(v->sid,r.value)))) {
+        if (talk && v->talk_pending && !r.enabled) {
+            int rc=cubee_finish_talking(v,"BUSY");
+            if (rc) return rc;
+        }
+        // 对讲只有轨道尚未可见的请求需要在后续服务循环重试。
+        // 等待槽已满时拒绝新请求，不能把未登记的指针写出数组。
+        if (talk && r.enabled && v->talk_pending>=8)
+            return cubee_voice_ack(v,&r,"BUSY",NULL,entry);
+        // 重复的设备麦克风开启请求只附加等待者。
+        if (!talk && r.enabled && v->mic_pending) {
             // 分组限制单一硬件动作挂起的请求数量。
             // 多余请求会有自己的最终拒绝回执。
-            if (*count>=8) return cubee_voice_ack(v,&r,"BUSY",NULL,entry);
-            pending[(*count)++]=entry;
+            if (v->mic_pending>=8) return cubee_voice_ack(v,&r,"BUSY",NULL,entry);
+            v->listening[v->mic_pending++]=entry;
             return cubee_voice_ack(v,&r,"ACCEPTED",NULL,entry);
         }
         // 实际切换需要先告知接单状态。
@@ -205,14 +232,21 @@ static int cubee_control(struct cubee_voice *v,struct cubee_quality_state *q,
             int rc=cubee_voice_ack(v,&r,"ACCEPTED",NULL,entry);
             if (rc) return rc;
         }
-        code=talk ? cubee_talk(v,&r) : cubee_listen(v,&r);
+        bool waiting=false;
+        code=talk ? cubee_talk(v,&r,&waiting) : cubee_listen(v,&r);
+        // 轨道尚未进入名册时房间返回 -EACCES，只保留已发送的 ACCEPTED。
+        // 请求已在回复表登记并保存完整 SID，后续服务循环会在预算内重试。
+        if (waiting) {
+            v->talking[v->talk_pending++]=entry;
+            return 0;
+        }
         v->error=!strcmp(code,"MEDIA_ERROR") ? code : NULL;
-        // 硬件命令完成后仍有媒体准备阶段。
-        // 只有首个实际样本通过才更新最终可见状态。
-        if (r.enabled && !strcmp(code,"COMPLETED") && !(talk ? previous_talk : previous_listen)) {
-            pending[(*count)++]=entry;
-            if (talk) v->talk_limit=now+5;
-            else v->mic_limit=now+5;
+        // 扬声器方向开启且订阅成功即可报告 ready，首包仅用于随后的 playing 状态。
+        // 客户端收到 COMPLETED 后才解除本地静音，板端不能等待首包来发送最终回执。
+        // 设备麦克风发布仍需等待真实样本，保留 ACCEPTED 到首个有效音频。
+        if (!talk && r.enabled && !strcmp(code,"COMPLETED") && !previous_listen) {
+            v->listening[v->mic_pending++]=entry;
+            v->mic_limit=now+5;
             return 0;
         }
     }
@@ -225,6 +259,36 @@ static int cubee_control(struct cubee_voice *v,struct cubee_quality_state *q,
     }
     int rc=cubee_voice_ack(v,&r,code,q,entry);
     if (!rc && (v->listen!=previous_listen || v->talk!=previous_talk)) rc=cubee_voice_state(v);
+    return rc;
+}
+
+// 按服务节拍重试等待对讲轨道的请求，直到房间确认归属并在五秒内完成开启。
+// 成功后的最终 COMPLETED/ready 在此立即发送，首包只负责之后的 playing 状态。
+// 请求从登记时起算自己的准备预算，超时或发送失败不再继续占用硬件入口。
+static int cubee_retry_talking(struct cubee_voice *v,double now)
+{
+    if (!v->talk_pending) return 0;
+    bool before=v->talk;
+    int rc=0;
+    unsigned keep=0,total=v->talk_pending;
+    for (unsigned i=0;i<total;++i) {
+        struct cubee_voice_reply *entry=v->talking[i];
+        if (rc || now-entry->created>=5.0) {
+            if (!rc) rc=cubee_voice_ack(v,&entry->request,"TIMEOUT",NULL,entry);
+            else v->talking[keep++]=entry;
+            continue;
+        }
+        bool waiting=false;
+        const char *code=cubee_talk(v,&entry->request,&waiting);
+        if (waiting) {
+            v->talking[keep++]=entry;
+            continue;
+        }
+        v->error=code && !strcmp(code,"MEDIA_ERROR") ? "MEDIA_ERROR" : NULL;
+        rc=cubee_voice_ack(v,&entry->request,code,NULL,entry);
+    }
+    v->talk_pending=keep;
+    if (!rc && before!=v->talk) rc=cubee_voice_state(v);
     return rc;
 }
 
@@ -244,7 +308,7 @@ int cubee_voice_service(struct cubee_voice *v,struct cubee_quality_state *q,
         // 仍待确认的启动命令必须明确失败。
         if (!allowed) {
             v->listen=false;
-            rc=cubee_finish_pending(v,false,"MICROPHONE_DISABLED");
+            rc=cubee_finish_pending(v,"MICROPHONE_DISABLED");
             if (rc) return rc;
         }
         v->microphone=allowed;
@@ -257,20 +321,16 @@ int cubee_voice_service(struct cubee_voice *v,struct cubee_quality_state *q,
     if (rc) return rc;
     struct cubee_frame f;
     double now=cubee_voice_now();
+    // 轨道更新由独立的房间信令循环处理；控制工作线程每轮重试等待中的对讲。
+    // 此轮若已有请求就绪会先发送最终回执，再处理可能已经到达的音频包。
+    rc=cubee_retry_talking(v,now);
+    if (rc) return rc;
     // 麦克风开启没有按时产生有效样本时关闭采集。
     // 超时不允许迟到媒体改变业务终态。
     if (v->mic_pending && now>=v->mic_limit) {
         struct cubee_voice_request stop={0};
         cubee_listen(v,&stop);
-        rc=cubee_finish_pending(v,false,"TIMEOUT");
-        if (rc) return rc;
-    }
-    // 对讲准备需要远端实际发送 Opus。
-    // 长时间收不到首包时释放订阅和扬声器。
-    if (v->talk_pending && now>=v->talk_limit) {
-        struct cubee_voice_request stop={0};
-        cubee_talk(v,&stop);
-        rc=cubee_finish_pending(v,true,"TIMEOUT");
+        rc=cubee_finish_pending(v,"TIMEOUT");
         if (rc) return rc;
     }
     if (v->listen) {
@@ -282,7 +342,7 @@ int cubee_voice_service(struct cubee_voice *v,struct cubee_quality_state *q,
             // 首个样本提交给 WebRTC 后才能报告监听就绪。
             // 状态通知排在请求的最终确认之后。
             if (!rc && v->mic_pending) {
-                rc=cubee_finish_pending(v,false,"COMPLETED");
+                rc=cubee_finish_pending(v,"COMPLETED");
                 if (!rc) rc=cubee_voice_state(v);
             }
             free((void *)f.payload);
@@ -291,7 +351,7 @@ int cubee_voice_service(struct cubee_voice *v,struct cubee_quality_state *q,
             v->listen=false;
             v->error="MEDIA_ERROR";
             cubee_sound_listen(v->capture,false);
-            rc=cubee_finish_pending(v,false,"MEDIA_ERROR");
+            rc=cubee_finish_pending(v,"MEDIA_ERROR");
             return rc ? rc : cubee_voice_state(v);
         }
     }
@@ -304,12 +364,8 @@ int cubee_voice_service(struct cubee_voice *v,struct cubee_quality_state *q,
         // 设备使用非零值表示有效的采集时间。
         if (!f.timestamp_us) f.timestamp_us=1;
         rc=cubee_sound_play(v->capture,&f);
-        // 将对端第一包送入本机才完成对讲准备。
-        // 扬声器是否真实播放还要单独等待设备事件。
-        if (!rc && v->talk_pending) {
-            rc=cubee_finish_pending(v,true,"COMPLETED");
-            if (!rc) rc=cubee_voice_state(v);
-        }
+        // ready 已在扬声器方向和订阅成功时确认，首包只推动实际播放状态。
+        // 客户端此前已收到最终回执并解除静音，板端不能再次等待首包才完成开启。
         free((void *)f.payload);
     }
     // 播放确认可能早于本次工作循环。
@@ -318,12 +374,11 @@ int cubee_voice_service(struct cubee_voice *v,struct cubee_quality_state *q,
     if (!rc) rc=cubee_sound_status(v->capture,&playing);
     if (rc) {
         struct cubee_voice_request stop={0};
-        cubee_talk(v,&stop);
+        cubee_talk(v,&stop,NULL);
         // 轨道正常离场与本机播放出错有不同含义。
-        // 两种情况都要停止尚未完成的动作。
+        // 对讲已没有待确认请求，停止硬件后只刷新真实状态。
         v->error=rc==-ENOTCONN ? NULL : "MEDIA_ERROR";
-        rc=cubee_finish_pending(v,true,"MEDIA_ERROR");
-        return rc ? rc : cubee_voice_state(v);
+        return cubee_voice_state(v);
     }
     if (playing==v->playing) return 0;
     v->playing=playing;
@@ -331,16 +386,16 @@ int cubee_voice_service(struct cubee_voice *v,struct cubee_quality_state *q,
 }
 
 // 视频隐私代际切换会释放实际媒体进程，旧音频许可不可隐式重放。
-// 保留请求去重表，明确结束尚未获得首包确认的操作，并通知当前用户。
+// 保留请求去重表，明确结束尚未发布成功的设备麦克风请求，并通知当前用户。
 int cubee_voice_pause(struct cubee_voice *v)
 {
-    if (!v || (!v->talk && !v->listen && !v->talk_pending && !v->mic_pending)) return 0;
+    if (!v || (!v->talk && !v->listen && !v->mic_pending && !v->talk_pending)) return 0;
     struct cubee_voice_request stop={0};
     const char *a=cubee_listen(v,&stop);
-    const char *b=cubee_talk(v,&stop);
+    const char *b=cubee_talk(v,&stop,NULL);
     if (strcmp(a,"COMPLETED") || strcmp(b,"COMPLETED")) return -EIO;
-    int rc=cubee_finish_pending(v,false,"MEDIA_ERROR");
-    if (!rc) rc=cubee_finish_pending(v,true,"MEDIA_ERROR");
+    int rc=cubee_finish_pending(v,"MEDIA_ERROR");
+    if (!rc && v->talk_pending) rc=cubee_finish_talking(v,"MEDIA_ERROR");
     return rc ? rc : cubee_voice_state(v);
 }
 

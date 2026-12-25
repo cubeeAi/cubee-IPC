@@ -43,12 +43,13 @@ struct cubee_voice {
     const char *device,*session,*error;
     unsigned caps, used_count;
     bool microphone,listen,talk,playing;
-    // 打开动作在首次成功发送或收到实际语音前保留 ACCEPTED。
+    // 设备麦克风发布在拿到首个有效样本前保留 ACCEPTED。
+    // 对讲轨道尚未出现在名册时也保留请求引用，由后续服务循环重试。
     struct cubee_voice_reply *listening[8],*talking[8];
     // 待确认请求是对回复表中已登记条目的引用。
-    // 关闭方向时必须先结束所有等待者。
+    // 关闭或撤销对应方向前必须先结束这些等待者。
     unsigned mic_pending,talk_pending;
-    double mic_limit,talk_limit;
+    double mic_limit;
     // 同一时刻只允许一个发话身份。
     // 使用过的 SID 退休后不能再次打开。
     char talker[257],sid[100],used[64][100];

@@ -48,3 +48,14 @@ if(BUILD_TESTING)
     target_compile_definitions(cubee-room-pair-test PRIVATE CUBEE_TEST_RECEIVER _DEFAULT_SOURCE)
     target_include_directories(cubee-room-pair-test PRIVATE internal)
 endif()
+
+if(BUILD_TESTING)
+    # 对讲音轨阶段回归只用合成参与者更新，不依赖外部 SFU 或真实麦克风。
+    # 房间实现再次单独编译到测试内并开启白盒钩子，正式库不导出测试入口。
+    cubee_test(cubee-voice-track-test tests/voice_track_test.c cubee_rtc cubee_publisher
+               cubee_peer cubee_livekit_protocol cubee_source)
+    target_sources(cubee-voice-track-test PRIVATE livekit/room.c)
+    target_compile_definitions(cubee-voice-track-test PRIVATE CUBEE_TEST_RECEIVER _DEFAULT_SOURCE)
+    target_include_directories(cubee-voice-track-test PRIVATE internal)
+    add_test(NAME controller-voice-track COMMAND cubee-voice-track-test)
+endif()

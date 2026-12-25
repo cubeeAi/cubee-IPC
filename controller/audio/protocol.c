@@ -127,16 +127,16 @@ static bool cubee_voice_fields(struct cubee_voice *v,yyjson_mut_doc *d,yyjson_mu
     // 具备能力但被本地授权关闭时报告禁用。
     const char *mic=!(v->caps&1) ? "unsupported" : !v->microphone ? "disabled" :
                     v->listen && !v->mic_pending ? "publishing" : "idle";
-    // 正在准备的对讲不能提前报告 ready。
-    // 真实播放事件到达后才转为 playing。
-    const char *talk=!(v->caps&2) ? "unsupported" : (!v->talk || v->talk_pending) ? "idle" :
+    // 播放路径就绪即报告 ready，真实播放事件到达后才转为 playing。
+    // 对讲不再有等待首包的中间态，最终确认不能被发送端保持静音阻塞。
+    const char *talk=!(v->caps&2) ? "unsupported" : !v->talk ? "idle" :
                      v->playing ? "playing" : "ready";
     if (!state || !yyjson_mut_obj_add_bool(d,state,"microphoneEnabled",v->microphone) ||
         !yyjson_mut_obj_add_bool(d,state,"listenEnabled",v->listen && !v->mic_pending) ||
         !yyjson_mut_obj_add_str(d,state,"micState",mic) ||
-        !yyjson_mut_obj_add_bool(d,state,"talkEnabled",v->talk && !v->talk_pending) ||
+        !yyjson_mut_obj_add_bool(d,state,"talkEnabled",v->talk) ||
         !yyjson_mut_obj_add_str(d,state,"talkState",talk) ||
-        (v->talk && !v->talk_pending && !yyjson_mut_obj_add_str(d,state,"talkTrackSid",v->sid)) ||
+        (v->talk && !yyjson_mut_obj_add_str(d,state,"talkTrackSid",v->sid)) ||
         (v->error && !yyjson_mut_obj_add_str(d,state,"errorCode",v->error))) return false;
     // 常规开关回执不附带重复能力。
     // 完整能力只在成功查询中出现。

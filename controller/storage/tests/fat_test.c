@@ -130,6 +130,68 @@ static void cubee_preserve(struct cubee_disk *d, const char *path)
     d->stop = NULL;
 }
 
+// 最后一簇丢 FAT 终止项时只补分配表：原目录声明和媒体数据不改。
+// 第一轮覆盖实际故障的单簇索引文件形态，第二轮覆盖多簇链的最后一簇。
+// 中间断链仍须拒绝，不能把零值误当作可安全补回的链尾。
+static void cubee_missing_terminator(struct cubee_disk *d, const char *path)
+{
+    int fd=d->fd;
+    cubee_sector dir,fat,copy,before,after;
+    struct cubee_header h;
+    // 单簇文件的目录项声明 length=12，FAT 首项却为零。
+    // 修复应只把该簇标成链尾，并把原先多出来的空闲尾簇照常回收。
+    cubee_fixture(fd);
+    cubee_read(fd,DATA,dir);
+    cubee_put(dir+28,12);
+    cubee_write(fd,DATA,dir);
+    cubee_read(fd,FAT,fat);
+    cubee_put(fat+12,0);
+    cubee_write(fd,FAT,fat);
+    cubee_write(fd,COPY,fat);
+    cubee_read(fd,DATA+1,before);
+    assert(!cubee_fat_repair(d,&id,path,NULL));
+    cubee_read(fd,FAT,fat);
+    cubee_read(fd,COPY,copy);
+    assert(!memcmp(fat,copy,512));
+    assert(cubee_le32(fat+12)==CUBEE_END && !cubee_le32(fat+16));
+    cubee_read(fd,DATA+1,after);
+    assert(!memcmp(before,after,512));
+    cubee_read(fd,DATA,after);
+    assert(!memcmp(dir,after,512));
+    assert(!cubee_fat_header(d,&id,&h) && !h.dirty);
+    assert(cubee_le32(h.info+488)==CLUSTERS-3);
+    assert(access(path,F_OK)&&errno==ENOENT);
+    // 两个簇的文件只丢最后一簇的终止项，前一个链接必须保留。
+    // 已解除静音以外，目录和两个数据簇的哨兵均不得被修复改动。
+    cubee_fixture(fd);
+    cubee_read(fd,FAT,fat);
+    cubee_put(fat+16,0);
+    cubee_write(fd,FAT,fat);
+    cubee_write(fd,COPY,fat);
+    cubee_read(fd,DATA,dir);
+    cubee_read(fd,DATA+2,before);
+    assert(!cubee_fat_repair(d,&id,path,NULL));
+    cubee_read(fd,FAT,fat);
+    cubee_read(fd,COPY,copy);
+    assert(!memcmp(fat,copy,512));
+    assert(cubee_le32(fat+12)==4 && cubee_le32(fat+16)==CUBEE_END);
+    cubee_read(fd,DATA+2,after);
+    assert(!memcmp(before,after,512));
+    cubee_read(fd,DATA,after);
+    assert(!memcmp(dir,after,512));
+    assert(!cubee_fat_header(d,&id,&h) && !h.dirty);
+    assert(cubee_le32(h.info+488)==CLUSTERS-4);
+    assert(access(path,F_OK)&&errno==ENOENT);
+    // 文件还声明两个簇而第一簇已经断链，无法证明后续簇归属，继续拒绝。
+    cubee_fixture(fd);
+    cubee_read(fd,FAT,fat);
+    cubee_put(fat+12,0);
+    cubee_write(fd,FAT,fat);
+    cubee_write(fd,COPY,fat);
+    assert(!strcmp(cubee_fat_repair(d,&id,path,NULL),"fat_file_truncation_required"));
+    assert(access(path,F_OK)&&errno==ENOENT);
+}
+
 // 需要修改文件、目录或不一致副本时，必须在写出计划前停止。
 static void cubee_refuse(struct cubee_disk *d, const char *path)
 {
@@ -247,6 +309,7 @@ int main(void)
     assert(file);
     struct cubee_disk d = {.fd=fileno(file)};
     cubee_preserve(&d,path);
+    cubee_missing_terminator(&d,path);
     cubee_refuse(&d,path);
     cubee_resume(&d,path);
     cubee_long_name(&d,path);

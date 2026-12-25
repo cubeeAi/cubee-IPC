@@ -156,7 +156,7 @@ bootReason 总是给出实际观测结果。当前实现仅在标准 watchdog bo
 - 设备停录后可将已提交的录像库交给删除任务，同一 TF 卡挂载上的批次复用历史索引。执行前核对实际卷和挂载代际；删除使用原有持久提交与结果上报。
 - 已完成录像的汇总目录以有界快照保存在 TF。启动复核卷号、目录及文件元数据，对新增、已改变和未完成的事务沿用正式索引恢复。快照缺失或校验失败时重建。
 - 普通快照包含 cameraEnabled、microphoneEnabled、完整 recordingSettings、真实 storageInfo，以及能够确认的 timeZone/timeFormat。每项 storageInfo.volumeId 取当前挂载介质已核实的 8 位十六进制 FAT 卷序列，缺卡或未知时省略。全量普通属性快照带 notificationMode，当前固定为 off。未实现的 PIR、检测、功耗和夜视不填模拟值。
-- 设备启动时在首次挂载已登记 FAT32 TF 卡之前检查文件系统。仅在确认现有文件与目录簇链完整时修复非正常卸载标记、空闲计数和孤立的未引用尾簇。先将修改前后的扇区保存到卡外，完成修复及复查后再挂载。修复期间设备控制继续运行。
+- 设备启动时在首次挂载已登记 FAT32 TF 卡之前检查文件系统。除修复非正常卸载标记、空闲计数和孤立的未引用尾簇外，还会把已登记文件最后一簇缺失的 FAT 终止项恢复为链尾，保留原目录项和文件长度；其他簇链与长度不符仍拒绝。先将修改前后的扇区保存到卡外，完成修复及复查后再挂载。修复期间设备控制继续运行。
 - 自检导致介质不可用时，设备在 storageInfo 的 sd0 项上报 state=error，并附可选 reason。fat_file_truncation_required 表示已登记目录项的文件簇链与长度不符，fat_cluster_cross_link 表示文件或目录共享簇或存在环，fat_directory_repair_required 表示目录结构或名称项损坏，fat_orphan_data_recovery_required 表示存在可能需要人工恢复的未引用簇链，fat_copies_differ 表示 FAT 副本冲突，fat_io_error 表示介质读写异常。上述情况保留卡上文件及目录供诊断。
 - `networkInfo` 是实际平台通信有线口的只读快照，与其他普通属性同包。首次连接及重连沿用错峰全量，链路、IPv4 地址、默认路由或 DNS 变化会触发完整对象增量，连续通知读取到相同值时不重发。采集通过 Linux 网络通知和解析器目录文件事件驱动，沿用既有全量周期校准。启动脚本传入 `CUBEE_IFACE` 和 `CUBEE_RESOLV`，旧启动入口可由实际 MQTT 连接源地址定位物理有线口，默认读取 `/etc/resolv.conf`。
 - `connectionType` 固定为 `ethernet`。`linkUp` 来自物理载波，可确认断线时传 `false`。`mac` 为大写冒号分隔。`ipAddress` 和点分 `subnetMask` 来自同一条当前 IPv4 记录，`gateway` 为该口实际默认网关。`dnsServers` 按系统配置顺序取最多三个 IPv4 或 IPv6；明确无配置传 `[]`，无法读取则省略。每次重新构建对象，失效的地址和掩码随下次快照移除。

@@ -13,6 +13,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+// 对讲麦克风由客户端先静音预发布，这个阶段必须可以用于开启握手。
+// 只有同一条发布解除过静音、随后再次静音，才表示应停止对讲播放。
+enum cubee_track_phase {
+    CUBEE_TRACK_NONE,
+    CUBEE_TRACK_PREMUTED,
+    CUBEE_TRACK_UNMUTED,
+    CUBEE_TRACK_STOPPED
+};
+
 // 保存一次观看的可变状态，不缓存 JWT。复用同一消息区收发，避免额外 SDP 副本。
 // 观看者数量沿用原主控限制，身份只能由认证后的参与者列表更新。
 struct cubee_room {
@@ -29,6 +38,9 @@ struct cubee_room {
     // 只在服务端授权订阅后建立接收端。
     // 设备不能自行扩大 Token 允许的权限。
     bool allow_sub, subscribed;
+    // 每个观看槽保存当前对讲麦克风发布及其静音阶段。
+    // ParticipantInfo 每次给出完整快照，阶段用于记住该 SID 是否曾经解除静音。
+    unsigned char track_phase[8];
     // 服务端已见到参与者与其传输通道已经可用是两个不同的阶段。
     // ACTIVE 只用于控制初次发送时机，不扩大该参与者的权限。
     bool active[8];
@@ -156,27 +168,62 @@ static void cubee_participant(struct cubee_room *r, const livekit_pb_participant
         // 只有退出事件仍属于这条连接时才撤销记录。
         if (!strcmp(r->viewer_sid[slot],p->sid)) {
             r->viewers[slot][0]=r->viewer_sid[slot][0]=r->tracks[slot][0]=0;
+            r->track_phase[slot]=CUBEE_TRACK_NONE;
         }
         return;
     }
     if (p->state!=LIVEKIT_PB_PARTICIPANT_INFO_STATE_JOINED &&
         p->state!=LIVEKIT_PB_PARTICIPANT_INFO_STATE_ACTIVE) return;
+    // 同连接的更新需保留上一份快照，才能识别“曾解除静音，随后又被静音”。
+    // 同名参与者重新入房时连接 SID 改变，新连接不能继承旧发布的阶段。
+    bool same_connection = !strcmp(r->viewer_sid[slot],p->sid);
+    char previous[64] = "";
+    unsigned char previous_phase = CUBEE_TRACK_NONE;
+    if (same_connection) {
+        memcpy(previous,r->tracks[slot],sizeof(previous));
+        previous_phase = r->track_phase[slot];
+    }
     r->active[slot]=p->state==LIVEKIT_PB_PARTICIPANT_INFO_STATE_ACTIVE;
     strcpy(r->viewers[slot],id);
-    // 每次 ParticipantInfo 携带的是该参与者当前轨道集。
-    // 旧的未静音麦克风不得跨更新沿用。
+    // 每次 ParticipantInfo 携带该参与者当前的完整轨道集，旧 SID 不跨快照沿用。
+    // 阶段随同一连接和同一发布保留，以便区分初始静音与解除静音后的停止信号。
     strcpy(r->viewer_sid[slot],p->sid);
     r->tracks[slot][0]=0;
-    // 对讲只允许单个未静音的 Opus 音频源。存在歧义时停止转发。
+    r->track_phase[slot]=CUBEE_TRACK_NONE;
+    char muted[64] = "";
+    bool muted_multiple=false, ambiguous=false;
+    // 对讲只允许单个 Opus 麦克风源，优先采用已解除静音的候选。
+    // 客户端等 COMPLETED 后才解除静音，因此最初静音的预发布必须能被房间查到。
     for (unsigned i=0;i<p->tracks_count;++i) {
         const livekit_pb_track_info_t *t=p->tracks+i;
-        if (t->type!=LIVEKIT_PB_TRACK_TYPE_AUDIO || t->muted || !t->sid ||
+        if (t->type!=LIVEKIT_PB_TRACK_TYPE_AUDIO || !t->sid ||
             !*t->sid || strlen(t->sid)>=64 || (t->mime_type && strcmp(t->mime_type,"audio/opus"))) continue;
         // 仅凭 MIME 无法区分远端麦克风与屏幕共享声音。
         // 额外核对未出现在 SDK 裁剪头中的 TrackInfo.source。
         if (!cubee_mic_source(r->buf,size,joining,t->sid)) continue;
-        if (*r->tracks[slot]) { r->tracks[slot][0]=0; break; }
+        if (t->muted) {
+            if (*muted) muted_multiple=true;
+            else strcpy(muted,t->sid);
+            continue;
+        }
+        // 多个未静音麦克风仍视为来源歧义，不任选其中一个。
+        if (*r->tracks[slot]) {
+            r->tracks[slot][0]=0;
+            r->track_phase[slot]=CUBEE_TRACK_NONE;
+            ambiguous=true;
+            break;
+        }
         strcpy(r->tracks[slot],t->sid);
+        r->track_phase[slot]=CUBEE_TRACK_UNMUTED;
+    }
+    // 没有可用未静音轨道时保留唯一的静音预发布，供 audio.talk.set 核对 SID。
+    // 同一 SID 曾解除静音又静音，记作停止态；从未解除过的静音不触发停止。
+    // 多个静音候选同样不猜测，避免旧发布与新发布短暂并存时授权错误轨道。
+    if (!ambiguous && !r->tracks[slot][0] && !muted_multiple && *muted) {
+        strcpy(r->tracks[slot],muted);
+        r->track_phase[slot] = same_connection && !strcmp(previous,muted) &&
+            (previous_phase==CUBEE_TRACK_UNMUTED || previous_phase==CUBEE_TRACK_STOPPED)
+            ? CUBEE_TRACK_STOPPED : CUBEE_TRACK_PREMUTED;
     }
 }
 
@@ -695,11 +742,13 @@ done:
 
 // 权限和音轨同时复核，防止按旧 SID 播放已离场用户的声音。
 // 音轨与参与者绑定，不能仅凭 Track SID 打开扬声器。
-// 参与者离场及轨道替换都会使旧绑定立即失效。
-static bool cubee_track_present(struct cubee_room *r,const char *user,const char *sid)
+// 初始静音预发布可用于对讲握手；解除静音后再静音及已离场轨道不可继续交付。
+static bool cubee_track_present(const struct cubee_room *r,const char *user,const char *sid)
 {
-    for (unsigned i=0;i<8;++i)
-        if (!strcmp(r->viewers[i],user) && !strcmp(r->tracks[i],sid)) return true;
+    for (unsigned i=0;i<8;++i) {
+        if (strcmp(r->viewers[i],user) || strcmp(r->tracks[i],sid)) continue;
+        return r->track_phase[i]!=CUBEE_TRACK_NONE && r->track_phase[i]!=CUBEE_TRACK_STOPPED;
+    }
     return false;
 }
 
@@ -715,6 +764,46 @@ int cubee_test_video_subscription(struct cubee_room *r,const char *sid,bool enab
     pb_ostream_t out=pb_ostream_from_buffer(r->buf,sizeof(r->buf));
     if (!pb_encode(&out,LIVEKIT_PB_SIGNAL_REQUEST_FIELDS,&req)) return -EMSGSIZE;
     return cubee_signal_send(r->signal,r->buf,out.bytes_written);
+}
+
+// 白盒测试专用：将一条完整 SignalResponse.update 交给正式名册解析和音轨状态机。
+// 不建立网络或发送信令，只借用房间接收区解析 TrackInfo.source 并保留测试事件。
+bool cubee_test_room_update(struct cubee_room *r,const uint8_t *buf,size_t size)
+{
+    if (!r || !buf || !size || size>sizeof(r->buf)) return false;
+    memcpy(r->buf,buf,size);
+    livekit_pb_signal_response_t response={0};
+    pb_istream_t in=pb_istream_from_buffer(r->buf,size);
+    bool ok=pb_decode(&in,LIVEKIT_PB_SIGNAL_RESPONSE_FIELDS,&response);
+    // 只接受参与者更新；其他消息不能修改本测试所核对的房间名册。
+    if (ok && response.which_message==LIVEKIT_PB_SIGNAL_RESPONSE_UPDATE_TAG) {
+        for (pb_size_t i=0;i<response.message.update.participants_count;++i)
+            cubee_participant(r,&response.message.update.participants[i],size,false);
+    } else ok=false;
+    pb_release(LIVEKIT_PB_SIGNAL_RESPONSE_FIELDS,&response);
+    return ok;
+}
+
+// 测试用只读入口；正式对讲授权和音频交付都复用同一个轨道有效性判断。
+bool cubee_test_room_track_present(const struct cubee_room *r,const char *viewer,const char *sid)
+{
+    return cubee_track_present(r,viewer,sid);
+}
+
+// 产品结构只在实现单元可见，白盒测试通过独立生命周期入口取得空房间。
+// 只填入参与者身份校验需要的会话后缀，不建立连接或注册回调。
+struct cubee_room *cubee_test_room_new(const char *session)
+{
+    if (!session || strlen(session)>=sizeof(((struct cubee_room *)0)->session)) return NULL;
+    struct cubee_room *r=calloc(1,sizeof(struct cubee_room));
+    if (r) strcpy(r->session,session);
+    return r;
+}
+
+// 仅释放空测试房间；未连接的房间不持有信令、发布端或额外分配。
+void cubee_test_room_free(struct cubee_room *r)
+{
+    free(r);
 }
 #endif
 
