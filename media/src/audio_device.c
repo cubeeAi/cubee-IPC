@@ -25,8 +25,14 @@ int cubee_audio_sdk(const char *stage, td_s32 result)
     return -EIO;
 }
 
+// 对讲下行优先低延迟，音频输出使用正常0 dB电平；输入队列保持更宽裕。
+// AO帧数取SDK允许的下限2，AI仍保留5帧以保护本地录音采集。
+enum { CUBEE_AUDIO_INPUT_FRAMES=5, CUBEE_AUDIO_OUTPUT_FRAMES=2,
+       CUBEE_AUDIO_OUTPUT_VOLUME_DB=0 };
+
 // cubee_audio_attributes 固定本板 PCM 格式，AI 与 AO 使用共享时钟。
-// 五个二十毫秒缓冲限制延迟，不能以扩大队列掩盖消费迟滞。
+// AI 保留五个二十毫秒缓冲承受采集调度抖动，录音编码不能靠缩小队列换延迟。
+// AO 只保留两个二十毫秒驱动帧，减小对讲下行从解码到出声的固定排队。
 // cubee_audio_attributes 返回零初始化的值副本。
 // 采样率与标准 Opus 适配器一致。
 // 位宽不依赖编译器结构体默认值。
@@ -34,19 +40,17 @@ int cubee_audio_sdk(const char *stage, td_s32 result)
 // AI 与 AO 使用内置 Codec。
 // 用户队列不能超过本处固定帧数。
 // 这些参数需要后续实板双向验收。
-static ot_aio_attr cubee_audio_attributes(void)
+static ot_aio_attr cubee_audio_attributes(unsigned frame_num)
 {
     ot_aio_attr attr = {0};
     attr.sample_rate = OT_AUDIO_SAMPLE_RATE_16000;
     attr.bit_width = OT_AUDIO_BIT_WIDTH_16;
     attr.work_mode = OT_AIO_MODE_I2S_MASTER;
     attr.snd_mode = OT_AUDIO_SOUND_MODE_MONO;
-    // 帧预算是固定内存与延迟边界。
-    // 一个 PCM 帧对应二十毫秒。
-    // 不会根据远端队列长度扩大驱动缓存。
-    // 逻辑采样率不改变 Opus RTP 时钟。
-    // AI 与 AO 参数保持一致。
-    attr.frame_num = 5;
+    // 帧预算是固定内存与延迟边界，一个 PCM 帧对应二十毫秒。
+    // 不会根据远端队列长度扩大驱动缓存，逻辑采样率不改变 Opus RTP 时钟。
+    // 调用者按方向选择队列深度，采样点数和共享时钟仍完全一致。
+    attr.frame_num = frame_num;
     attr.point_num_per_frame = CUBEE_AUDIO_POINTS;
     attr.chn_cnt = 1;
     attr.clk_share = 1;
@@ -86,7 +90,7 @@ int cubee_audio_base_start(struct cubee_audio_device *s)
         query != OT_ERR_AO_NOT_READY) {
         return -EIO;
     }
-    ot_aio_attr attr = cubee_audio_attributes();
+    ot_aio_attr attr = cubee_audio_attributes(CUBEE_AUDIO_OUTPUT_FRAMES);
     ot_audio_fade fade = {0};
     if (cubee_audio_sdk("AO attributes", ss_mpi_ao_set_pub_attr(0, &attr)) ||
         cubee_audio_sdk("AO enable", ss_mpi_ao_enable(0))) {
@@ -96,8 +100,10 @@ int cubee_audio_base_start(struct cubee_audio_device *s)
     // 后续通道失败仍须关闭已开的设备。
     // 准备收音时 AO 只负责共享时钟。
     // 输出先静音，避免初始化噪声外放。
+    // 对讲使用0 dB正常输出；-12 dB只是早期提示音诊断的保守电平，听感偏小。
+    // 保留驱动允许的+6 dB余量，不靠把Codec和AO同时推到上限来制造失真响度。
     s->ao = 1;
-    if (cubee_audio_sdk("AO volume", ss_mpi_ao_set_volume(0, -12)) ||
+    if (cubee_audio_sdk("AO volume", ss_mpi_ao_set_volume(0, CUBEE_AUDIO_OUTPUT_VOLUME_DB)) ||
         cubee_audio_sdk("AO mute", ss_mpi_ao_set_mute(0, TD_TRUE, &fade)) ||
         cubee_audio_sdk("AO channel", ss_mpi_ao_enable_chn(0, 0))) {
         return -EIO;
@@ -405,7 +411,7 @@ static int cubee_audio_mic_start(struct cubee_audio_device *s, uint32_t generati
     if (result) {
         return result;
     }
-    ot_aio_attr attr = cubee_audio_attributes();
+    ot_aio_attr attr = cubee_audio_attributes(CUBEE_AUDIO_INPUT_FRAMES);
     ot_ai_chn_param depth = {.usr_frame_depth = 2};
     if (cubee_audio_sdk("AI attributes", ss_mpi_ai_set_pub_attr(0, &attr)) ||
         cubee_audio_sdk("AI enable", ss_mpi_ai_enable(0))) {
