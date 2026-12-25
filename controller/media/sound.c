@@ -4,6 +4,7 @@
 #include "cubee_sound.h"
 #include <errno.h>
 #include <poll.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -244,6 +245,7 @@ static int cubee_sound_write(struct cubee_sound *s, unsigned op, bool enabled,
 static int cubee_sound_command(struct cubee_sound *s, unsigned op, bool enabled)
 {
     pthread_mutex_lock(&s->lock);
+    int64_t began=cubee_clock_us(CLOCK_MONOTONIC);
     // 序号耗尽不能回绕。
     // 必须重新建立连接并重新查询能力。
     if (s->serial==UINT32_MAX) s->failure=-EOVERFLOW;
@@ -271,6 +273,11 @@ static int cubee_sound_command(struct cubee_sound *s, unsigned op, bool enabled)
         // 设备业务拒绝不会自动切断其他活动方向。
         rc=s->failure ? s->failure : s->result;
     }
+    int64_t spent=cubee_clock_us(CLOCK_MONOTONIC)-began;
+    // 同步控制会阻塞直播工作线程；超过视频输入预算时留下可定位的时延证据。
+    // 不记录音频内容、设备身份或网络信息。
+    if (spent>=50000) fprintf(stderr,"audio command slow op=%u enabled=%u elapsed_us=%lld rc=%d\n",
+                              op,(unsigned)enabled,(long long)spent,rc);
     pthread_mutex_unlock(&s->lock);
     return rc;
 }

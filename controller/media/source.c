@@ -260,7 +260,15 @@ int cubee_source_next(struct cubee_source *s, bool idr, const struct cubee_frame
     // 计算跨秒借位时先扩宽到有符号纳秒。
     if (clock_gettime(CLOCK_MONOTONIC, &now)) return -errno;
     int64_t age = (now.tv_sec - slot->queued.tv_sec) * 1000000000LL + now.tv_nsec - slot->queued.tv_nsec;
-    if (age > 250000000) return -ETIMEDOUT;
+    // 超龄说明消费线程曾长时间未来取帧（例如同步音频启停），不是副路断流。
+    // 断流由读线程写入 s->error，不能把短暂控制阻塞当成源故障并终止观看。
+    // 丢弃整段陈旧积压并请求新关键帧，下一次调度直接消费新鲜画面。
+    if (age > 250000000) {
+        fprintf(stderr,"live source dropped stale backlog\n");
+        atomic_store(&s->request,true);
+        atomic_store(&s->read,atomic_load(&s->write));
+        return 0;
+    }
     *frame = &slot->frame;
     return 0;
 }
