@@ -25,7 +25,7 @@ ACCEPTED 表示接单，DONE 表示实际执行完成，与 MQTT PUBACK 不同�
 1. 客户端发起建会，Core 分配独立 `sessionId`，随建会响应交付客户端观看凭据。Core 向设备下发 `startLive`，`payload` 含 `sessionId` 和可选 `supportedVideoCodecs`，发布凭据位于 MQTT 信封顶层 `mediaConnection`。
 2. 设备核对本次会话、房间、设备身份和短期凭据。接纳并预留容量后，以原命令 `reqId` 回 `ACCEPTED`。准备中的观看占容量，超额回 `BUSY`。
 3. 设备直接加入授权房间，发布所选编码的 camera 轨道并向 SDK 交付首个可恢复 IDR 后，对原 `startLive` 回 `DONE`。客户端收到真实视频帧后显示播放。
-4. `stopLive` 只释放匹配的 `sessionId`。关闭摄像头许可时会结束当前观看。
+4. `stopLive` 只释放匹配的 `sessionId`。关闭摄像头许可时会结束当前观看。直播发布连接就绪后，若 15 秒内未见合法观看者，或最后一个观看者离房后 3 秒内无人重新进入，设备会关闭该房间连接并释放观看槽。回放和导出沿用各自的会话规则。
 
 `supportedVideoCodecs` 接受最多两个小写编码名 `h264`、`h265`。包含 `h265` 时选 H.265，省略、空数组或仅声明 `h264` 时选 H.264。同一会话首次接单确定编码，同一 `reqId` 的重投沿用原回执。如果客户端声明 H.265 后协商或解码失败，结束原会话，再以 `["h264"]` 和新的会话身份重建一次。设备协议按 [Issue #3](https://github.com/cubeeAi/cubee-IPC/issues/3) 更新，上游应同步使用新的建会载荷。
 

@@ -6,6 +6,10 @@
 #include "cubee_room.h"
 #include "livekit_models.pb.h"
 #include <assert.h>
+#include <errno.h>
+
+// 直接使用生产名册判断，时间单位为单调毫秒。
+int cubee_test_viewers(struct cubee_room *room,int64_t now);
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -102,6 +106,20 @@ static bool cubee_send_track(struct cubee_room *room, const char *track_sid,
     return cubee_test_room_update(room, response, r.used);
 }
 
+// 只用参与者更新撤销观看，不发送 stopLive，模拟浏览器退出时丢失停止请求。
+static void cubee_leave(struct cubee_room *room,const char *sid)
+{
+    uint8_t person[128],update[160],response[192];
+    struct cubee_output p={person,0,sizeof(person)},u={update,0,sizeof(update)},r={response,0,sizeof(response)};
+    cubee_bytes(&p,1,sid,strlen(sid));
+    cubee_bytes(&p,2,"viewer:42:test",14);
+    cubee_uint(&p,3,LIVEKIT_PB_PARTICIPANT_INFO_STATE_DISCONNECTED);
+    cubee_bytes(&p,11,"",0);
+    cubee_bytes(&u,1,person,p.used);
+    cubee_bytes(&r,5,update,u.used);
+    assert(cubee_test_room_update(room,response,r.used));
+}
+
 // 用空房间验证从预发布静音到解除静音、再次静音停止以及换新发布的完整阶段转换。
 // 状态转换只依赖名册快照，测试不需要启动 PeerConnection、平台或真实麦克风。
 int main(void)
@@ -143,6 +161,26 @@ int main(void)
     assert(cubee_test_room_track_present(room, viewer, second));
     assert(cubee_send_track(room, second, false, true, "audio/PCMU"));
     assert(!cubee_test_room_track_present(room, viewer, second));
+    // 迟到的旧 SID 不得让仍在观看的连接失效。
+    cubee_leave(room,"PA_previous");
+    assert(!cubee_test_viewers(room,1000));
+    assert(!cubee_test_viewers(room,20000));
+    // 短暂离开后重入，原期限不得继续生效。重复离场也不能推迟回收。
+    cubee_leave(room,"PA_voice_track_test");
+    assert(!cubee_test_viewers(room,21000));
+    assert(!cubee_test_viewers(room,23999));
+    assert(cubee_send_track(room,first,false,true,"audio/opus"));
+    assert(!cubee_test_viewers(room,25000));
+    cubee_leave(room,"PA_voice_track_test");
+    assert(!cubee_test_viewers(room,26000));
+    cubee_leave(room,"PA_voice_track_test");
+    assert(cubee_test_viewers(room,29000)==-ENOTCONN);
+    cubee_test_room_free(room);
+    // 观看端未能入房时也必须释放，首次等待不套用离场的短期限。
+    room=cubee_test_room_new("test");
+    assert(room && !cubee_test_viewers(room,1000));
+    assert(!cubee_test_viewers(room,15999));
+    assert(cubee_test_viewers(room,16000)==-ENOTCONN);
     // 测试房间未建立连接，释放路径只回收本单元分配的空结构。
     cubee_test_room_free(room);
     return 0;

@@ -28,6 +28,10 @@ int cubee_room_open(struct cubee_room **out, const struct cubee_admission *auth,
 // 失败表示本次授权已不可继续使用，调用方应立即停止发帧并关闭。
 int cubee_room_service(struct cubee_room *room, int timeout_ms);
 
+// cubee_room_service_live 额外检查直播观看者，空房超时返回 -ENOTCONN。
+// 直播暂停期间仍要调用。回放、导出和其他数据房间使用各自的授权期限。
+int cubee_room_service_live(struct cubee_room *room, int timeout_ms);
+
 // cubee_room_frame 同步借用完整帧，返回发布端实际结果。
 int cubee_room_frame(struct cubee_room *room, const struct cubee_frame *frame);
 

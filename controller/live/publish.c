@@ -281,7 +281,7 @@ int cubee_live_step(struct cubee_live *s, bool *published)
     *published = false;
     // 信令服务限定本轮等待，防止视频长时间积压。
     // 调用返回时已经更新心跳和远端关键帧请求。
-    int rc = cubee_room_service(s->room,5);
+    int rc = cubee_room_service_live(s->room,5);
     // 区分信令关闭和编码源关闭。只记录阶段、规格与错误码，避免泄露入房信息。
     if (rc) {
         fprintf(stderr,"live signaling ended rc=%d\n",rc);

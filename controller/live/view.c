@@ -95,7 +95,7 @@ static void *cubee_view_worker(void *arg)
             do {
                 atomic_store(&v->paused,true);
                 while (!v->error && atomic_load(&v->hold) && !atomic_load(&v->cancel))
-                    v->error = cubee_room_service(cubee_live_room(v->live),20);
+                    v->error = cubee_room_service_live(cubee_live_room(v->live),20);
                 atomic_store(&v->paused,false);
             } while (!v->error && atomic_load(&v->hold) && !atomic_load(&v->cancel));
             if (v->error || atomic_load(&v->cancel)) break;

@@ -10,6 +10,7 @@
 #include "pb_encode.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -45,6 +46,10 @@ struct cubee_room {
     // 服务端已见到参与者与其传输通道已经可用是两个不同的阶段。
     // ACTIVE 只用于控制初次发送时机，不扩大该参与者的权限。
     bool active[8];
+    // 只在直播工作者调用时检查空房。名册与计时均归信令工作者持有。
+    // 首次并行建会与已有观看者离房采用不同的等待预算。
+    bool viewer_seen;
+    int64_t empty_deadline;
     // 每个身份至多保存五百一十二字节。
     // 空字符串表示可用槽位。
     char session[513], viewers[8][513];
@@ -188,6 +193,9 @@ static void cubee_participant(struct cubee_room *r, const livekit_pb_participant
         previous_phase = r->track_phase[slot];
     }
     r->active[slot]=p->state==LIVEKIT_PB_PARTICIPANT_INFO_STATE_ACTIVE;
+    // 只有当前会话的合法参与者可以解除空房回收，静音和换轨不算离场。
+    r->viewer_seen=true;
+    r->empty_deadline=0;
     strcpy(r->viewers[slot],id);
     // 每次 ParticipantInfo 携带该参与者当前的完整轨道集，旧 SID 不跨快照沿用。
     // 阶段随同一连接和同一发布保留，以便区分初始静音与解除静音后的停止信号。
@@ -595,6 +603,30 @@ int cubee_room_service(struct cubee_room *r, int timeout_ms)
     return rc;
 }
 
+// 并行建会先给观看端留出协商时间。看过直播后，最后一人离开只等短暂重入。
+// 只检查已校验会话后缀和 SID 的名册，媒体包、心跳和旧连接迟到的退出都不续期。
+static int cubee_check_viewers(struct cubee_room *r,int64_t now)
+{
+    if (now<0) return -EIO;
+    for (unsigned i=0;i<8;i++) if (*r->viewers[i]) return 0;
+    // 初次等待覆盖十秒协商预算和入房信令延迟。空房时不额外发网络请求。
+    if (!r->empty_deadline) r->empty_deadline=now+(r->viewer_seen ? 3000 : 15000);
+    return now>=r->empty_deadline ? -ENOTCONN : 0;
+}
+
+// 先处理信令，让同一会话的重入事件有机会取消计时。退出沿用观看线程的统一清理。
+int cubee_room_service_live(struct cubee_room *r,int timeout_ms)
+{
+    int rc=cubee_room_service(r,timeout_ms);
+    if (rc) return rc;
+    rc=cubee_check_viewers(r,cubee_now());
+    if (rc) {
+        r->ready=false;
+        if (rc==-ENOTCONN) fprintf(stderr,"live viewer absent, releasing room seen=%d\n",r->viewer_seen);
+    }
+    return rc;
+}
+
 // cubee_room_frame 不改变采集时钟，丢帧后的恢复由发布端统一处理。
 int cubee_room_frame(struct cubee_room *r, const struct cubee_frame *frame)
 {
@@ -817,6 +849,12 @@ bool cubee_test_room_update(struct cubee_room *r,const uint8_t *buf,size_t size)
 bool cubee_test_room_track_present(const struct cubee_room *r,const char *viewer,const char *sid)
 {
     return cubee_track_present(r,viewer,sid);
+}
+
+// 离线回归注入单调时间，避免真实等待或借用生产连接。
+int cubee_test_viewers(struct cubee_room *room,int64_t now)
+{
+    return cubee_check_viewers(room,now);
 }
 
 // 产品结构只在实现单元可见，白盒测试通过独立生命周期入口取得空房间。
