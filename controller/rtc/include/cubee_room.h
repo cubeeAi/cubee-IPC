@@ -13,6 +13,9 @@ struct cubee_admission {
     time_t expires;
     // 观看授权到期后必须停止投递。零表示未提供独立的观看时限。
     time_t active_until;
+    // 仅直播的受信策略。空观看者沿用原来的单路 SFU 发布。
+    // 数组随本次授权复制，不借用 MQTT 报文的生命周期。
+    char direct_viewer[257], direct_stun[32];
 };
 
 struct cubee_room;

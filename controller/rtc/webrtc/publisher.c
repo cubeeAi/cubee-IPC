@@ -50,6 +50,8 @@ struct cubee_publisher {
     // 订阅连接只响应远端 Offer。
     // 纯数据发布连接仍由设备主动发起协商。
     bool receiver;
+    // 只有 LiveKit 发布需要数据通道和多媒体段重排。
+    bool video_only;
     // 每条连接只启动一次 ICE，切档和回放换轨复用同一传输。
     // 本地候选总数沿用 KVS_ICE_MAX_LOCAL_CANDIDATE_COUNT。
     // 只有有效候选才分配字符串，回调和取出操作共用 lock。
@@ -572,6 +574,7 @@ int cubee_peer_open(struct cubee_publisher **out, uint8_t kind, uint16_t width,
     // 首次建连传入有效视频编码表示发布。
     // 无视频无音频时仅为导出或回放控制建立数据通道。
     p->receiver=!kind && audio;
+    p->video_only=ice && ice->video_only;
     STATUS status = createPeerConnection(cfg, &p->pc);
     free(cfg);
     // 有损通道不要求顺序，允许直接丢弃过时数据。
@@ -589,7 +592,7 @@ int cubee_peer_open(struct cubee_publisher **out, uint8_t kind, uint16_t width,
         (p->receiver && cubee_test_receiver(p)) ||
 #endif
         (kind && (cubee_add_sender(p, false) || (audio && cubee_add_sender(p, true)))) ||
-        (!p->receiver && (
+        (!p->receiver && !p->video_only && (
         createDataChannel(p->pc, "_reliable", NULL, &p->reliable) != STATUS_SUCCESS ||
         dataChannelOnOpen(p->reliable, (uintptr_t)p, cubee_open_control) != STATUS_SUCCESS ||
         dataChannelOnMessage(p->reliable,(uintptr_t)p,cubee_data_in) != STATUS_SUCCESS ||
@@ -676,7 +679,7 @@ int cubee_peer_offer(struct cubee_publisher *p, bool gather, cubee_sdp_writer wr
         if (setLocalDescription(p->pc, desc) != STATUS_SUCCESS) goto finish;
         p->ice_started = true;
     }
-    rc=cubee_offer_order(&p->layout,desc->sdp);
+    rc=p->video_only ? 0 : cubee_offer_order(&p->layout,desc->sdp);
     if (rc) goto finish;
     // 只替换本地音视频轨道的 msid 与 label 两字节字段。
     // SDP 的候选、证书、编解码器与传输参数完全由 SDK 生成。

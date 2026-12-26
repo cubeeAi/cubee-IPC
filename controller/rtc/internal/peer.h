@@ -22,6 +22,8 @@ struct cubee_ice_server {
 // 上层已将嵌套列表展开，一次入房只借用一份描述。
 struct cubee_ice_config {
     bool relay;
+    // 直连仅有一条视频轨，消息仍走房间的可靠通道。
+    bool video_only;
     // 数量按地址而非 TURN 服务分组计算。调用者不能截断超限列表。
     unsigned count;
     struct cubee_ice_server servers[CUBEE_ICE_LIMIT];

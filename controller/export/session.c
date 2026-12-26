@@ -100,8 +100,10 @@ static const char *cubee_credentials(struct cubee_export *x, yyjson_val *conn, c
     memcpy(x->viewer,viewer,strlen(viewer)+1);
     memcpy(x->url,url,strlen(url)+1);
     memcpy(x->token,token,strlen(token)+1);
-    x->auth = (struct cubee_admission){x->url,x->token,x->room_name,x->identity,x->session,ca,
-                                      (time_t)(expires/1000000),(time_t)(x->active_us/1000000)};
+    x->auth = (struct cubee_admission){
+        .url=x->url,.token=x->token,.room=x->room_name,.identity=x->identity,
+        .session=x->session,.ca=ca,.expires=(time_t)(expires/1000000),
+        .active_until=(time_t)(x->active_us/1000000)};
     return NULL;
 }
 

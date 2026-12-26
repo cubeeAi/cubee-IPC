@@ -6,6 +6,7 @@
 #include "cubee_video.h"
 #include "room_internal.h"
 #include "peer.h"
+#include "direct.h"
 #include "pb_decode.h"
 #include "pb_encode.h"
 
@@ -46,6 +47,11 @@ struct cubee_room {
     // 服务端已见到参与者与其传输通道已经可用是两个不同的阶段。
     // ACTIVE 只用于控制初次发送时机，不扩大该参与者的权限。
     bool active[8];
+    // 发布端的直连授权还要求当前观看者仍有可靠数据权限。
+    // 名册中的空槽不参与判断，离房后其余字段可能仍保留上次快照。
+    // 强制中继属于房间服务端策略，优先于本设备可选策略。
+    bool can_data[8], relay;
+    struct cubee_direct *direct;
     // 只在直播工作者调用时检查空房。名册与计时均归信令工作者持有。
     // 首次并行建会与已有观看者离房采用不同的等待预算。
     bool viewer_seen;
@@ -192,6 +198,8 @@ static void cubee_participant(struct cubee_room *r, const livekit_pb_participant
         memcpy(previous,r->tracks[slot],sizeof(previous));
         previous_phase = r->track_phase[slot];
     }
+    // 要求原视频仍然可订阅，权限更新覆盖首次准入。
+    r->can_data[slot]=p->permission.can_publish_data && p->permission.can_subscribe;
     r->active[slot]=p->state==LIVEKIT_PB_PARTICIPANT_INFO_STATE_ACTIVE;
     // 只有当前会话的合法参与者可以解除空房回收，静音和换轨不算离场。
     r->viewer_seen=true;
@@ -276,7 +284,11 @@ int cubee_room_close(struct cubee_room **room)
     // 不能在它们退出之前释放房间内存。
     int sub=cubee_publisher_close(&r->sub);
     if (!rc) rc=sub;
-    if (r->pub || r->sub) return rc;
+    // 房间已不可发送消息，关闭直连无需依赖其可靠通道。
+    // 任意连接仍持有回调都要保留房间，交由调用方重试。
+    int direct=cubee_direct_close(&r->direct);
+    if (!rc) rc=direct;
+    if (r->pub || r->sub || r->direct) return rc;
     free(r);
     *room = NULL;
     return rc;
@@ -481,6 +493,9 @@ static int cubee_join(struct cubee_room *r, const struct cubee_admission *a,
         goto done;
     // 该入口只管理发布连接；不能伪造订阅端 Answer。
     rc = -ENOTSUP;
+    // 即使没有 ICE 列表也应遵守强制中继设置。
+    r->relay=join->has_client_configuration &&
+        join->client_configuration.force_relay==LIVEKIT_PB_CLIENT_CONFIG_SETTING_ENABLED;
     if (join->subscriber_primary) goto done;
     rc = -EPROTO;
     // 服务端以秒提供期限。
@@ -573,6 +588,9 @@ int cubee_room_open(struct cubee_room **out, const struct cubee_admission *a,
     }
     // 所有条件满足后一次性交付房间。
     // 调用者不会看到未完成的协商状态。
+    // 初始发布完全沿用 LiveKit。直到看到终端探测才申请第二条传输。
+    if (first && !r->relay && *a->direct_viewer)
+        r->direct=cubee_direct_new(r,a,first,info.profile);
     r->ready = true;
     *out = r;
     return 0;
@@ -619,7 +637,25 @@ int cubee_room_service_live(struct cubee_room *r,int timeout_ms)
 {
     int rc=cubee_room_service(r,timeout_ms);
     if (rc) return rc;
-    rc=cubee_check_viewers(r,cubee_now());
+    int64_t now=cubee_now();
+    rc=cubee_check_viewers(r,now);
+    if (!rc && r->direct) {
+        // 多名观看者不能共用单路直连。失去资格立即恢复共享轨道。
+        // 新 SID 即使复用了同一身份，也不能接管已协商的连接。
+        // 房间可能回送本人的参与者更新，本地发布身份不能算作观看者。
+        // 名册上限固定，扫描过程中不访问网络或新增动态分配。
+        unsigned count=0, slot=0;
+        for (unsigned i=0;i<8;i++) {
+            if (!*r->viewers[i] || !strcmp(r->device,r->viewers[i])) continue;
+            count++;
+            slot=i;
+        }
+        // 即使第二人尚未完成握手，也不能再停发房间视频。
+        // 空房宽限只保留 SFU，不能延长直连投递许可。
+        // JOINED 阶段只允许暂存探测，直连工作者会在发送 Offer 前单独检查 ACTIVE。
+        bool eligible=count==1 && r->can_data[slot];
+        cubee_direct_tick(r->direct,eligible ? r->viewers[slot] : NULL,r->viewer_sid[slot],now);
+    }
     if (rc) {
         r->ready=false;
         if (rc==-ENOTCONN) fprintf(stderr,"live viewer absent, releasing room seen=%d\n",r->viewer_seen);
@@ -630,7 +666,11 @@ int cubee_room_service_live(struct cubee_room *r,int timeout_ms)
 // cubee_room_frame 不改变采集时钟，丢帧后的恢复由发布端统一处理。
 int cubee_room_frame(struct cubee_room *r, const struct cubee_frame *frame)
 {
-    return r && r->ready ? cubee_publish_frame(r->pub, frame) : -ENOTCONN;
+    if (!r || !r->ready) return -ENOTCONN;
+    // 音频继续由原入口校验，直连没有播放或对讲权限。
+    if (r->direct && frame && (frame->kind==CUBEE_FRAME_H264 || frame->kind==CUBEE_FRAME_H265))
+        return cubee_direct_frame(r->direct,r->pub,frame);
+    return cubee_publish_frame(r->pub,frame);
 }
 
 // cubee_room_video_sid 只返回已确认、仍处于活动状态的轨道。
@@ -642,7 +682,10 @@ const char *cubee_room_video_sid(const struct cubee_room *r)
 // cubee_room_idr 获取被网络线程合并的恢复请求，由采集工作者处理。
 bool cubee_room_idr(struct cubee_room *r)
 {
-    return r && r->ready && cubee_take_idr(r->pub);
+    if (!r || !r->ready) return false;
+    // 两边的请求都要消费，短路跳过一方会导致下一轮重复申请 IDR。
+    bool requested=cubee_take_idr(r->pub);
+    return cubee_direct_idr(r->direct) || requested;
 }
 
 // 为控制协议查询实际参与者，不能仅凭 JSON 的 viewer 字段判断发件人。
@@ -798,6 +841,12 @@ int cubee_room_receive(struct cubee_room *r,struct cubee_user_data *out)
     }
 done:
     pb_release(LIVEKIT_PB_DATA_PACKET_FIELDS,&packet);
+    // 解码对象已释放，回复时可安全复用房间信令缓冲。
+    // 直连消息与语音命令共享每轮至多一包的消费预算。
+    if (rc==1 && r->direct && !strcmp(out->topic,CUBEE_DIRECT_TOPIC)) {
+        cubee_direct_receive(r->direct,out,cubee_now());
+        return 0;
+    }
     return rc;
 }
 
@@ -925,6 +974,8 @@ int cubee_room_switch(struct cubee_room *r,const struct cubee_frame *first)
     if (!r || !r->ready || !*r->video_sid) return -ENOTCONN;
     // 底层交换发送器后需先提交申请，再发送携带同一 CID 的 Offer。
     // 音轨不重新申请，以免播放端需要同时切换声音。
+    // 新格式不能继承旧轨道 SDP。切换后保持 SFU 到本次观看结束。
+    cubee_direct_stop(r->direct);
     int rc=cubee_peer_swap(r->pub,first);
     if (rc) return rc;
     size_t n;
@@ -954,6 +1005,7 @@ int cubee_room_switch(struct cubee_room *r,const struct cubee_frame *first)
 // 只更新同一轨道内的编码参数，恢复已有源时不申请额外的 SID。
 int cubee_room_resize(struct cubee_room *r,const struct cubee_frame *first)
 {
+    if (r) cubee_direct_stop(r->direct);
     return r && r->ready ? cubee_peer_resize(r->pub,first) : -ENOTCONN;
 }
 
@@ -964,6 +1016,11 @@ int cubee_room_pause(struct cubee_room *r)
 {
     if (!r || !r->ready) return -ENOTCONN;
     if (!*r->video_sid) return 0;
+    // 暂停后不再读取帧，不能将直连回收推迟到下一个 IDR。
+    // 恢复时重新走原来的建轨流程，不复用旧身份。
+    cubee_direct_stop(r->direct);
+    int closed=cubee_direct_close(&r->direct);
+    if (closed) return closed;
     int rc=cubee_peer_pause(r->pub);
     size_t n=0;
     if (!rc) rc=cubee_offer(r->pub,true,r->buf,sizeof(r->buf),&n);

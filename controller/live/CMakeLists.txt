@@ -11,6 +11,8 @@ target_compile_definitions(cubee_live PRIVATE _DEFAULT_SOURCE)
 if(BUILD_TESTING)
     # 无需 Broker 或媒体生产者，验证准备期取消和断线重投。
     cubee_test(cubee-view-test tests/view_test.c cubee_live)
+    # 解码断言需要直接检查当前观看持有的独立授权副本。
+    target_link_libraries(cubee-view-test PRIVATE cubee_rtc cubee_playback)
     add_test(NAME controller-view COMMAND cubee-view-test)
     set_tests_properties(controller-view PROPERTIES TIMEOUT 5)
 endif()

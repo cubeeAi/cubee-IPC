@@ -29,6 +29,8 @@ ACCEPTED 表示接单，DONE 表示实际执行完成，与 MQTT PUBACK 不同�
 
 `supportedVideoCodecs` 接受最多两个小写编码名 `h264`、`h265`。包含 `h265` 时选 H.265，省略、空数组或仅声明 `h264` 时选 H.264。同一会话首次接单确定编码，同一 `reqId` 的重投沿用原回执。如果客户端声明 H.265 后协商或解码失败，结束原会话，再以 `["h264"]` 和新的会话身份重建一次。设备协议按 [Issue #3](https://github.com/cubeeAi/cubee-IPC/issues/3) 更新，上游应同步使用新的建会载荷。
 
+新固件允许 `startLive.mediaConnection.direct`（`{"version":1,"stun":""}`）、本次 `viewerIdentity` 和 `activeUntil`。支持空地址或单个自有 `stun:IPv4:端口`。原房间首帧后通过定向可靠主题 `cubee.ipc.direct.v1` 协商，终端实际呈现后才停交原轨视频，失联或进度过期从新 IDR 恢复。保留语音、控制、授权与停止合同。详见[直连 v1](live-p2p.md#v1-实现与验收)。
+
 每次观看有独立房间 ipc/{deviceId}/{sessionId} 和设备媒体连接。设备与客户端进入该次观看的同一房间；设备 identity 为 device:{deviceId}，观看者为 viewer:{userId}:{sessionId}。可以共享采集和编码资源，但各观看的停止、失败和回收边界独立。
 
 凭据含 sessionId、room、livekitUrl、token、identity、expiresAt，新入房有效期 120 秒，expiresAt 为 UTC ISO 8601。已连接会话不能只依赖 Token 到期回收。凭据不进入 ACK、遥测、持久状态或普通日志，设备不保存 LiveKit API Secret。

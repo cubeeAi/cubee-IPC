@@ -2,6 +2,7 @@
 // 只使用直播模块的公开头，不依赖 Broker 和实际媒体源。
 #define _POSIX_C_SOURCE 200809L
 #include "cubee_view.h"
+#include "../cubee_admission.h"
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
@@ -67,6 +68,36 @@ int main(void)
     // 会话身份来自命令，档位和本机端点只来自控制端。
     struct cubee_message msg = {.topic=CUBEE_COMMAND,.packet=1,
         .payload=(const uint8_t *)body,.size=(size_t)n};
+    // 从相同的正式命令构造升级后的信封，不修改测试使用的旧版原文。
+    // 探测无需开房，此处只检查设备最终拿到的授权内容。
+    char extended[1400];
+    // 只移除末尾两个闭合括号，新字段必须属于 mediaConnection。
+    // 继续使用同一到期时间，避免把时效错误误判为策略错误。
+    int len=snprintf(extended,sizeof(extended),"%.*s,\"viewerIdentity\":\"viewer:7:early\","
+                     "\"direct\":{\"version\":1,\"stun\":\"stun:192.0.2.1:3478\"}}}",n-2,body);
+    assert(len>0 && (size_t)len<sizeof(extended));
+    // 模拟同一个 MQTT 来源，不改变命令类型、设备和请求身份。
+    struct cubee_message upgraded=msg;
+    upgraded.payload=(uint8_t *)extended;
+    upgraded.size=(size_t)len;
+    struct cubee_watch *watch=NULL;
+    assert(!cubee_watch_decode(&watch,&upgraded,"demo",NULL));
+    assert(!strcmp(watch->auth.direct_viewer,"viewer:7:early"));
+    assert(!strcmp(watch->auth.direct_stun,"stun:192.0.2.1:3478"));
+    // 后续负例仍用同一报文区，设备授权不能借用可变缓冲。
+    cubee_watch_release(&watch);
+    // 即使信令服务可用，也不能接受未授权的中继地址或跨会话身份。
+    char *stun=strstr(extended,"stun:");
+    assert(stun);
+    memcpy(stun,"turn:",5);
+    assert(cubee_watch_decode(&watch,&upgraded,"demo",NULL) && !watch);
+    memcpy(stun,"stun:",5);
+    // 恢复合法服务地址，仅改变观看者会话后缀。
+    // 身份仍满足字面格式，拒绝必须来自本会话的约束。
+    char *sender=strstr(extended,"viewer:7:early");
+    assert(sender);
+    sender[9]='x';
+    assert(cubee_watch_decode(&watch,&upgraded,"demo",NULL) && !watch);
     // 使用正常的 720p 档位，禁止依赖未初始化的默认参数。
     struct cubee_view_options o = {.device="demo",.socket_path=socket,
         .quality=CUBEE_LIVE_STANDARD,.duration_us=33333};

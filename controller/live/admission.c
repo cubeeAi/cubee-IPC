@@ -6,7 +6,9 @@
 #include "json_fields.h"
 #include "cubee_rtc.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <mbedtls/platform_util.h>
 
@@ -132,7 +134,7 @@ static int cubee_watch_credentials(struct cubee_watch *w, yyjson_val *conn, cons
     // 列出原合同中可能存在的字段。
     // 用途相关的限制在通用字段检查之后单独处理。
     static const char *const fields[] = {"sessionId","room","identity","livekitUrl","token",
-        "expiresAt","purpose","viewerIdentity","activeUntil","source","storageId","channel","audioAllowed"};
+        "expiresAt","purpose","viewerIdentity","activeUntil","source","storageId","channel","audioAllowed","direct"};
     // 房间、设备和 session 三项必须同时匹配。
     // 不能从授权正文推测本地设备编号。
     if (!cubee_fields(conn, fields, sizeof(fields)/sizeof(*fields)) ||
@@ -215,6 +217,39 @@ static int cubee_watch_credentials(struct cubee_watch *w, yyjson_val *conn, cons
     memcpy(w->token, token, strlen(token)+1);
     w->auth = (struct cubee_admission){.url=w->url, .token=w->token, .room=w->room,
         .identity=w->identity, .session=w->session, .ca=ca, .expires=expires, .active_until=active};
+    // 直连只消费平台指定的观看者，不能用客户端信令补齐身份。
+    // 回放和导出没有接入这一媒体分支。
+    yyjson_val *direct=yyjson_obj_get(conn,"direct");
+    if (!direct) return 0;
+    // 必须显式声明版本，未知字段和非法类型不能按空配置处理。
+    // 新字段的身份长度上限与房间控制入口保持一致。
+    static const char *const keys[]={"version","stun"};
+    if (w->playback || !viewer || !*viewer || strlen(viewer)>256 ||
+        !cubee_fields(direct,keys,2) || !yyjson_is_uint(yyjson_obj_get(direct,"version")) ||
+        yyjson_get_uint(yyjson_obj_get(direct,"version"))!=1) return -EPROTO;
+    // 空串表示仅使用主机候选。明确禁止从 SDP 取得中继或发现服务。
+    // 数字 IPv4 不会使媒体工作者阻塞在 DNS 查询上。
+    const char *stun=cubee_text(direct,"stun",31);
+    if (!stun) return -EPROTO;
+    if (*stun) {
+        if (strncmp(stun,"stun:",5)) return -EPROTO;
+        // 只允许单个地址和端口，用户名、路径和查询参数都不属于该结构。
+        // 先限制输入宽度，后续数值转换不会超过目标平台的 long。
+        const char *port=strchr(stun+5,':');
+        char host[INET_ADDRSTRLEN]={0};
+        struct in_addr ip;
+        if (!port || port-stun-5>=INET_ADDRSTRLEN || port[1]=='0' ||
+            strlen(port+1)>5 || strspn(port+1,"0123456789")!=strlen(port+1)) return -EPROTO;
+        memcpy(host,stun+5,(size_t)(port-stun-5));
+        long n=strtol(port+1,NULL,10);
+        if (n<1024 || n>65535 || inet_pton(AF_INET,host,&ip)!=1) return -EPROTO;
+        // 平台和设备对保留地址的约束保持一致，允许明确配置的内网网关。
+        unsigned first=ntohl(ip.s_addr)>>24;
+        if (!first || first==127 || first>=224) return -EPROTO;
+        strcpy(w->auth.direct_stun,stun);
+    }
+    // 最后才标记已授权，前置失败时不能留下可用目标。
+    strcpy(w->auth.direct_viewer,viewer);
     return 0;
 }
 

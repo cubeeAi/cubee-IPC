@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "cubee_room.h"
 #include "peer.h"
+#include "direct.h"
 #include "publisher.h"
 #include <assert.h>
 #include <errno.h>
@@ -135,6 +136,8 @@ int main(int argc,char **argv)
         .width=1280,.height=720,.timestamp_us=1,.duration_us=33333};
     // 端点一带完整音视频轨道入房。
     // 它随后作为指定麦克风的接收端。
+    // 只有第一个承担发布职责的端点接收策略，另一端仅加入数据通道。
+    strcpy(grant.direct_viewer,"viewer:2:local");
     cubee_check(cubee_room_open(&a,&grant,&frame,true),"primary");
     cubee_check(cubee_room_frame(a,&frame),"first key");
     grant.identity="viewer:2:local";
@@ -181,6 +184,58 @@ int main(int argc,char **argv)
     }
     assert(received==1 && !strcmp(message.sender,grant.identity) && message.size==sizeof(state));
     assert(!strcmp(message.topic,"cubee.ipc.playback.v1") && !memcmp(message.body,state,sizeof(state)));
+    // 仅在已确认双向数据通道后发起真实探测，检查 SFU 名册及分片边界。
+    // 接收端刻意不提交直连，原轨随后仍须支持播放、订阅和换档。
+    // 固定尝试号只用于隔离测试，轨道必须使用真实发布回执。
+    // 若轨道尚未就绪，不能靠构造一个测试 SID 通过探测。
+    char header[128],request[160];
+    int head=snprintf(header,sizeof(header),"0123456789abcdef0123456789abcdef\n%s\n",
+                      cubee_room_video_sid(a));
+    assert(head>0 && (size_t)head<sizeof(header));
+    assert(*cubee_room_video_sid(a));
+    int probe=snprintf(request,sizeof(request),"%sprobe\n",header);
+    assert(probe>0 && (size_t)probe<sizeof(request));
+    cubee_check(cubee_room_data(b,viewer,CUBEE_DIRECT_TOPIC,(uint8_t *)request,(size_t)probe),"probe");
+    // 两个工作者都要推进房间信令，本端还需执行名册与超时检查。
+    // 上限只用于判定握手失败，不作为业务延迟样本。
+    unsigned fragments=0;
+    bool complete=false;
+    for (int i=0;i<200 && !complete;i++) {
+        cubee_check(cubee_room_service_live(a,10),"direct service");
+        cubee_check(cubee_room_service(b,10),"viewer service");
+        // 控制消息由房间内消费，不能落到语音协议。
+        assert(!cubee_room_receive(a,&message));
+        if (cubee_room_receive(b,&message)!=1) continue;
+        assert(!strcmp(message.sender,viewer) && !strcmp(message.topic,CUBEE_DIRECT_TOPIC));
+        // 校验每片的头和大小，独立的短包测试不能发现超出分片上限的问题。
+        assert(message.size>(size_t)head && message.size<=768 && !memcmp(message.body,header,(size_t)head));
+        message.body[message.size]=0;
+        char *kind=(char *)message.body+head;
+        complete=!strncmp(kind,"offerEnd\n",9);
+        assert(complete || !strncmp(kind,"offer\n",6));
+        fragments++;
+    }
+    // 完整 Offer 超过单个分片，只有尾片也送达才算通过。
+    assert(complete && fragments>=2);
+    // 模拟不支持该编码的终端主动放弃，等待有序通道送回恢复确认。
+    int cancel=snprintf(request,sizeof(request),"%sfallback\n",header);
+    assert(cancel>0 && (size_t)cancel<sizeof(request));
+    cubee_check(cubee_room_data(b,viewer,CUBEE_DIRECT_TOPIC,(uint8_t *)request,(size_t)cancel),"fallback");
+    // 只检查传输级有序回复，新媒体恢复点由独立直连回环覆盖。
+    // 预算内未收到回复即失败，不能把超时当作成功降级。
+    bool restored=false;
+    for (int i=0;i<200 && !restored;i++) {
+        cubee_check(cubee_room_service_live(a,10),"fallback service");
+        cubee_check(cubee_room_service(b,10),"resume viewer");
+        assert(!cubee_room_receive(a,&message));
+        if (cubee_room_receive(b,&message)!=1) continue;
+        // 最后几个主机候选可能排在恢复确认之前。
+        assert(message.size>(size_t)head && !memcmp(message.body,header,(size_t)head));
+        restored=message.size==(size_t)head+10 && !memcmp(message.body+head,"restoring\n",10);
+    }
+    // 原有回放测试开始前必须收完本轮探测消息，防止串入后续断言。
+    // 原房间应当仍然在线，后续操作应复用原来的发布连接。
+    assert(restored);
     // 首个真实帧到达后协商视频和声音，验证非初始 SDP 的轨道添加。
     cubee_check(cubee_room_tracks(b,&frame,true),"playback tracks");
     cubee_check(cubee_room_frame(b,&frame),"first video");

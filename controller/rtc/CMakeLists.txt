@@ -8,7 +8,7 @@ target_compile_definitions(cubee_publisher PRIVATE _DEFAULT_SOURCE)
 target_link_libraries(cubee_publisher PRIVATE cubee_peer cubee_source)
 
 # 上层只见本地房间、授权与帧接口，无需了解 protobuf 或 WebRTC SDK 结构体。
-add_library(cubee_rtc STATIC livekit/room.c livekit/track_source.c livekit/signal.c livekit/messages.c livekit/probe.c)
+add_library(cubee_rtc STATIC livekit/direct.c livekit/room.c livekit/track_source.c livekit/signal.c livekit/messages.c livekit/probe.c)
 target_include_directories(cubee_rtc PUBLIC include PRIVATE internal)
 # 信任根来自设备镜像。
 # 房间授权和测试均不允许关闭证书校验。
@@ -36,6 +36,14 @@ if(BUILD_TESTING)
     target_compile_definitions(cubee-rtc-test PRIVATE _DEFAULT_SOURCE)
     # 双端协商需要同时完成两种编码和数据通道的收发。
     add_test(NAME controller-loopback COMMAND cubee-rtc-test)
+    # 真实直连视频握手，房间边界用内存消息替代，核对分片与停发条件。
+    cubee_test(cubee-direct-test tests/direct_test.c cubee_rtc cubee_publisher cubee_peer)
+    target_include_directories(cubee-direct-test PRIVATE internal)
+    target_compile_definitions(cubee-direct-test PRIVATE _DEFAULT_SOURCE)
+    # 替代原轨计数并核对回收线程，直连的发帧和关闭仍由真实 SDK 完成。
+    target_link_options(cubee-direct-test PRIVATE -Wl,--wrap=cubee_publish_frame,--wrap=cubee_publisher_close)
+    add_test(NAME controller-direct COMMAND cubee-direct-test)
+    set_tests_properties(controller-direct PROPERTIES TIMEOUT 20)
     set_tests_properties(controller-loopback PROPERTIES TIMEOUT 30)
 endif()
 
