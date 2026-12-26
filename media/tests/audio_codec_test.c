@@ -30,6 +30,17 @@ int main(void)
     // 声称的时间不能与真实码流样本数矛盾。
     assert(cubee_audio_decode(decoder, packet, (size_t)bytes, decoded, 1920, 40000) < 0);
     assert(cubee_audio_decode(decoder, packet, 0, decoded, 1920, 20000) < 0);
+    // 回放编码器保持原配置。切入直播模式后，连续的有声帧应实际产生 LBRR。
+    // 只检查冗余是否存在，编解码器不保证每个包都能修复前一个包。
+    assert(cubee_audio_enable_fec(decoder) < 0);
+    assert(!cubee_audio_enable_fec(encoder));
+    int redundant = 0;
+    for (unsigned i = 0; i < 20; i++) {
+        bytes = cubee_audio_encode(encoder, pcm, packet, sizeof(packet));
+        assert(bytes > 0);
+        redundant += opus_packet_has_lbrr(packet, bytes) == 1;
+    }
+    assert(redundant > 0);
     int error = 0;
     // 短帧要求 CELT；这些合法时长均由标准库真正编码后再测试。
     OpusEncoder *raw = opus_encoder_create(16000, 1, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &error);

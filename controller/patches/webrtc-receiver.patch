@@ -14,7 +14,18 @@
      PRollingBufferConfig pRollingBufferConfig;
 --- a/src/source/PeerConnection/Rtp.c
 +++ b/src/source/PeerConnection/Rtp.c
-@@ -581,7 +581,7 @@
+@@ -486,7 +486,9 @@
+     }
+
+     if (pKvsRtpTransceiver->sender.firstFrameWallClockTime == 0) {
+-        pKvsRtpTransceiver->sender.rtpTimeOffset = randomRtpTimeoffset;
++        // Sender Report 的锚点必须包含首帧 PTS，硬件采集时钟通常不从零开始。
++        pKvsRtpTransceiver->sender.rtpTimeOffset =
++            pKvsRtpTransceiver->sender.track.codec == RTC_CODEC_OPUS ? rtpTimestamp : randomRtpTimeoffset;
+         pKvsRtpTransceiver->sender.firstFrameWallClockTime = now;
+     }
+
+@@ -581,7 +582,7 @@
      while (pCurNode != NULL) {
          CHK_STATUS(doubleListGetNodeData(pCurNode, &item));
          pTransceiver = (PKvsRtpTransceiver) item;
@@ -89,3 +100,69 @@
              }
              now = GETTIME();
              CHK(NULL != (pPayload = (PBYTE) MEMALLOC(bufferLen)), STATUS_NOT_ENOUGH_MEMORY);
+@@ -284,12 +303,28 @@
+             headerBytesReceived += RTP_HEADER_LEN(pRtpPacket);
+             bytesReceived += pRtpPacket->rawPacketLength - RTP_HEADER_LEN(pRtpPacket);
+
+-            CHK_STATUS(jitterBufferPush(pTransceiver->pJitterBuffer, pRtpPacket, &discarded));
+-            if (discarded) {
+-                packetsDiscarded++;
++            if (pTransceiver->transceiver.receiver.track.codec == RTC_CODEC_OPUS) {
++                // 一个 Opus RTP 载荷就是完整包，尾包无需等待下一时间戳。
++                // 继续使用上方已验证 SSRC、完成解密并解析的 RTP 数据。
++                // 适配层借用到回调返回，以序号和 SSRC 做有界重排。
++                if (pTransceiver->onFrame != NULL && pRtpPacket->payloadLength != 0) {
++                    Frame frame = {.version = FRAME_CURRENT_VERSION,
++                                   .index = pRtpPacket->header.sequenceNumber,
++                                   .presentationTs = (UINT64) pRtpPacket->header.timestamp * HUNDREDS_OF_NANOS_IN_A_MILLISECOND,
++                                   .size = pRtpPacket->payloadLength,
++                                   .frameData = pRtpPacket->payload,
++                                   .trackId = ssrc};
++                    frame.decodingTs = frame.presentationTs;
++                    pTransceiver->onFrame(pTransceiver->onFrameCustomData, &frame);
++                }
++            } else {
++                CHK_STATUS(jitterBufferPush(pTransceiver->pJitterBuffer, pRtpPacket, &discarded));
++                if (discarded) {
++                    packetsDiscarded++;
++                }
++                ownedByJitterBuffer = TRUE;
+             }
+             lastPacketReceivedTimestamp = KVS_CONVERT_TIMESCALE(now, HUNDREDS_OF_NANOS_IN_A_SECOND, 1000);
+-            ownedByJitterBuffer = TRUE;
+             CHK(FALSE, STATUS_SUCCESS);
+         }
+         pCurNode = pCurNode->pNext;
+@@ -737,7 +772,7 @@
+     UNUSED_PARAM(timerId);
+     STATUS retStatus = STATUS_SUCCESS;
+     BOOL ready = FALSE;
+-    UINT64 ntpTime, rtpTime, delay;
++    UINT64 ntpTime, rtpTime, delay, firstFrameWallClockTime, rtpTimeOffset;
+     UINT32 packetCount, octetCount, packetLen, allocSize, ssrc;
+     PBYTE rawPacket = NULL;
+     PKvsPeerConnection pKvsPeerConnection = NULL;
+@@ -754,16 +789,20 @@
+     // which can happen concurrently with this timer callback.
+     MUTEX_LOCK(pKvsPeerConnection->pSrtpSessionLock);
+     ready = pKvsPeerConnection->pSrtpSession != NULL;
++    // 与 writeFrame 共用锁，成对读取首帧的 RTP 和墙钟锚点。
++    firstFrameWallClockTime = pKvsRtpTransceiver->sender.firstFrameWallClockTime;
++    rtpTimeOffset = pKvsRtpTransceiver->sender.rtpTimeOffset;
+     MUTEX_UNLOCK(pKvsPeerConnection->pSrtpSessionLock);
+-    ready = ready && currentTime - pKvsRtpTransceiver->sender.firstFrameWallClockTime >= 2500 * HUNDREDS_OF_NANOS_IN_A_MILLISECOND;
++    ready = ready && firstFrameWallClockTime != 0 && currentTime >= firstFrameWallClockTime &&
++        currentTime - firstFrameWallClockTime >= 2500 * HUNDREDS_OF_NANOS_IN_A_MILLISECOND;
+     if (!ready) {
+         DLOGD("sender report no frames sent %u", ssrc);
+     } else {
+         // create rtcp sender report packet
+         // https://tools.ietf.org/html/rfc3550#section-6.4.1
+         ntpTime = convertTimestampToNTP(currentTime);
+-        rtpTime = pKvsRtpTransceiver->sender.rtpTimeOffset +
+-            CONVERT_TIMESTAMP_TO_RTP(pKvsRtpTransceiver->pJitterBuffer->clockRate, currentTime - pKvsRtpTransceiver->sender.firstFrameWallClockTime);
++        rtpTime = rtpTimeOffset +
++            CONVERT_TIMESTAMP_TO_RTP(pKvsRtpTransceiver->pJitterBuffer->clockRate, currentTime - firstFrameWallClockTime);
+         MUTEX_LOCK(pKvsRtpTransceiver->statsLock);
+         packetCount = pKvsRtpTransceiver->outboundStats.sent.packetsSent;
+         octetCount = pKvsRtpTransceiver->outboundStats.sent.bytesSent;

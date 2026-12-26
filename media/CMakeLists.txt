@@ -72,7 +72,9 @@ if(CUBEE_MEDIA_BACKEND STREQUAL "hi3516")
     target_link_libraries(cubee_media_backend PUBLIC ${CUBEE_OPUS_PREFIX}/lib/libopus.a)
     # MPP 与 sensor 库均来自同一 SDK。
     # 链接组解决静态库之间的循环依赖。
-    set(CUBEE_MPP_LIBS svp_acl protobuf-c aac_enc aac_comm ss_mpi_audio voice_engine upvqe dnvqe ss_mpi ss_mpi_sysbind ss_mpi_sysmem ss_mpi_ae ss_mpi_isp ot_mpi_isp ss_mpi_awb dehaze extend_stats drc ldci bnr calcflicker ir_auto acs sns_sc4336p securec)
+    # TalkVQE 通过注册表获取 AEC 实现，不能仅链接语音引擎。
+    # 使用本板 SDK 的静态模块，避免目标机额外加载不同版本的动态库。
+    set(CUBEE_MPP_LIBS svp_acl protobuf-c aac_enc aac_comm ss_mpi_audio voice_engine upvqe dnvqe vqe_aec ss_mpi ss_mpi_sysbind ss_mpi_sysmem ss_mpi_ae ss_mpi_isp ot_mpi_isp ss_mpi_awb dehaze extend_stats drc ldci bnr calcflicker ir_auto acs sns_sc4336p securec)
     set(CUBEE_MPP_ARCHIVES)
     foreach(name IN LISTS CUBEE_MPP_LIBS)
         list(APPEND CUBEE_MPP_ARCHIVES ${CUBEE_MPP_ROOT}/out/lib/lib${name}.a)
@@ -90,6 +92,9 @@ if(CUBEE_MEDIA_BACKEND STREQUAL "hi3516")
     endif()
     target_include_directories(cubee-media PRIVATE ${CUBEE_PLAYBACK_AAC_PREFIX}/include)
     target_link_libraries(cubee-media PRIVATE ${CUBEE_PLAYBACK_AAC_PREFIX}/lib/libavcodec.a ${CUBEE_PLAYBACK_AAC_PREFIX}/lib/libavutil.a m)
+    # SDK 的 AEC 汇编缺少 GNU-stack 标记，保持媒体进程的栈不可执行。
+    # 只在真实板端的最终链接阶段设置，主机桩无需依赖厂商汇编。
+    target_link_options(cubee-media PRIVATE -Wl,-z,noexecstack)
     target_compile_definitions(cubee-media PRIVATE CUBEE_PLAYBACK_AUDIO=1)
 endif()
 # 线程库依赖显式链接。
@@ -155,6 +160,7 @@ if(BUILD_TESTING AND CUBEE_MEDIA_BACKEND STREQUAL "stub" AND NOT CMAKE_CROSSCOMP
     set_tests_properties(audio-wire PROPERTIES TIMEOUT 5)
     # 编解码回归必须显式提供固定源码构建的主机库。
     if(EXISTS "${CUBEE_OPUS_PREFIX}/lib/libopus.a")
+        # 用固定版本的公开 LBRR 检查接口验证直播编码确实产生冗余。
         add_executable(cubee-audio-codec-test tests/audio_codec_test.c src/audio_codec.c)
         target_include_directories(cubee-audio-codec-test PRIVATE include ${CUBEE_OPUS_PREFIX}/include/opus)
         target_compile_options(cubee-audio-codec-test PRIVATE -Wall -Wextra -Werror)

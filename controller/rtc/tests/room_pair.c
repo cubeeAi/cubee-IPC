@@ -2,6 +2,8 @@
 // 两个端点分别使用自己的凭据，任何测试报错都不得回显 Token。
 #define _POSIX_C_SOURCE 200809L
 #include "cubee_room.h"
+#include "peer.h"
+#include "publisher.h"
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
@@ -66,12 +68,60 @@ static void cubee_test_watch(struct cubee_room *a,struct cubee_room *b,struct cu
     for (int i=0;i<16;++i) cubee_pump(a,b);
 }
 
+// 将合成序号送进正式 SDK 回调，测试不用等 SFU 恰好产生丢包或乱序。
+void cubee_test_voice_input(struct cubee_publisher *,uint32_t ssrc,uint16_t seq,uint32_t tick);
+
+// cubee_expect_opus_after 检查交付的是期望的 RTP 时间和载荷，消费方负责释放。
+static void cubee_expect_opus_after(struct cubee_publisher *p,uint64_t timestamp_us)
+{
+    struct cubee_frame frame;
+    assert(cubee_peer_audio(p,&frame)==1 && frame.timestamp_us==timestamp_us &&
+           frame.duration_us==20000 && frame.payload_size==sizeof(opus));
+    assert(!memcmp(frame.payload,opus,sizeof(opus)));
+    free((void *)frame.payload);
+}
+
+// cubee_test_voice_window 验证 16 位序号回绕、短时乱序、单包尾音和订阅撤销。
+// 媒体时钟人为设置，等待超时只取决于本机单调时钟。
+static void cubee_test_voice_window(void)
+{
+    struct cubee_publisher *p=NULL;
+    cubee_check(cubee_peer_open(&p,0,0,0,true,NULL,NULL),"voice window");
+    struct cubee_frame unused;
+    cubee_test_voice_input(p,7,UINT16_MAX-1,960);
+    cubee_expect_opus_after(p,20000);
+    // 回绕后的零号包先到，仍应给上一圈的最后一个包留出补齐机会。
+    // 判断顺序使用序号，断言使用独立的采样时间。
+    cubee_test_voice_input(p,7,0,2880);
+    cubee_test_voice_input(p,7,UINT16_MAX,1920);
+    cubee_expect_opus_after(p,40000);
+    cubee_expect_opus_after(p,60000);
+    cubee_test_voice_input(p,7,2,4800);
+    // 跳过缺失的序号 1，即使没有后续包来推进 RTP 时间也能读出尾包。
+    const struct timespec hold={.tv_nsec=70000000};
+    assert(!nanosleep(&hold,NULL));
+    // 这里的 100 ms 是包内采样位置，与本机已经等待的 70 ms 无关。
+    cubee_expect_opus_after(p,100000);
+    // 超时跳过的旧包不得重新打开已消费的时间段。
+    cubee_test_voice_input(p,7,1,3840);
+    assert(!cubee_peer_audio(p,&unused));
+    // 撤销发生在三号包缺失时，缓存中的四号包不能跨越订阅边界。
+    cubee_test_voice_input(p,7,4,6720);
+    cubee_peer_audio_reset(p);
+    assert(!cubee_peer_audio(p,&unused));
+    // 新 SSRC 的初始序号与旧流无关，第一帧无需等待旧流的缺口。
+    cubee_test_voice_input(p,8,51,960);
+    cubee_expect_opus_after(p,20000);
+    cubee_check(cubee_publisher_close(&p),"voice window close");
+}
+
 // 测试程序只能接收本地临时 CA。
 // 运行器负责隔离网络、签发短期令牌和启动官方服务。
 int main(int argc,char **argv)
 {
     assert(argc==2);
     cubee_check(cubee_rtc_init(),"init");
+    cubee_test_voice_window();
     struct cubee_room *a=NULL,*b=NULL;
     // 两个账号拥有相同的会话但不同的参与者身份。
     // 共享授权范围使定向发送和第三方拒绝都可验证。
@@ -155,7 +205,13 @@ int main(int argc,char **argv)
     struct cubee_frame down;
     received=0;
     for (int i=0;i<350 && !received;++i) {
+        // 订阅期间两端须持续推进，不允许一轮阻塞到两秒 ICE 收集超时。
+        // 隔离网络为调度和模拟器留出余量，此断言仅防止秒级停顿回归。
+        struct timespec start, end;
+        assert(!clock_gettime(CLOCK_MONOTONIC,&start));
         cubee_pump(a,b);
+        assert(!clock_gettime(CLOCK_MONOTONIC,&end));
+        assert((end.tv_sec-start.tv_sec)*1000000000LL+end.tv_nsec-start.tv_nsec<1000000000LL);
         cubee_check(cubee_room_frame(b,&up),"send opus");
         up.timestamp_us+=20000;
         received=cubee_room_audio(a,&down);

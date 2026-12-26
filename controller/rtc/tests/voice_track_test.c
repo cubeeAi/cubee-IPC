@@ -63,7 +63,7 @@ static void cubee_uint(struct cubee_output *out, uint32_t field, uint32_t value)
 // 按真实服务端消息层级包装一条参与者麦克风轨道更新。
 // 静音标志与 source 都放进原始字节，生产名册会重新解码而不是读取测试变量。
 static bool cubee_send_track(struct cubee_room *room, const char *track_sid,
-                             bool muted, bool microphone)
+                             bool muted, bool microphone, const char *mime)
 {
     const char *viewer = "viewer:42:test";
     // 各层缓冲只容纳一条参与者更新，长度上限远大于实际编码长度。
@@ -71,13 +71,13 @@ static bool cubee_send_track(struct cubee_room *room, const char *track_sid,
     uint8_t track[128], permission[16], participant[256], update[512], response[1024];
     struct cubee_output t = {track, 0, sizeof(track)};
     // TrackInfo: sid=1, type=2, muted=4, source=9, mime_type=11。
-    // 只使用音频和 Opus，确保碰到的是业务资格而不是编解码格式拒绝。
+    // 测试根据场景选择音轨的声明，接收端需独立验证媒体类型与来源。
     cubee_bytes(&t, 1, track_sid, strlen(track_sid));
     cubee_uint(&t, 2, LIVEKIT_PB_TRACK_TYPE_AUDIO);
     cubee_uint(&t, 4, muted ? 1u : 0u);
     cubee_uint(&t, 9, microphone ? LIVEKIT_PB_TRACK_SOURCE_MICROPHONE
                                 : LIVEKIT_PB_TRACK_SOURCE_CAMERA);
-    cubee_bytes(&t, 11, "audio/opus", 10);
+    cubee_bytes(&t, 11, mime, strlen(mime));
     // 生成描述把 ParticipantInfo.permission 标为 REQUIRED，即使名册不读取能力。
     // 按真实服务端消息提供 permitted 子消息，避免解码器因缺少字段而拒绝外层更新。
     struct cubee_output permission_writer = {permission, 0, sizeof(permission)};
@@ -112,31 +112,36 @@ int main(void)
     const char *viewer = "viewer:42:test";
     const char *first = "TR_voice_first";
     // 客户端按合同先静音发布再请求开启；预发布轨道必须已经可用于 talk 校验。
-    assert(cubee_send_track(room, first, true, true));
+    assert(cubee_send_track(room, first, true, true, "audio/opus"));
     assert(cubee_test_room_track_present(room, viewer, first));
     // 收到解除静音后轨道继续可用于播放；稍后再次静音才是真正的停止信号。
     // 进入实际播放后轨道仍必须保留原有身份，不能因为阶段变化被清出房间。
-    assert(cubee_send_track(room, first, false, true));
+    assert(cubee_send_track(room, first, false, true, "audio/opus"));
     assert(cubee_test_room_track_present(room, viewer, first));
     // 这条 muted 更新发生在收到过 unmuted 之后，必须从可交付集合中移除。
-    assert(cubee_send_track(room, first, true, true));
+    assert(cubee_send_track(room, first, true, true, "audio/opus"));
     assert(!cubee_test_room_track_present(room, viewer, first));
     // 连续重复的 muted 快照必须保持停止态，不能重新误判为初始静音预发布。
     // 若只在单次快照中比较 muted，这一轮就会被错误地重新授权。
-    assert(cubee_send_track(room, first, true, true));
+    assert(cubee_send_track(room, first, true, true, "audio/opus"));
     assert(!cubee_test_room_track_present(room, viewer, first));
     // 发布者重新解除静音时允许该观测恢复；业务层仍由退役 SID 禁止复用旧授权。
     // 测试只确认房间观察正确，SID 去重由正式语音工作者的 used 表独立负责。
-    assert(cubee_send_track(room, first, false, true));
+    assert(cubee_send_track(room, first, false, true, "audio/opus"));
     assert(cubee_test_room_track_present(room, viewer, first));
     // 更换发布 SID 后，全新的静音轨道仍应通过初始预发布路径进入握手。
     // 旧 SID 的阶段不能污染新 SID 的初始静音判定。
     const char *second = "TR_voice_second";
-    assert(cubee_send_track(room, second, true, true));
+    assert(cubee_send_track(room, second, true, true, "audio/red"));
     assert(cubee_test_room_track_present(room, viewer, second));
     // 非麦克风来源不能因静音状态变化而获得对讲授权，空快照必须撤销旧轨道。
     // 这条视频来源的音频即使解除静音也不具备对讲资格，旧麦克风记录须同时消失。
-    assert(cubee_send_track(room, second, false, false));
+    assert(cubee_send_track(room, second, false, false, "audio/red"));
+    assert(!cubee_test_room_track_present(room, viewer, second));
+    // MIME 大小写不改变 Opus 类型，其他音频编码不进入现有接收路径。
+    assert(cubee_send_track(room, second, true, true, "audio/OPUS"));
+    assert(cubee_test_room_track_present(room, viewer, second));
+    assert(cubee_send_track(room, second, false, true, "audio/PCMU"));
     assert(!cubee_test_room_track_present(room, viewer, second));
     // 测试房间未建立连接，释放路径只回收本单元分配的空结构。
     cubee_test_room_free(room);

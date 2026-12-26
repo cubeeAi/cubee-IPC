@@ -81,7 +81,7 @@ int cubee_audio_talk_start(struct cubee_audio_device *s, uint32_t generation)
 // 成功接纳后才提供参考回调。
 // 标准静默帧同样是有效 PCM。
 // 首写成功不等于用户声学听感通过。
-// 没有实现的 AEC 不会自行启用。
+// 采集端的 AEC 从驱动取得同一 AO 的时钟同步参考。
 static int cubee_audio_render(struct cubee_audio_device *s)
 {
     ot_audio_frame frame = {0};
@@ -98,7 +98,7 @@ static int cubee_audio_render(struct cubee_audio_device *s)
         return -EIO;
     }
     // 可选参考只来自刚成功交付 AO 的同一 PCM，禁止使用网络到达音频冒充。
-    // 当前未安装 AEC 算法，hook 为 NULL，不声明 aec=true。
+    // 此回调仅供外部观察，SDK AEC 自行从 AO 取得同步参考。
     if (s->reference) {
         s->reference(s->partial, CUBEE_AUDIO_POINTS, frame.time_stamp, s->reference_user);
     }
@@ -167,7 +167,7 @@ int cubee_audio_device_play(struct cubee_audio_device *s, uint32_t generation,
 // 只允许空闲时安装，避免回调指针竞争。
 // 消费者不得保存借用 PCM 指针。
 // 参考源只能是实际 AO 写入链路。
-// 延时与时钟对齐仍需未来 AEC 实现。
+// 此处时间为提交时刻，不能直接当作扬声器实际播出时刻。
 // 设置回调不能令能力 aec 变成 true。
 int cubee_audio_device_reference(struct cubee_audio_device *s,
                                  cubee_audio_reference_callback callback, void *user)

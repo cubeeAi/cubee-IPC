@@ -194,7 +194,7 @@ static void cubee_negotiate(struct cubee_publisher *pub, PRtcPeerConnection pc)
     unsigned count = 0;
     const struct timespec pause = {.tv_nsec=10000000};
     for (unsigned i=0; i<400; ++i) {
-        int next = cubee_local_trickle(pub, buf, 32768, &size);
+        int next = cubee_local_trickle(pub, false, buf, 32768, &size);
         if (next == -ENODATA) break;
         if (next == -EAGAIN) {
             assert(!nanosleep(&pause, NULL));
@@ -215,7 +215,7 @@ static void cubee_negotiate(struct cubee_publisher *pub, PRtcPeerConnection pc)
         ++count;
     }
     // 收集结束后不能重复编码最后一条，旧缓冲的长度也要归零。
-    assert(count && cubee_local_trickle(pub, buf, 32768, &size) == -ENODATA && !size);
+    assert(count && cubee_local_trickle(pub, false, buf, 32768, &size) == -ENODATA && !size);
     // 接收端维持原来的完整 Answer 路径，独立验证两种候选交付方式。
     assert(createAnswer(pc, s) == STATUS_SUCCESS);
     livekit_pb_signal_response_t res = {0};
@@ -281,14 +281,13 @@ static void cubee_exchange(struct cubee_publisher *pub, uint8_t kind)
     assert(cubee_send_control(pub, "other", "viewer:42:test", msg, 2) == -EACCES);
     assert(cubee_send_control(pub, "test", "viewer:x:test", msg, 2) == -EACCES);
     assert(!cubee_send_control(pub, "test", "viewer:42:test", msg, 2));
-    // 后续时间戳让抖动缓冲有机会交付前一帧。
-    // 多帧到达后抖动缓冲应能交付前面的完整帧。
-    // 只检查一帧可能在缓冲正常时误判超时。
+    // 只发送一个 Opus 包，验证静音前的最后一个包独立到达。
+    // 视频仍需要下一帧的边界才能验证通用多分片重组。
+    a.timestamp_us = 20000;
+    assert(!cubee_publish_frame(pub, &a));
     for (unsigned i = 1; i <= 6; ++i) {
         v.timestamp_us = i * 40000;
-        a.timestamp_us = i * 20000;
         assert(!cubee_publish_frame(pub, &v));
-        assert(!cubee_publish_frame(pub, &a));
         // 给本机网络线程留出运行机会。
         // 此测试不测量编码器帧率。
         const struct timespec delay = {.tv_nsec=20000000};

@@ -49,6 +49,23 @@ struct cubee_audio_codec *cubee_audio_codec_open(int decoder)
     return codec;
 }
 
+// cubee_audio_enable_fec 仅用于直播采集，不改变本地回放转码的码率分配。
+// 实测丢包约 5%，同一 24 kbps 配置按 5% 编码时回归样本没有产生冗余。
+// 预留 8% 丢包预算，使后包可携带前帧信息，仍共用原来的总码率。
+// 语音模式优先保留可恢复的 SILK 数据，静音等帧仍由编码器自行决定是否冗余。
+int cubee_audio_enable_fec(struct cubee_audio_codec *codec)
+{
+    if (!codec || !codec->encoder) {
+        return -EINVAL;
+    }
+    if (opus_encoder_ctl(codec->encoder, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE)) != OPUS_OK ||
+        opus_encoder_ctl(codec->encoder, OPUS_SET_INBAND_FEC(1)) != OPUS_OK ||
+        opus_encoder_ctl(codec->encoder, OPUS_SET_PACKET_LOSS_PERC(8)) != OPUS_OK) {
+        return -EIO;
+    }
+    return 0;
+}
+
 // cubee_audio_encode 只接受完整二十毫秒的 PCM，返回真实标准包长度。
 // 失败返回负值，不能把零长度或私有头当作合法 Opus 帧。
 // cubee_audio_encode 的 PCM 长度由固定采样数约束。

@@ -63,6 +63,8 @@ int cubee_peer_receive(struct cubee_publisher *, uint8_t *buf,size_t cap,size_t 
 // 成功时移交音频载荷所有权。
 // 调用者负责释放接收到的完整 Opus 数据。
 int cubee_peer_audio(struct cubee_publisher *, struct cubee_frame *frame);
+// 切换订阅时清除所有已缓存的 RTP 包，不等待乱序窗口中的缺包。
+void cubee_peer_audio_reset(struct cubee_publisher *);
 int cubee_peer_subscribe(struct cubee_publisher *, const char *offer, cubee_sdp_writer writer,
                          uint8_t *buf,size_t cap,size_t *written);
 int cubee_peer_resize(struct cubee_publisher *,const struct cubee_frame *frame);

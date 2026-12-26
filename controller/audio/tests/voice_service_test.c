@@ -205,8 +205,40 @@ static void cubee_service(struct cubee_voice *voice,struct cubee_quality_state *
     assert(!cubee_voice_service(voice,q,cubee_no_quality_change,NULL));
 }
 
+// 同一份状态查询分别对接旧媒体和支持独立 AEC 位的新媒体。
+// 两者都支持全双工，回执必须只依据 AEC 位，查询本身不能打开扬声器。
+static void cubee_check_aec(unsigned caps, const char *expected)
+{
+    struct cubee_voice *voice=NULL;
+    struct cubee_quality_state q={0};
+    // 每次重新建会，避免相同 reqId 命中上一个版本的回执缓存。
+    // 桩只替代媒体发现结果，能力字段仍经正式 JSON 编码器生成。
+    assert(!cubee_voice_open(&voice,(struct cubee_capture *)&capture_token,
+                             (struct cubee_room *)&room_token,"dev","sess",caps));
+    time_t now=time(NULL);
+    // 查询与后续控制命令使用独立序号。
+    // 空对象也必须保留，否则会在协议校验阶段被拒绝。
+    int length=snprintf(request,sizeof(request),
+        "{\"schemaVersion\":1,\"topic\":\"cubee.voice.control.v1\",\"type\":\"audio.state.get\","
+        "\"reqId\":\"get-1\",\"sessionId\":\"sess\",\"deviceId\":\"dev\",\"source\":\"viewer\","
+        "\"target\":\"device\",\"seq\":1,\"ts\":%lld,\"expiresAt\":%lld,\"payload\":{}}",
+        (long long)now,(long long)(now+5));
+    assert(length>0 && (size_t)length<sizeof(request));
+    request_size=(size_t)length;
+    request_pending=true;
+    cubee_service(voice,&q);
+    // 只读查询直接返回最终状态，没有开启方向时的 ACCEPTED。
+    // 验证独立能力位以后再清空计数，后续握手仍从第一条回执开始检查。
+    assert(sent_count==1 && strstr(sent[0].body,expected) && !talk_calls);
+    assert(!cubee_voice_close(&voice));
+    sent_count=0;
+}
+
 int main(void)
 {
+    // 低四位描述相同的听音、对讲、全双工和录像能力。
+    cubee_check_aec(15,"\"aec\":false");
+    cubee_check_aec(31,"\"aec\":true");
     struct cubee_voice *voice=NULL;
     // bit0 监听、bit1 对讲、bit2 全双工；与控制回执字段的解释一致。
     assert(!cubee_voice_open(&voice,(struct cubee_capture *)&capture_token,

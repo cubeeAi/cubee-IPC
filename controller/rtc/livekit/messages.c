@@ -124,15 +124,16 @@ static int cubee_encode_request(const livekit_pb_signal_request_t *req, uint8_t 
 
 // SDK 的本地候选已经是 RTCIceCandidateInit JSON，按原样放入官方信令。
 // 编码失败或网络失败都会关闭本次房间，候选不能跨授权重发。
-int cubee_local_trickle(struct cubee_publisher *pub, uint8_t *buf, size_t capacity, size_t *written)
+int cubee_local_trickle(struct cubee_publisher *pub, bool subscriber, uint8_t *buf, size_t capacity, size_t *written)
 {
     if (!buf || !capacity || !written) return -EINVAL;
     *written = 0;
     livekit_pb_signal_request_t req = {0};
-    // 订阅连接的候选由 Answer 承载，不得在这里改写发布消息的目标。
+    // 相同的 JSON 属于不同的 PeerConnection，必须显式区分信令目标。
     // 候选收集结束只影响本地取队列，不把空字符串编码成候选。
     req.which_message = LIVEKIT_PB_SIGNAL_REQUEST_TRICKLE_TAG;
-    req.message.trickle.target = LIVEKIT_PB_SIGNAL_TARGET_PUBLISHER;
+    req.message.trickle.target = subscriber ? LIVEKIT_PB_SIGNAL_TARGET_SUBSCRIBER :
+                                              LIVEKIT_PB_SIGNAL_TARGET_PUBLISHER;
     int rc = cubee_peer_local(pub, &req.message.trickle.candidate_init);
     if (rc) return rc;
     // protobuf 同步复制字符串，只在编码期间借用队列移交的内存。

@@ -20,6 +20,8 @@ struct cubee_sound {
     // failure 保存连接级错误。
     // result 只描述当前命令，不能用它判断连接已经失效。
     int fd, failure, result;
+    // 扬声器故障只结束当前发话代际，共用连接继续交付 AI 与 AAC。
+    int talk_error;
     pthread_t thread;
     pthread_mutex_t lock;
     pthread_cond_t changed;
@@ -34,6 +36,8 @@ struct cubee_sound {
     // expected 供回执一致性检查使用。
     bool active[4], playing, expected;
     struct cubee_frame up[3];
+    // 直播 Opus 以二十毫秒采样帧推进，每次重新开麦后以首帧的硬件时间为锚点。
+    uint64_t capture_pts, uplink_pts;
 };
 
 // 标准 Opus TOC 解码。RTP 时钟为 48kHz，不能从采集设备采样率推导包时长。
@@ -78,7 +82,7 @@ static int cubee_reply(struct cubee_sound *s, const uint8_t *p)
     int code=(int32_t)cubee_get32(p+12);
     // 不忽略能力位中的未知标记。
     // 错误协议版本不能被解释为支持全双工。
-    if (op>3 || p[9]>1 || p[10]>15 || event>2) return -EPROTO;
+    if (op>3 || p[9]>1 || p[10]>31 || event>2) return -EPROTO;
     // 异步事件没有请求编号。
     // 事件必须绑定一个实际的音频方向。
     if (event) {
@@ -86,10 +90,14 @@ static int cubee_reply(struct cubee_sound *s, const uint8_t *p)
         // 旧播放线程延迟上报不能误激活已经撤销的对讲。
         // 使用方向世代而非全局最新请求号作比较。
         if (generation!=s->generation[op]) return 0;
-        if (op==2) s->playing=event==1 && !code;
-        // 先阻断旧方向数据，再下发变更。
-        // 即便设备超时也不会继续交付旧权限下收到的内容。
+        // 先阻断出错方向的数据。AO 错误由对讲服务消费并收口，
+        // 读线程继续接收同一个连接上的设备收音和录像样本。
         if (code) s->active[op]=false;
+        if (op==2) {
+            s->playing=event==1 && !code;
+            s->talk_error=code;
+            return 0;
+        }
         return code;
     }
     // 回复只可能属于当前尚未完成的命令。
@@ -107,6 +115,24 @@ static int cubee_reply(struct cubee_sound *s, const uint8_t *p)
     s->pending=0;
     pthread_cond_broadcast(&s->changed);
     return 0;
+}
+
+// cubee_uplink_pts 将采集时间的微秒抖动对齐到实际 PCM 帧长。
+// 硬件时间的整帧空洞用于保留丢样间隔，后续队列丢包不改变已经分配的时间戳。
+// 时钟倒退维持原始时间戳，由发布端按现有轨道单调性约束处理。
+static uint64_t cubee_uplink_pts(struct cubee_sound *s,uint64_t hardware_us,uint32_t duration_us)
+{
+    uint64_t pts=hardware_us;
+    if (s->capture_pts && hardware_us>s->capture_pts) {
+        uint64_t elapsed=hardware_us-s->capture_pts;
+        uint64_t frames=elapsed/duration_us;
+        if (elapsed%duration_us>=duration_us/2) ++frames;
+        if (!frames) frames=1;
+        if (frames<=(UINT64_MAX-s->uplink_pts)/duration_us) pts=s->uplink_pts+frames*duration_us;
+    }
+    s->capture_pts=hardware_us;
+    s->uplink_pts=pts;
+    return pts;
 }
 
 // 音频端点与视频端点复用帧头，但种类含义不同。
@@ -141,6 +167,7 @@ static int cubee_sample(struct cubee_sound *s, uint8_t *h, uint8_t *p, size_t n)
     uint8_t *data=malloc(n);
     if (!data) return -ENOMEM;
     f.payload=memcpy(data,p,n);
+    f.timestamp_us=cubee_uplink_pts(s,pts,duration);
     // 房间 API 使用通用帧种类。
     // 不能沿用专用音频 socket 的值七。
     f.kind=CUBEE_FRAME_OPUS_UPLINK;
@@ -256,8 +283,14 @@ static int cubee_sound_command(struct cubee_sound *s, unsigned op, bool enabled)
         s->serial++;
         if (op) s->generation[op]=s->serial;
         s->active[op]=false;
-        if (op==1) while (s->count) free((void *)cubee_up_pop(s).payload);
-        if (op==2) s->playing=false;
+        if (op==1) {
+            while (s->count) free((void *)cubee_up_pop(s).payload);
+            s->capture_pts=s->uplink_pts=0;
+        }
+        if (op==2) {
+            s->playing=false;
+            s->talk_error=0;
+        }
         s->expected=enabled;
         // 等待槽必须先于发送设置。
         // 硬件快速应答时不会出现先收包后登记的问题。
@@ -495,7 +528,8 @@ int cubee_sound_play(struct cubee_capture *c,const struct cubee_frame *f)
     int rc=-ENOTCONN;
     if (s) {
         pthread_mutex_lock(&s->lock);
-        if (s->active[2] && !s->failure) rc=cubee_sound_write(s,2,true,f);
+        if (s->failure || s->talk_error) rc=s->failure ? s->failure : s->talk_error;
+        else if (s->active[2]) rc=cubee_sound_write(s,2,true,f);
         pthread_mutex_unlock(&s->lock);
     }
     pthread_mutex_unlock(&c->sound_lock);
@@ -514,7 +548,7 @@ int cubee_sound_status(struct cubee_capture *c,bool *playing)
     if (s) {
         pthread_mutex_lock(&s->lock);
         *playing=s->playing;
-        rc=s->failure;
+        rc=s->failure ? s->failure : s->talk_error;
         pthread_mutex_unlock(&s->lock);
     }
     pthread_mutex_unlock(&c->sound_lock);

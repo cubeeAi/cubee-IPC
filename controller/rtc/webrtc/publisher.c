@@ -23,7 +23,15 @@
 struct cubee_incoming {
     uint8_t *payload;
     size_t size;
-    uint64_t pts;
+};
+
+// 重排以 RTP 序号为准，时长来自已校验的 Opus 包，等待预算来自本机单调时钟。
+enum { CUBEE_VOICE_WINDOW = 8, CUBEE_VOICE_GAP_NS = 60000000 };
+// 每个有效槽独占一份 Opus 载荷，空指针表示槽位可复用。
+// arrived_ns 只用于限制重排等待，不参与媒体时间戳推导。
+struct cubee_voice_packet {
+    struct cubee_frame frame;
+    uint64_t arrived_ns;
 };
 
 // 一条发布连接独占音视频轨道。连接释放后才能回收回调上下文。
@@ -32,16 +40,20 @@ struct cubee_publisher {
     pthread_mutex_t lock;
     // 可靠控制不能静默挤掉旧请求。
     // 对讲过载则按实时音频策略保留最近样本。
-    struct cubee_incoming input[32], voice[4];
-    unsigned head,count,voice_head,voice_count;
+    struct cubee_incoming input[32];
+    unsigned head,count;
+    // SSRC 为零代表尚无本代时间线。窗口按 next_voice 的低位索引，载荷由槽位持有。
+    struct cubee_voice_packet voice[CUBEE_VOICE_WINDOW];
+    uint32_t voice_ssrc;
+    uint16_t next_voice;
     int failure;
     // 订阅连接只响应远端 Offer。
     // 纯数据发布连接仍由设备主动发起协商。
     bool receiver;
-    // 每条发布连接只启动一次 ICE，切档和回放换轨复用同一传输。
+    // 每条连接只启动一次 ICE，切档和回放换轨复用同一传输。
     // 本地候选总数沿用 KVS_ICE_MAX_LOCAL_CANDIDATE_COUNT。
     // 只有有效候选才分配字符串，回调和取出操作共用 lock。
-    // ice_started 仅由生成 Offer 的线程更新。订阅连接走独立的应答路径。
+    // ice_started 仅由房间工作者更新，发布和订阅连接各自持有一份。
     bool ice_started;
     // local_read 之前的槽位所有权已转移，不能解引用或再次释放。
     // 队尾不回绕，限制的是整轮候选总数，包含已发往服务端的条目。
@@ -145,18 +157,17 @@ int cubee_peer_data(struct cubee_publisher *p, uint8_t *bytes, size_t size)
     return 0;
 }
 
-// 发布端通过 LiveKit Trickle 交付本地候选。订阅端仍把候选放在 Answer 内。
+// 两条连接各自排队，由房间工作者按发布或订阅角色交付 LiveKit Trickle。
 // SDK 持有内部锁并临时借出 JSON，回调不能等待网络或反调 PeerConnection。
 static void cubee_ice_done(UINT64 arg, PCHAR candidate)
 {
     struct cubee_publisher *p = (void *)(uintptr_t)arg;
     // 核心在同一条收集回调链中先报告有效候选，最后用空指针通知结束。
-    // 订阅者等待这个原子标志，发布者还需排空信令队列。
+    // 结束标志不替代排空候选队列，最后一批候选仍须发送。
     if (!candidate) {
         atomic_store(&p->gathered, true);
         return;
     }
-    if (p->receiver) return;
     // 与远端候选使用同一长度上限。队列耗尽或复制失败时终止本次协商，
     // 避免在需要中继的网络中因静默丢失 TURN 候选而一直等到超时。
     pthread_mutex_lock(&p->lock);
@@ -176,7 +187,7 @@ static void cubee_ice_done(UINT64 arg, PCHAR candidate)
 // 先检查积压条目，再识别 SDK 的结束通知，不能丢掉最后一批候选。
 int cubee_peer_local(struct cubee_publisher *p, char **out)
 {
-    if (!p || p->receiver || !out || *out) return -EINVAL;
+    if (!p || !out || *out) return -EINVAL;
     pthread_mutex_lock(&p->lock);
     int rc = p->local_error;
     if (!rc) {
@@ -234,7 +245,7 @@ int cubee_publisher_close(struct cubee_publisher **pub)
     // 已交付的槽位会清空指针。
     // 关闭时只有未交付的数据仍然占用内存。
     for (unsigned i=0;i<32;++i) free(p->input[i].payload);
-    for (unsigned i=0;i<4;++i) free(p->voice[i].payload);
+    for (unsigned i=0;i<CUBEE_VOICE_WINDOW;++i) free((void *)p->voice[i].frame.payload);
     // 会话可能在候选收集过程中取消。已取走的字符串归信令线程释放。
     for (unsigned i=p->local_read; i<p->local_count; ++i) free(p->local[i]);
     pthread_mutex_destroy(&p->lock);
@@ -379,35 +390,80 @@ int cubee_peer_receive(struct cubee_publisher *p,uint8_t *buf,size_t cap,size_t 
     return rc;
 }
 
-// KVS 在抖动缓冲之后交付标准 Opus，时间单位为 100ns。
-// 只缓存最新四个包，避免对讲恢复后播放长时间积压的声音。
+// cubee_opus_duration 由收发两侧共用，入队前就拒绝时长无效的包。
+static uint32_t cubee_opus_duration(const uint8_t *data, size_t size);
+
+// cubee_voice_now 记录包在本机的排队时间，独立于 RTP 回绕和系统校时。
+static uint64_t cubee_voice_now(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0;
+    return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
+}
+
+// cubee_voice_clear 在持锁期间销毁未消费的载荷。下一包可从任意序号起步。
+static void cubee_voice_clear(struct cubee_publisher *p)
+{
+    for (unsigned i=0; i<CUBEE_VOICE_WINDOW; ++i) {
+        free((void *)p->voice[i].frame.payload);
+        p->voice[i]=(struct cubee_voice_packet){0};
+    }
+    p->voice_ssrc=0;
+}
+
+// cubee_audio_in 接受 SDK 已验证来源的完整 Opus 包。回调只复制数据并入队。
+// SDP 更换 SSRC 或发生较大的序号跳跃时重新锚定，以免播放积压的旧语音。
 static void cubee_audio_in(UINT64 arg,PFrame frame)
 {
     struct cubee_publisher *p=(void *)(uintptr_t)arg;
-    if (!frame || !frame->size || frame->size>1275 || !frame->frameData) return;
+    if (!frame || !frame->size || frame->size>1275 || !frame->frameData || !frame->trackId) return;
+    // 包的持续时间由 Opus TOC 决定，不能用相邻 RTP 时间戳相减。
+    // 静默期间发送端可以停止发包，最后一个有效包也必须独立交付。
+    uint32_t duration=cubee_opus_duration(frame->frameData,frame->size);
+    if (!duration) return;
+    uint64_t now=cubee_voice_now();
+    // 配套接收补丁将原始序号和 SSRC 放在帧元数据中。
+    // 两者在锁内共同决定窗口位置，切换源时序号不可直接比较。
+    uint16_t seq=(uint16_t)frame->index;
+    uint32_t ssrc=(uint32_t)frame->trackId;
     pthread_mutex_lock(&p->lock);
-    // 移除最早到达而尚未送到扬声器的样本。
-    // 语音延迟预算优先于补播旧内容。
-    if (p->voice_count==4) {
-        free(p->voice[p->voice_head].payload);
-        p->voice_head=(p->voice_head+1)%4;
-        p->voice_count--;
+    // 16 位无符号差值正确跨越回绕。半圈及以上指向已消费或迟到的序号。
+    uint16_t ahead=(uint16_t)(seq-p->next_voice);
+    if (ssrc!=p->voice_ssrc || (ahead>=CUBEE_VOICE_WINDOW && ahead<0x8000)) {
+        cubee_voice_clear(p);
+        p->voice_ssrc=ssrc;
+        p->next_voice=seq;
+        ahead=0;
     }
-    struct cubee_incoming *m=&p->voice[(p->voice_head+p->voice_count)%4];
-    m->payload=malloc(frame->size);
-    if (m->payload) {
-        memcpy(m->payload,frame->frameData,frame->size);
-        m->size=frame->size;
-        // 固定版 KVS 的接收回调将原始 RTP tick 乘以每毫秒的百纳秒数。
-        // 还原时钟后按 Opus 规定的 48 kHz 计算，不能套用本机采集采样率。
-        uint64_t tick=frame->presentationTs/HUNDREDS_OF_NANOS_IN_A_MILLISECOND;
-        m->pts=tick*1000000/48000;
-        p->voice_count++;
-    } else p->failure=-ENOMEM;
+    // 窗口中每个有效序号对应唯一槽位。重传到达时保留首包的等待起点。
+    // 检查序号范围后才允许写空槽，迟到的旧包不能挤掉新一圈的数据。
+    struct cubee_voice_packet *slot=&p->voice[seq%CUBEE_VOICE_WINDOW];
+    if (ahead<CUBEE_VOICE_WINDOW && !slot->frame.payload) {
+        // 回调返回时 SDK 即可回收网络缓冲；每条连接最多持有 8 份 1275 字节的载荷。
+        uint8_t *payload=malloc(frame->size);
+        if (payload) {
+            memcpy(payload,frame->frameData,frame->size);
+            // 固定版 KVS 回调携带 RTP tick 乘以每毫秒的百纳秒数。Opus 的 RTP 时钟为 48 kHz。
+            uint64_t tick=frame->presentationTs/HUNDREDS_OF_NANOS_IN_A_MILLISECOND;
+            *slot=(struct cubee_voice_packet){.arrived_ns=now,.frame={
+                .kind=CUBEE_FRAME_OPUS_DOWNLINK,.payload=payload,.payload_size=frame->size,
+                .timestamp_us=tick*1000000/48000,.duration_us=duration}};
+        } else p->failure=-ENOMEM;
+    }
     pthread_mutex_unlock(&p->lock);
 }
 
 #ifdef CUBEE_TEST_RECEIVER
+// cubee_test_voice_input 模拟 SDK 已验证的 Opus 包，只在隔离接收端回归中使用。
+// 样本是标准 20 ms 静音包，RTP 时钟与序号由调用者指定。
+void cubee_test_voice_input(struct cubee_publisher *p,uint32_t ssrc,uint16_t seq,uint32_t tick)
+{
+    BYTE silence[]={0xf8,0xff,0xfe};
+    Frame frame={.size=sizeof(silence),.frameData=silence,.index=seq,.trackId=ssrc,
+        .presentationTs=(uint64_t)tick*HUNDREDS_OF_NANOS_IN_A_MILLISECOND};
+    cubee_audio_in((uintptr_t)p,&frame);
+}
+
 // 只有隔离测试目标模拟观看端设备，不启用真实解码器或播放链路。
 // 回调仅在抖动缓冲已经重组出完整访问单元后递增接收计数。
 static atomic_uint cubee_test_frames;
@@ -689,20 +745,49 @@ static uint32_t cubee_opus_duration(const uint8_t *data, size_t size)
     return us * count <= 120000 ? us * count : 0;
 }
 
-// 交付给音频线程的载荷必须由调用者释放。
+// cubee_peer_audio_reset 撤销或切换订阅时清掉整段旧音频，包括仍在等缺包的槽位。
+void cubee_peer_audio_reset(struct cubee_publisher *p)
+{
+    pthread_mutex_lock(&p->lock);
+    cubee_voice_clear(p);
+    pthread_mutex_unlock(&p->lock);
+}
+
+// cubee_peer_audio 顺序交付完整 Opus 包。正常流不额外等待，也能交付 DTX 前的尾包。
+// 遇到缺包时，最早到达的后续包最多等 60 ms，之后跳到最近的可用序号。
+// 期限由会话轮询推进，即使发送方此时停止发包也能交付已缓存的尾包。
 int cubee_peer_audio(struct cubee_publisher *p,struct cubee_frame *f)
 {
     if (!p || !f || !p->receiver) return -EINVAL;
     pthread_mutex_lock(&p->lock);
     int rc=p->failure;
-    if (!rc && p->voice_count) {
-        struct cubee_incoming *m=&p->voice[p->voice_head];
-        *f=(struct cubee_frame){.kind=CUBEE_FRAME_OPUS_DOWNLINK,.payload=m->payload,
-            .payload_size=m->size,.timestamp_us=m->pts,.duration_us=cubee_opus_duration(m->payload,m->size)};
-        m->payload=NULL;
-        p->voice_head=(p->voice_head+1)%4;
-        p->voice_count--;
-        rc=1;
+    if (!rc && p->voice_ssrc) {
+        unsigned offset=0;
+        struct cubee_voice_packet *slot=&p->voice[p->next_voice%CUBEE_VOICE_WINDOW];
+        if (!slot->frame.payload) {
+            // 只在队首缺包时扫描其余七个槽。offset 选最小前向距离，oldest 选最早到达时间。
+            // 两者可能来自不同的包，后到的补包不能延长整段等待期限。
+            uint64_t oldest=UINT64_MAX;
+            for (unsigned i=1; i<CUBEE_VOICE_WINDOW; ++i) {
+                struct cubee_voice_packet *candidate=&p->voice[(p->next_voice+i)%CUBEE_VOICE_WINDOW];
+                if (!candidate->frame.payload) continue;
+                if (!offset) offset=i;
+                if (candidate->arrived_ns<oldest) oldest=candidate->arrived_ns;
+            }
+            // 没有后续包时保持窗口不动，避免对 DTX 静默段反复执行丢包处理。
+            // 等待期间不持锁休眠，交还工作者继续处理信令和上行媒体。
+            uint64_t now=offset ? cubee_voice_now() : 0;
+            if (offset && now>=oldest && now-oldest>=CUBEE_VOICE_GAP_NS)
+                slot=&p->voice[(p->next_voice+offset)%CUBEE_VOICE_WINDOW];
+        }
+        if (slot->frame.payload) {
+            // 先移交载荷，再清除槽位，保证订阅撤销不会释放已交给上层的包。
+            // 跳过的槽位都已确认是空洞，不需要回收额外内存。
+            *f=slot->frame;
+            *slot=(struct cubee_voice_packet){0};
+            p->next_voice=(uint16_t)(p->next_voice+offset+1);
+            rc=1;
+        }
     }
     pthread_mutex_unlock(&p->lock);
     return rc;
@@ -851,7 +936,7 @@ int cubee_peer_add_tracks(struct cubee_publisher *p,const struct cubee_frame *f,
     return cubee_peer_resize(p,f);
 }
 
-// 订阅侧是应答方，先设置远端描述，再返回带完整本地候选的 Answer。
+// 订阅侧是应答方，先设置远端描述，立即生成 Answer，后续候选走 Trickle。
 // 首次协商执行 ICE 收集，后续更新沿用原有连接。
 int cubee_peer_subscribe(struct cubee_publisher *p,const char *offer,cubee_sdp_writer writer,
                          uint8_t *buf,size_t cap,size_t *written)
@@ -876,25 +961,22 @@ int cubee_peer_subscribe(struct cubee_publisher *p,const char *offer,cubee_sdp_w
 #endif
     if (remote!=STATUS_SUCCESS) goto done;
     memset(desc,0,sizeof(*desc));
-    // 首轮订阅需要收集本端候选，后续只更新媒体映射。
-    // 重订阅不应创建另一条 UDP 连接或更换短期授权。
-    if (!p->answered) {
-        if (setLocalDescription(p->pc,desc)!=STATUS_SUCCESS) goto done;
-        // 等待完整候选有明确三秒上限。
-        // 后续重协商不重新创建 PC 或更换凭据。
-        for (unsigned i=0; !atomic_load(&p->gathered); ++i) {
-            if (i>=300) { rc=-ETIMEDOUT; goto done; }
-            const struct timespec delay={.tv_nsec=10000000};
-            if (nanosleep(&delay,NULL) && errno!=EINTR) goto done;
-        }
-    }
+    // 订阅协商和麦克风发布共用观看线程。等 ICE 收集完成会阻塞约两秒，
+    // 远超听音队列的 60 ms 预算。先生成 Answer，再启动收集，避免重复携带候选。
     // 序列化时 SDP 仍归临时结构所有。
     // 编码器必须在函数返回前完成拷贝。
     STATUS answer=createAnswer(p->pc,desc);
 #ifdef CUBEE_TEST_RECEIVER
     if (answer!=STATUS_SUCCESS) fprintf(stderr,"receiver answer code=%08x\n",(unsigned)answer);
 #endif
+    // 首次应答生成失败时尚未启动本地收集，不向信令层交付半成品。
     if (answer!=STATUS_SUCCESS) goto done;
+    if (!p->ice_started) {
+        // 候选回调可能同步发生。此时只进入本连接队列，不能在回调中抢先发送。
+        // 重订阅只改变远端轨道映射，不启动第二轮本地收集。
+        if (setLocalDescription(p->pc,desc)!=STATUS_SUCCESS) goto done;
+        p->ice_started=true;
+    }
     // 将旧的订阅槽以明确拒绝的形式归位，遵循 Offer 的完整顺序。
     if (trimmed && (rc=cubee_remote_answer(offer,desc->sdp,sizeof(desc->sdp)))) goto done;
     rc=writer(desc->sdp,buf,cap,written);

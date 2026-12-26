@@ -183,7 +183,7 @@ static int cubee_audio_output(const struct cubee_frame *frame, void *user)
 // 异步事件的 request 保持零。
 // 事件必须携带原生产代际。
 // 能力位不表示声学验收结果。
-// AEC 不在当前能力位中。
+// AEC 由真实后端在采集启动时强制启用，能力查询本身不触碰硬件。
 // 这里不能传播 Token 或原始媒体。
 // 错误只发送稳定数值。
 static int cubee_audio_status(struct cubee_audio_service *s, uint32_t request, uint32_t generation,
@@ -194,10 +194,10 @@ static int cubee_audio_status(struct cubee_audio_service *s, uint32_t request, u
     cubee_audio_put32(p + 4, generation);
     p[8] = (unsigned char)op;
     p[9] = (unsigned char)enabled;
-    // 当前真实执行器声明 listen、talk、full-duplex 和 recording 四个位。
+    // 低四位依次表示 listen、talk、full-duplex 和 recording。
     // 占位执行器没有 device，必须返回零能力，不能提供模拟采集结果。
-    // 这些位不包括 AEC，也不表示真实板端麦克风和扬声器已经验收。
-    p[10] = s->device ? 15 : 0;
+    // 第 4 位独立表示支持硬件 AEC，不表示此时正在采音或播放。
+    p[10] = s->device ? 31 : 0;
     p[11] = (unsigned char)event;
     cubee_audio_put32(p + 12, (uint32_t)code);
     struct cubee_frame f = {.kind = CUBEE_AUDIO_STATUS, .payload = p, .payload_size = sizeof(p)};

@@ -117,7 +117,7 @@ done:
     return code;
 }
 
-// AEC 需要独立的硬件验证；全双工能力不代表消回声已实现。
+// AEC 取媒体后端独立能力位，旧版只有低四位，不能由全双工推导。
 // 每个状态字段都取自当前会话事实。
 // 总权限、监听和对讲分别呈现。
 static bool cubee_voice_fields(struct cubee_voice *v,yyjson_mut_doc *d,yyjson_mut_val *p,bool caps)
@@ -143,7 +143,7 @@ static bool cubee_voice_fields(struct cubee_voice *v,yyjson_mut_doc *d,yyjson_mu
     if (!caps) return true;
     yyjson_mut_val *c=yyjson_mut_obj_add_obj(d,p,"capabilities");
     return c && yyjson_mut_obj_add_bool(d,c,"listen",v->caps&1) &&
-        yyjson_mut_obj_add_bool(d,c,"talk",v->caps&2) && yyjson_mut_obj_add_bool(d,c,"aec",false) &&
+        yyjson_mut_obj_add_bool(d,c,"talk",v->caps&2) && yyjson_mut_obj_add_bool(d,c,"aec",v->caps&16) &&
         ((v->caps&3)==3 ? yyjson_mut_obj_add_str(d,c,"duplexMode",v->caps&4 ? "FULL_DUPLEX" : "HALF_DUPLEX")
                          : yyjson_mut_obj_add_null(d,c,"duplexMode"));
 }

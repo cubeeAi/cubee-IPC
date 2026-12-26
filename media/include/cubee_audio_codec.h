@@ -13,6 +13,8 @@ enum { CUBEE_AUDIO_RATE = 16000, CUBEE_AUDIO_POINTS = 320, CUBEE_AUDIO_DECODE_PO
 // 解码器接收标准合法变长包。
 struct cubee_audio_codec;
 struct cubee_audio_codec *cubee_audio_codec_open(int decoder);
+// 直播编码器在首包前启用带内纠错，解码器不接受此操作。
+int cubee_audio_enable_fec(struct cubee_audio_codec *codec);
 int cubee_audio_encode(struct cubee_audio_codec *codec, const int16_t *pcm, unsigned char *packet,
                        size_t capacity);
 int cubee_audio_decode(struct cubee_audio_codec *codec, const unsigned char *packet, size_t size,

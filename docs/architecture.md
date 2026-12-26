@@ -36,7 +36,7 @@ Cubee 平台 <── MQTT/TLS ──> cubee-ipc <── WSS / WebRTC ──> Liv
 
 设备从 [LiveKit 官方 SDK](../THIRD_PARTY.md#armv7-c-主控) 编译 protobuf C 绑定及配套 nanopb，WebRTC 由裁剪后的 KVS C 核心提供。平台只下发授权，LiveKit 信令走 WSS。设备不会启用 AWS 信令或默认公共 STUN/TURN 服务。DTLS-SRTP 保护传输链路，当前未实现 E2EE。
 
-本机帧按协议长度读取，配置上限为 2 MiB。视频以完整编码帧交付，关键帧携带解码参数，队列丢帧后等待可恢复点。直播直接转发编码视频。监听和对讲使用标准 Opus，媒体服务负责实际编解码与播放。双向音频不代表具备回声消除能力，当前上报 `aec=false`。回放 AAC 音轨经媒体服务的 `--playback-audio` 模式转为 Opus，该进程无需占用摄像头。
+本机帧按协议长度读取，配置上限为 2 MiB。视频以完整编码帧交付，关键帧携带解码参数，队列丢帧后等待可恢复点。直播直接转发编码视频。监听和对讲使用标准 Opus，媒体服务负责实际编解码与播放。Hi3516 的 TalkVQE 从实际播放通道取得同步参考，采集路径启用声学回声消除。主控从媒体能力位读取 `aec`，旧媒体未声明时仍为 false。回放 AAC 音轨经媒体服务的 `--playback-audio` 模式转为 Opus，该进程无需占用摄像头。
 
 ## 直播、回放与检测
 

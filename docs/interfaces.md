@@ -119,7 +119,7 @@ bootReason 总是给出实际观测结果。当前实现仅在标准 watchdog bo
 
 音频正式合同为 [WebRTC 实时控制协议第 9 节](https://github.com/cubeeAi/AiBot/blob/d0f2f42be8013f5e2a90e131f322b72e4aedba25/doc/接入/设备/WebRTC实时控制协议.md#9-ipc-直播听音与对讲)，定稿 9b5e2dde；已复核 d0f2f42b 的 9.1～9.5 未变化。topic 为 cubee.voice.control.v1，可靠定向传输、完整 JSON 最多 1024 UTF-8 字节。仅接受当前 viewer:{十进制 userId}:{sessionId} 的 audio.state.get、audio.mic.set、audio.talk.set，回复来自 device:{deviceId}；不接受 AI 退出、持久属性写入或新发话授权类型。
 
-新观看 listenEnabled/talkEnabled 均为 false。state.get 只发现完整实现能力，不打开 AI/AO。实际 C 音频执行器支持双向时上报 FULL_DUPLEX，当前 aec=false。mic 开启只有在真实 AI/Opus 与 LiveKit microphone 轨道首个样本成功后完成；talk 开启核对精确 publication SID、实际 viewer、音频类型和 microphone source，在 AO 与该轨道订阅准备好后回 ready，首个有效 PCM 成功写入 AO 后才发 playing。该状态不代表声学出声或 AEC 通过。
+新观看 listenEnabled/talkEnabled 均为 false。state.get 只发现完整实现能力，不打开 AI/AO。实际 C 音频执行器支持双向时上报 FULL_DUPLEX。aec 独立取自媒体能力位，旧媒体未声明时为 false。mic 开启只有在真实 AI/Opus 与 LiveKit microphone 轨道首个样本成功后完成；talk 开启核对精确 publication SID、实际 viewer、音频类型和 microphone source，兼容 LiveKit 发布声明中的 `audio/red`，接收 SDP 仍只协商 Opus，在 AO 与该轨道订阅准备好后回 ready，首个有效 PCM 成功写入 AO 后才发 playing。该状态不代表声学出声或 AEC 通过。
 
 先接纳回 ACCEPTED，再按真实结果回 COMPLETED 或明确失败；两种 ACK 都带实际状态。请求 seq 为正安全整数，设备 ACK/状态共用递增序号；原包重复回原字节。每会话最多 32 条回执、8 个已验证来源、每方向一个可替换待执行目标和 8 个同目标等待者。完成回执至少保留 60 秒，淘汰后仍保留来源水位。最多记住 64 个已使用 SID；达到上限时新开启回 BUSY，停止及状态查询继续处理，新观看重建集合。停止使旧代际先失效，缓存满也执行清理，不能因 BUSY 继续播放；下一次开启必须新 SID。
 
@@ -130,15 +130,19 @@ bootReason 总是给出实际观测结果。当前实现仅在标准 watchdog bo
 | kind | 载荷与边界 |
 | --- | --- |
 | 5 控制 | 12 字节：requestId u32、generation u32、op u8（0 查询、1 mic、2 talk）、enabled u8、reserved u16=0；小端；头部时间、维度、flags 全零 |
-| 6 状态 | 16 字节：requestId u32、generation u32、op、enabled、capabilityBits、event、code i32；能力位 listen=1/talk=2/full=4；event=0 回复/1 首写/2 错误；事件 requestId=0 |
+| 6 状态 | 16 字节：requestId u32、generation u32、op、enabled、capabilityBits、event、code i32；能力位 listen=1/talk=2/full=4/record=8/aec=16；event=0 回复/1 首写/2 错误；事件 requestId=0 |
 | 7 上行 | generation u32 + 一个完整标准 Opus 包；实际 AI 16 kHz、单声道、signed16、320 点/20 ms；头部为 SDK 采集微秒和 20000 us 时长 |
 | 8 下行 | generation u32 + 一个完整标准 Opus 包；允许 2.5～120 ms，标准解码器输出 16 kHz 单声道；AO 以本机单调时钟和 320 点分帧 |
 
-代际标签只存在于本地 IPC，送 RTP 前剥除；Opus RTP 时钟固定 48000 Hz，SDP opus/48000/2 不表示强制双声道。上下行编码包各最多 65536 字节，另加 4 字节标签。上行三包（60 ms）；下行四包（最坏 480 ms）满时丢旧；RTP 重排八包、空洞最多等 60 ms，无积压时阻塞读取，停止主动唤醒。AI、AO 各五个 20 ms 驱动帧，AO 输出音量 -6 dB；单次写等待 40 ms，120 ms 包最多六次写。上述是容量/预算，实际端到端延迟未测量。
+发布和订阅连接各自通过 LiveKit Trickle 发送候选。订阅端先发送 Answer，观看线程不等待 ICE 收集结束，期间继续发送听音帧。直播编码使用 Opus 语音模式和带内 FEC，24 kbps 总码率下按 8% 预期丢包分配冗余。回放转码沿用原配置。
+
+Hi3516 采集开启时由 TalkVQE 将 AI 0/0 与共享时钟的 AO 0/0 绑定，每块 320 点。首次注册 AEC 失败时不声明音频能力，绑定或启动失败会拒绝本次采音。对讲停止时清空并静音 AO，监听和录音仍持有 AI 时保留绑定，最后一个采音引用释放时先解绑再停 AI。
+
+代际标签只存在于本地 IPC，送 RTP 前剥除；Opus RTP 时钟固定 48000 Hz，SDP opus/48000/2 不表示强制双声道。上下行编码包各最多 65536 字节，另加 4 字节标签。上行三包（60 ms），以首包硬件时间为锚点对齐 20 ms 的 Opus 帧时基，保留整帧空洞；下行 Opus 经八包 RTP 序号窗口重排，完整的顺序包立即交付；缺包时从最早到达的后续包开始计时，60 ms 后由会话轮询跳过空洞，序号超出窗口时跳到新包。停止订阅时清空窗口。AI、AO 各五个 20 ms 驱动帧，AO 输出音量 -3 dB；单次写等待 40 ms，120 ms 包最多六次写。上述是容量/预算，实际端到端延迟未测量。
 
 `writeProperty(microphoneEnabled)` 设置全局采音许可。关闭后不再发布现场声音，已授权的手机到扬声器方向独立处理。重新开启采音许可不会自动恢复上一次听音会话。录像是否包含音轨还取决于 `audioEnabled`。
 
-观看结束、viewer 离开、指定轨道卸载或解除静音后再次静音，会收口相应资源；RTP 停顿/DTX 不判断离线。MQTT/LiveKit 故障、重连或 cameraEnabled=false 沿原观看取消路径回收。新观看新 sessionId，不恢复旧听音/发话。音频错误保留真实 error/errorCode，默认保留视频。
+观看结束、viewer 离开、指定轨道卸载或解除静音后再次静音，会收口相应资源；RTP 停顿/DTX 不判断离线。MQTT/LiveKit 故障、重连或 cameraEnabled=false 沿原观看取消路径回收。新观看新 sessionId，不恢复旧听音/发话。音频错误保留真实 error/errorCode，默认保留视频。扬声器故障仅结束本次发话，设备听音和录像采音可继续。
 
 ## 本地录像接口
 
@@ -163,7 +167,7 @@ bootReason 总是给出实际观测结果。当前实现仅在标准 watchdog bo
 - timeZone 为可读写 IANA 名称，未配置时默认 Asia/Shanghai；启动在实际应用并保存后上报，已有明确地区选择保持。固件携带固定时区数据，真实替换系统 TZif 并持久化属性后回 DONE；OSD 使用该规则，录像 UTC 时间与历史画面不变。timeFormat 的 12h 必须显示 AM/PM，SDK 实际更新成功才能完成；媒体未运行时不会为了设置显示而绕过许可启动摄像头。
 - nightVisionMode 仅保留 infrared/off，移除 color。用户已确认当前模组没有安装红外外设，仅预留 GPIO 扩展口；本期不实现夜视，两个模式均返回 UNSUPPORTED，不生成夜视遥测。后续外设、板级映射与切换验收单独处理。
 - `recordingSettings` 整体替换，支持 `continuous` 全时录像与 `events` 事件录像。全时模式保留事件参数，事件模式按检测结果触发。首次未获录像许可时保持关闭。
-- 媒体服务的同一音频输入将真实 PCM 供给 Opus 与 AAC-LC。录像 AAC 为 16kHz 单声道、1024 点、标准 ADTS。主控去除 ADTS 头后封装 fMP4，不重编码。microphoneEnabled 约束全部采音，audioEnabled 只控制录像音轨。观看退出保留录像采音引用；AEC 仍未实现。
+- 媒体服务的同一音频输入将真实 PCM 供给 Opus 与 AAC-LC。录像 AAC 为 16kHz 单声道、1024 点、标准 ADTS。主控去除 ADTS 头后封装 fMP4，不重编码。microphoneEnabled 约束全部采音，audioEnabled 只控制录像音轨。观看退出保留录像采音引用。直播 Opus 和录像 AAC 使用同一路消回声后的 PCM。
 
 ### 本地协议扩展与持久格式
 

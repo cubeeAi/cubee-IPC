@@ -73,7 +73,23 @@ static void cubee_test_sound(struct cubee_capture *c)
         got=cubee_sound_next(c,&up);
     }
     assert(got==1 && up.duration_us==20000 && !cubee_sound_play(c,&up));
+    // 首包时间属于硬件时钟域，测试只比较同一代际内的相对差值。
+    // 先保存标量再释放出队包，不跨轮借用媒体缓冲。
+    uint64_t previous=up.timestamp_us;
     free((void *)up.payload);
+    // 模拟驱动的时间戳交替偏移，验证播放端收到的连续语音仍以 20 ms 为单位。
+    // 队列可以丢掉旧包，但同一代际的时间戳差值必须保留整帧边界。
+    for (int j=0; j<3; ++j) {
+        got=0;
+        for (int i=0; !got && i<100; ++i) {
+            usleep(10000);
+            got=cubee_sound_next(c,&up);
+        }
+        // 原始间隔在 19.5 和 20.5 ms 之间交替，直接透传会破坏 RTP 节拍。
+        assert(got==1 && up.timestamp_us>previous && (up.timestamp_us-previous)%20000==0);
+        previous=up.timestamp_us;
+        free((void *)up.payload);
+    }
     // 发送成功之后等待扬声器事件。
     // 只有读线程核对世代才能使状态变为播放中。
     bool playing=false;

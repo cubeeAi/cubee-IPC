@@ -2,6 +2,7 @@
 // 不调用 SYS/VB init/exit，不能因音频启停破坏正在运行的视频。
 #include "audio_internal.h"
 #include "ot_acodec.h"
+#include "ot_vqe_register.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -27,9 +28,9 @@ int cubee_audio_sdk(const char *stage, td_s32 result)
 
 // 对讲下行优先稳定连续，AO保留驱动余量；输入输出队列均取5帧。
 // 实板把AO降到2帧后偶发播空吞字，实时链路需要100 ms缓冲吸收到达抖动。
-// -6 dB比早期诊断值-12 dB响6 dB，又比0 dB留出余量，避免音量够却先过驱。
+// 对讲比原先提高 3 dB，保留 3 dB 数字余量，模拟输出仍为 0 dB。
 enum { CUBEE_AUDIO_INPUT_FRAMES=5, CUBEE_AUDIO_OUTPUT_FRAMES=5,
-       CUBEE_AUDIO_OUTPUT_VOLUME_DB=-6 };
+       CUBEE_AUDIO_OUTPUT_VOLUME_DB=-3 };
 
 // cubee_audio_attributes 固定本板 PCM 格式，AI 与 AO 使用共享时钟。
 // AI 五个二十毫秒缓冲承受采集调度抖动，录音编码不能靠缩小队列换延迟。
@@ -54,6 +55,8 @@ static ot_aio_attr cubee_audio_attributes(unsigned frame_num)
     attr.frame_num = frame_num;
     attr.point_num_per_frame = CUBEE_AUDIO_POINTS;
     attr.chn_cnt = 1;
+    // AEC 在本板直接关联输入与输出，两个方向必须保持同源时钟。
+    // 这里不使用网络包到达间隔来估算扬声器的播放进度。
     attr.clk_share = 1;
     attr.i2s_type = OT_AIO_I2STYPE_INNERCODEC;
     return attr;
@@ -70,6 +73,8 @@ static ot_aio_attr cubee_audio_attributes(unsigned frame_num)
 // 每一步成功才取得相应清理责任。
 int cubee_audio_base_start(struct cubee_audio_device *s)
 {
+    // 听音、录像或对讲任一方向都可能先取得基座。
+    // 已绑定的 AO 是输入消回声的参考源，另一方向加入时不能重新配置它。
     if (s->audio) {
         return s->ao && s->ao_chn ? 0 : -EIO;
     }
@@ -91,6 +96,8 @@ int cubee_audio_base_start(struct cubee_audio_device *s)
         query != OT_ERR_AO_NOT_READY) {
         return -EIO;
     }
+    // 即使只先开启监听，也要准备真实的 AO 通道供后续 AI 绑定。
+    // 直到对讲取得授权、清空历史缓冲并创建解码器，输出才会解除静音。
     ot_aio_attr attr = cubee_audio_attributes(CUBEE_AUDIO_OUTPUT_FRAMES);
     ot_audio_fade fade = {0};
     if (cubee_audio_sdk("AO attributes", ss_mpi_ao_set_pub_attr(0, &attr)) ||
@@ -101,8 +108,7 @@ int cubee_audio_base_start(struct cubee_audio_device *s)
     // 后续通道失败仍须关闭已开的设备。
     // 准备收音时 AO 只负责共享时钟。
     // 输出先静音，避免初始化噪声外放。
-    // 早期-12 dB提示音诊断电平听感偏小，0 dB又可能把低余量负载推到破音。
-    // 先用-6 dB留出模拟余量；Codec仍为0 dB，不靠把两级同时推满换响度。
+    // AO 在解除静音前设定增益，避免首包沿用上次播放音量。
     s->ao = 1;
     if (cubee_audio_sdk("AO volume", ss_mpi_ao_set_volume(0, CUBEE_AUDIO_OUTPUT_VOLUME_DB)) ||
         cubee_audio_sdk("AO mute", ss_mpi_ao_set_mute(0, TD_TRUE, &fade)) ||
@@ -146,7 +152,7 @@ int cubee_audio_base_start(struct cubee_audio_device *s)
 // cubee_audio_base_stop 只在两个方向都已停止后释放共享音频资源。
 // 关闭失败不清所有权标志，后续清理仍可重试，不伪报资源已释放。
 // cubee_audio_base_stop 只释放本实例成功取得的资源。
-// 任一方向仍在运行时保留共享时钟。
+// 任一方向仍在运行或参考通道未解绑时保留共享时钟。
 // 采集线程未 join 时不能销毁音频库。
 // 恢复旧音量先于关闭 Codec 描述符。
 // 失败保留所有权标志供后续重试。
@@ -154,7 +160,7 @@ int cubee_audio_base_start(struct cubee_audio_device *s)
 // 不调用 SYS exit 影响视频。
 int cubee_audio_base_stop(struct cubee_audio_device *s)
 {
-    if (s->microphone || s->talk || s->threaded) {
+    if (s->microphone || s->talk || s->threaded || s->vqe) {
         return 0;
     }
     int result = 0;
@@ -256,6 +262,8 @@ static void *cubee_audio_capture(void *opaque)
     int record_error = 0;
     while (atomic_load(&s->running)) {
         ot_audio_frame frame = {0};
+        // TalkVQE 在 SDK 内部消费播放参考，交付给应用的是处理后的采集帧。
+        // 此处的参考描述符只用于配对 get/release，不能将它另行发送或写入录像。
         ot_aec_frame reference = {0};
         int16_t pcm[CUBEE_AUDIO_POINTS];
         unsigned char packet[1280];
@@ -278,6 +286,8 @@ static void *cubee_audio_capture(void *opaque)
             memcpy(pcm, frame.virt_addr[0], sizeof(pcm));
         }
         // 序号和 PTS 都在 release 前复制；两个方向共用同一次成功取帧。
+        // 声学处理可能改变取帧返回时刻，仍使用 SDK 给出的采样时刻。
+        // 以回调时刻打戳会把算法耗时和调度抖动带入音视频同步。
         uint32_t sequence = frame.seq;
         uint64_t timestamp = frame.time_stamp;
         // 编码不借用驱动仍拥有的内存。
@@ -294,6 +304,8 @@ static void *cubee_audio_capture(void *opaque)
         // 本地代际标签只用于 IPC。
         // 送入 RTC 前必须剥除标签。
         // 编码失败不发送空包。
+        // 带内纠错信息由编码器保存在后续标准包中，本机 IPC 仍然一帧一包。
+        // 不能为了补偿链路丢包再次编码同一帧，否则会改变音频时间线。
         int bytes = cubee_audio_encode(s->encoder, pcm, packet + 4, sizeof(packet) - 4);
         if (bytes < 0) {
             atomic_store(&s->fault, bytes);
@@ -317,6 +329,8 @@ static void *cubee_audio_capture(void *opaque)
             break;
         }
         // 录像独占拼块状态，直播 Opus 保留自己的原始 AI 时间戳。
+        // AAC 和 Opus 共用刚复制的 PCM。录像只取采样，不解析 Opus 冗余数据。
+        // 即使直播方向关闭，录像也可能仍需消除正在外放的对讲声音。
         if (s->record_requested) {
             uint32_t generation = atomic_load(&s->record_generation);
             if (generation != previous_record_generation) {
@@ -379,6 +393,16 @@ int cubee_audio_mic_stop(struct cubee_audio_device *s)
         cubee_audio_codec_close(s->encoder);
         s->encoder = NULL;
     }
+    // 采集线程已归还最后一帧，先解绑共享时钟的 AO 参考再释放 AI 通道。
+    // 禁用失败时保留所有权，上层清理可以重试。
+    // 此处不能通过关闭 AO 来清理参考，发话者可能仍在使用扬声器。
+    // 线程创建前失败的路径也会到达这里，清理依据是启用标志而非线程状态。
+    if (s->vqe) {
+        if (cubee_audio_sdk("AEC stop", ss_mpi_ai_disable_vqe(0, 0))) {
+            return -EIO;
+        }
+        s->vqe = 0;
+    }
     if (s->ai_chn) {
         if (cubee_audio_sdk("AI channel stop", ss_mpi_ai_disable_chn(0, 0))) {
             result = -EIO;
@@ -426,8 +450,30 @@ static int cubee_audio_mic_start(struct cubee_audio_device *s, uint32_t generati
     if (cubee_audio_sdk("AI depth", ss_mpi_ai_set_chn_param(0, 0, &depth))) {
         return -EIO;
     }
+    // TalkVQE 直接从 AO 0/0 取得与 AI 同时钟的播放参考，SDK 负责延时对齐。
+    // 采音期间保留参考绑定，对讲开关只改变输出，避免重启 AI 打断听音和录像。
+    // 处理块与实际硬件帧等长，自动模式由配套算法判别双讲，禁止用静音替代。
+    // 只打开 AEC 掩码，保留当前输入电平，避免把自动增益变化计入抑制效果。
+    // 采样格式取自同一份硬件定义，不能使用网络 Opus 的 48 kHz RTP 时钟。
+    ot_ai_talk_vqe_cfg cfg = {
+        .open_mask = OT_AI_TALKVQE_MASK_AEC,
+        .work_sample_rate = OT_AUDIO_SAMPLE_RATE_16000,
+        .frame_sample = CUBEE_AUDIO_POINTS,
+        .work_state = OT_VQE_WORK_STATE_COMMON,
+        .aec_cfg = {.usr_mode = TD_FALSE}
+    };
+    // 前两个零指定本机 AI 设备和通道，后两个零选择实际送帧的 AO 设备和通道。
+    // 配置成功不代表算法已运行，必须等 enable 成功后才把解绑责任交给停止路径。
+    // 任一步失败均不启动采集线程，已打开的设备由调用者按所有权逆序释放。
+    if (cubee_audio_sdk("AEC bind", ss_mpi_ai_set_talk_vqe_attr(0, 0, 0, 0, &cfg)) ||
+        cubee_audio_sdk("AEC start", ss_mpi_ai_enable_vqe(0, 0))) {
+        return -EIO;
+    }
+    s->vqe = 1;
+    // 直播和回放使用相同的 Opus 适配层，仅此采集实例配置语音纠错。
+    // 在启动采集线程之前完成所有控制调用，避免与实时编码并发访问实例。
     s->encoder = cubee_audio_codec_open(0);
-    if (!s->encoder) {
+    if (!s->encoder || cubee_audio_enable_fec(s->encoder)) {
         return -EIO;
     }
     // 编码器参数和 ABI 来自与当前 MPP 配套的 SDK。
@@ -477,7 +523,27 @@ static int cubee_audio_mic_start(struct cubee_audio_device *s, uint32_t generati
     return -ETIMEDOUT;
 }
 
-// cubee_audio_device_create 只分配上下文，不打开 AI/AO 或开始录音。
+// SDK 的模块表在 audio_exit 后仍属于整个媒体进程，重复注册会使再次开麦失败。
+// 仅保存注册结果，不在进程范围持有 AI、AO 或任何通话状态。
+// 音频连接可被关闭后重新创建，注册状态不能放进单个客户端的 device。
+// pthread_once 同步首次初始化结果，调用者无需在采集线程中另行加锁。
+static pthread_once_t cubee_vqe_once = PTHREAD_ONCE_INIT;
+static int cubee_vqe_error = -EIO;
+
+// cubee_register_aec 在首次能力查询时注册配套算法，不打开声卡或改变音量。
+// 仅注册回声消除，保留现有收音增益。失败时不向主控声明可用的执行器。
+static void cubee_register_aec(void)
+{
+    // 句柄由同版本的静态库提供，生命周期覆盖进程，不属于某次会话。
+    // 通道号和处理参数则属于每次 AI 启动，不能缓存进此注册表。
+    ot_audio_vqe_register modules = {0};
+    modules.aec_mod_cfg.handle = ot_vqe_aec_get_handle();
+    if (modules.aec_mod_cfg.handle) {
+        cubee_vqe_error = cubee_audio_sdk("AEC register", ss_mpi_audio_register_vqe_mod(&modules));
+    }
+}
+
+// cubee_audio_device_create 注册算法并分配上下文，不打开 AI/AO 或开始录音。
 // cubee_audio_device_create 不初始化硬件。
 // 默认两方向都关闭。
 // 编码器与解码器按需取得。
@@ -485,7 +551,9 @@ static int cubee_audio_mic_start(struct cubee_audio_device *s, uint32_t generati
 // NULL 回调不能创建假成功服务。
 struct cubee_audio_device *cubee_audio_device_create(cubee_frame_callback callback, void *user)
 {
-    if (!callback) {
+    // 模块不可用时向 socket 层返回空设备，能力查询按现有占位后端语义返回零。
+    // 注册成功也不替代开麦时对实际声卡、通道和首帧的检查。
+    if (!callback || pthread_once(&cubee_vqe_once, cubee_register_aec) || cubee_vqe_error) {
         return NULL;
     }
     struct cubee_audio_device *s = calloc(1, sizeof(*s));
@@ -511,7 +579,7 @@ struct cubee_audio_device *cubee_audio_device_create(cubee_frame_callback callba
 // cubee_audio_device_set 串行处理代际，旧命令不得关闭或开启新方向。
 // 启用失败逆序回收受影响资源，另一方向仍保留。
 // cubee_audio_device_set 是唯一资源目标变更入口。
-// 方向编号只能为 mic 或 talk。
+// 采集方向分为 mic 和 record，播放方向为 talk。
 // 旧代际返回显式过期错误。
 // 开启代际不能为零。
 // 同代际已运行开启是幂等操作。
@@ -533,6 +601,8 @@ int cubee_audio_device_set(struct cubee_audio_device *s, unsigned direction, int
         atomic_store(current,generation);
         atomic_store(intent,enabled);
         int result=0;
+        // 两个消费者共享一套 AI 和参考绑定，最后一个引用释放时才拆除。
+        // 同一连接内重新开麦必须重新绑定通道，但不能重复注册算法模块。
         if (!s->mic_requested && !s->record_requested) { result=cubee_audio_mic_stop(s); }
         else if (!s->threaded) { result=cubee_audio_mic_start(s,s->mic_generation); }
         if (!result && enabled) {
@@ -623,6 +693,8 @@ int cubee_audio_device_destroy(struct cubee_audio_device *s)
     if (!s) {
         return 0;
     }
+    // 先等待采集者退出再清空播放缓冲，避免关闭时仍有参考被消费。
+    // 若解绑失败，基座保留 AO 所有权，交由上层执行后续清理。
     int mic = cubee_audio_mic_stop(s), talk = cubee_audio_talk_stop(s),
         base = cubee_audio_base_stop(s);
     if (mic || talk || base) {

@@ -20,7 +20,8 @@ struct cubee_audio_device {
     // Codec 描述符、旧音量及各初始化标志供失败路径逆序恢复。
     int codec_fd, input_volume, output_volume, volumes_saved;
     int audio, ao, ao_chn, ai, ai_chn;
-    int microphone, talk, threaded;
+    // vqe 仅在 AI 成功启用消回声后置位，必须先于 AI 通道释放。
+    int microphone, talk, threaded, vqe;
     // 两种采音意图共享唯一 AI；意图和代际用原子字段在运行中发布。
     atomic_int mic_requested, record_requested, record_ready;
     _Atomic uint32_t record_generation;
@@ -44,7 +45,7 @@ struct cubee_audio_device {
     int16_t partial[CUBEE_AUDIO_POINTS];
     size_t partial_count;
     int played;
-    // reference 默认 NULL，不代表 AEC 已实现。
+    // 外部参考观察接口与 SDK 内部的回声参考通道独立。
     // 设置只允许两个方向都空闲。
     // PCM 借用寿命到回调返回。
     cubee_audio_reference_callback reference;

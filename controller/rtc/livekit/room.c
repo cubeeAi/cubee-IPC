@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 // 对讲麦克风由客户端先静音预发布，这个阶段必须可以用于开启握手。
 // 只有同一条发布解除过静音、随后再次静音，才表示应停止对讲播放。
@@ -58,7 +59,10 @@ struct cubee_room {
     // ready 还要求当前传输处于可用状态。
     bool audio, ready;
     // 收集结束且本地队列排空后，媒体循环不再访问候选锁。
-    bool local_done;
+    // 两条连接的 ICE 收集可能重叠，也可能在不同时间开始。
+    // sub_started 表示本地已发送第一次 Answer，不表示对讲获批。
+    // sub_done 只结束本地候选投递，远端仍可发来增量候选。
+    bool local_done, sub_started, sub_done;
     // 短期 Token 仅控制入房，active_until 控制已经建立的会话。
     time_t active_until;
     // 这个区域只能由当前房间工作者串行使用。
@@ -190,16 +194,23 @@ static void cubee_participant(struct cubee_room *r, const livekit_pb_participant
     strcpy(r->viewer_sid[slot],p->sid);
     r->tracks[slot][0]=0;
     r->track_phase[slot]=CUBEE_TRACK_NONE;
+    // 预发布只保留一个候选。多个静音麦克风同时存在时不能按列表顺序选取。
+    // 静音候选需要等整个快照遍历完毕，防止遗漏后面的活跃麦克风。
     char muted[64] = "";
     bool muted_multiple=false, ambiguous=false;
     // 对讲只允许单个 Opus 麦克风源，优先采用已解除静音的候选。
     // 客户端等 COMPLETED 后才解除静音，因此最初静音的预发布必须能被房间查到。
     for (unsigned i=0;i<p->tracks_count;++i) {
         const livekit_pb_track_info_t *t=p->tracks+i;
-        if (t->type!=LIVEKIT_PB_TRACK_TYPE_AUDIO || !t->sid ||
-            !*t->sid || strlen(t->sid)>=64 || (t->mime_type && strcmp(t->mime_type,"audio/opus"))) continue;
+        if (t->type!=LIVEKIT_PB_TRACK_TYPE_AUDIO || !t->sid || !*t->sid || strlen(t->sid)>=64) continue;
+        // 音轨发布可标记 RED；订阅端仍在 SDP 里只协商 Opus，由 SFU 选用对应编码。
+        // MIME token 不区分大小写，未给 MIME 的预发布仍要通过下方麦克风来源校验。
+        const char *mime=t->mime_type;
+        if (mime && *mime && strcasecmp(mime,"audio/opus") && strcasecmp(mime,"audio/red")) continue;
         // 仅凭 MIME 无法区分远端麦克风与屏幕共享声音。
         // 额外核对未出现在 SDK 裁剪头中的 TrackInfo.source。
+        // 必须在原始消息区被下一次读写覆盖之前完成补读。
+        // 只将通过来源校验的 SID 复制进房间名册，不保留临时 protobuf 指针。
         if (!cubee_mic_source(r->buf,size,joining,t->sid)) continue;
         if (t->muted) {
             if (*muted) muted_multiple=true;
@@ -315,6 +326,29 @@ static int cubee_write_answer(char *sdp,uint8_t *buf,size_t cap,size_t *size)
     return 0;
 }
 
+// cubee_send_candidates 分别推进两条 ICE 连接。每轮每条连接最多发送四个候选，
+// 队列暂空立即让出观看线程，既能继续发布音视频，又不丢较晚出现的中继候选。
+static int cubee_send_candidates(struct cubee_room *r, bool subscriber)
+{
+    // 连接和信令目标必须来自同一个角色，不能把接收端的地址交给发布端。
+    // 两个方向复用房间缓冲，每次编码后先完成同步写入才可覆盖。
+    struct cubee_publisher *peer = subscriber ? r->sub : r->pub;
+    bool *done = subscriber ? &r->sub_done : &r->local_done;
+    for (unsigned i=0; !*done && i<4; ++i) {
+        size_t size = 0;
+        int rc = cubee_local_trickle(peer, subscriber, r->buf, sizeof(r->buf), &size);
+        if (rc == -EAGAIN) break;
+        // 只有 SDK 发出结束通知且已入队的地址全部移交后，才停止轮询。
+        // 当前会话重订阅沿用同一 ICE 连接，不重新发送已消费的候选。
+        if (rc == -ENODATA) {
+            *done = true;
+            break;
+        }
+        if (rc || (rc = cubee_signal_send(r->signal, r->buf, size))) return rc;
+    }
+    return 0;
+}
+
 // cubee_event 每次只处理一条完整消息。空闲和收包中途掉线有不同语义。
 // 识别授权撤销、重复入房、重复发布和不支持的订阅协商，禁止静默续播。
 // 不从 SDK 网络回调发起设备操作。
@@ -323,18 +357,10 @@ static int cubee_event(struct cubee_room *r, int wait)
     int rc = cubee_ping(r);
     if (rc) return rc;
     size_t size = 0;
-    // 首次进入事件循环时 Offer 已发送。后续候选可与 Answer、DTLS 并行，
-    // 就绪后仍继续取出较晚出现的中继候选，直到本轮 ICE 收集结束。
-    // 每轮最多发送四条，给接收信令、心跳和媒体提交保留调度机会。
-    for (unsigned i=0; !r->local_done && i<4; ++i) {
-        rc = cubee_local_trickle(r->pub, r->buf, sizeof(r->buf), &size);
-        if (rc == -EAGAIN) break;
-        if (rc == -ENODATA) {
-            r->local_done = true;
-            break;
-        }
-        if (rc || (rc = cubee_signal_send(r->signal, r->buf, size))) return rc;
-    }
+    // 发布端已发出 Offer，订阅端则必须先成功写出 Answer 才能发送其候选。
+    rc = cubee_send_candidates(r, false);
+    if (!rc && r->sub_started) rc = cubee_send_candidates(r, true);
+    if (rc) return rc;
     // 信令读函数只会在没有消费数据时报告空闲。
     // 分片中断则结束整个会话。
     rc = cubee_signal_read(r->signal, r->buf, &size, wait);
@@ -403,6 +429,9 @@ static int cubee_event(struct cubee_room *r, int wait)
             rc=cubee_peer_subscribe(r->sub,res.message.offer.sdp,cubee_write_answer,
                                     r->buf,sizeof(r->buf),&size);
             if (!rc) rc=cubee_signal_send(r->signal,r->buf,size);
+            // 本轮释放 Offer 后再由下轮事件循环取候选，避免重入共用的信令缓冲。
+            // 若发送失败，会话统一收口，队列里的候选由所属连接释放。
+            if (!rc) r->sub_started=true;
         }
         break;
     case LIVEKIT_PB_SIGNAL_RESPONSE_JOIN_TAG:
@@ -835,10 +864,8 @@ int cubee_room_talk(struct cubee_room *r,const char *viewer,const char *sid,bool
     r->subscribed=enabled;
     strcpy(r->talk_sid,sid);
     strcpy(r->talker,viewer);
-    struct cubee_frame f;
-    // 回收在订阅切换之前到达的数据。
-    // 旧授权下缓存的声音不能延迟进入新一代输出。
-    while (cubee_peer_audio(r->sub,&f)==1) free((void *)f.payload);
+    // 无条件回收在订阅切换之前到达的数据，包括仍在等待缺包的载荷。
+    cubee_peer_audio_reset(r->sub);
     return 0;
 }
 

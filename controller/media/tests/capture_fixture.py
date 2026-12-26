@@ -159,7 +159,9 @@ try:
         # 静音包是合法的二十毫秒 Opus。
         # 当前世代号单独封装，不能作为语音内容发送。
         if mic:
-            audio.sendall(packet(7, struct.pack("<I", mic) + b"\xf8\xff\xfe", pts, 20000))
+            # AI 的硬件时间有小幅抖动，采样帧本身仍固定为 20 ms。
+            mic_pts = pts + (300 if pts // 20000 % 2 else -200)
+            audio.sendall(packet(7, struct.pack("<I", mic) + b"\xf8\xff\xfe", mic_pts, 20000))
         # 录音模拟只验证专用端点的数据边界。
         # 音频解码质量不属于本测试范围。
         if record:
