@@ -14,3 +14,23 @@ if(BUILD_TESTING)
     add_test(NAME controller-protocol COMMAND cubee-ipc-c --probe-rtc)
     set_tests_properties(controller-protocol PROPERTIES TIMEOUT 10)
 endif()
+
+# 因为首刷包与升级包均只携带两个程序，把公开验签材料直接编入主控。
+# 私钥不参与构建，签名在平台生成清单后离线完成。
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ota/release.pem)
+file(STRINGS ota/release.pem CUBEE_LINES)
+# 试启动时必须能把安装清单与主控实际构建版本进行比对。
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../../VERSION)
+file(STRINGS ../../VERSION CUBEE_BUILD_VERSION LIMIT_COUNT 1)
+string(JOIN "\\n" CUBEE_PEM ${CUBEE_LINES})
+configure_file(ota/trust.h.in trust.h @ONLY)
+target_include_directories(cubee_runtime PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_sources(cubee_runtime PRIVATE ota/boot.c ota/verify.c ota/install.c ota/flow.c)
+target_link_libraries(cubee_runtime PRIVATE mbedcrypto)
+
+if(BUILD_TESTING)
+    # 离线验证包读取及掉电记录；测试不连接平台，不执行生成的样例文件。
+    cubee_test(cubee-ota-test tests/ota_test.c cubee_runtime mbedcrypto)
+    target_include_directories(cubee-ota-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME controller-ota COMMAND cubee-ota-test)
+endif()

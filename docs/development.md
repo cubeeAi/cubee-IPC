@@ -65,3 +65,17 @@ make test-controller-arm-sfu
 ```
 
 隔离测试单独启动本地 SFU，使用临时房间和测试凭据。服务端互通不能替代生产平台、实机传感器和用户客户端的联合验收。详细步骤见[C 主控复测](c-controller.md)。
+
+## 制作 MAIN 应用包
+
+在修改 `VERSION` 后重新构建同一版本的 ARM 主控及媒体程序。主控启动时会核对编译版本和安装清单。应用包只读取指定目录中的 `cubee-ipc`、`cubee-media`，不会收集 SN、授权码、设备密钥、配置或厂商分区镜像。
+
+```sh
+python3 scripts/prepare-ota.py --arm build/armv7 --output "build/CubeeIPC-$(cat VERSION).bin"
+```
+
+包头按小端 `<8s32sII` 编码，依次为补零的 `CBIPC01`、补零的正式三段版本、主控长度、媒体长度。随后顺序写入两个原始 ELF。上限 8 MiB。平台硬件型号选择 `CB-CAM-001`，模块选择 MAIN，安装处理器选择 firmware。只打开所需的升级方向，兼容范围应覆盖实际来源版本。
+
+仓库的 `controller/app/ota/release.pem` 只保存 SPKI 公钥。指纹为其 DER 编码的 SHA-256。私钥独立保存在签名机，禁止进入仓库、编译目录、底包和应用包。平台生成清单后，核对包 ID、型号、版本、来源范围、操作方向、文件长度、SHA-256 和公钥指纹。用对应私钥对下载的原始清单字节签名，将 Base64 编码的 DER 签名导回平台。轮换密钥时先安排现有设备的信任迁移。
+
+官网首刷使用官网项目的 `scripts/prepare-ipc-package.py --factory`，传入相同版本的程序、原始 NAND 资料、CA 及匹配的模型和工具。只向官网管理后台提交公共底包。设备专属的 `factory.ubi` 由平台在备货及领取流程中配对。禁止把首刷 ZIP 当作 OTA 应用包。

@@ -11,7 +11,8 @@
 
 // 可靠发布标记只在当前连接有效，不作为平台消息字段传输。
 enum cubee_sender {
-    CUBEE_REPLY = 1, CUBEE_MAINTENANCE, CUBEE_VERSION, CUBEE_CAPABILITY, CUBEE_REPORT
+    CUBEE_REPLY = 1, CUBEE_MAINTENANCE, CUBEE_VERSION, CUBEE_CAPABILITY, CUBEE_REPORT,
+    CUBEE_OTA, CUBEE_OTA_REPLAY
 };
 
 struct cubee_export;
@@ -35,6 +36,8 @@ struct cubee_runtime {
     // 文件导出单独跟踪退出状态。
     struct cubee_view *view;
     struct cubee_export *transfer;
+    // 升级记录随进程生存，网络连接只借用发送权。
+    struct cubee_ota *ota;
     // 上传组件与连接同寿命，离线结果由录像目录保存。
     struct cubee_reports *reports;
     // 配置请求跨连接保留，同一操作始终使用相同请求身份和签发时间。

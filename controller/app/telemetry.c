@@ -1,5 +1,6 @@
 // 普通属性使用增量 QoS0，安装信息和导出能力独立等待 QoS1 回执。
 #include "session.h"
+#include "ota/ota.h"
 
 // 把已编码的单个子对象加入快照，复制之后即释放来源。
 // 属性对象不跨越下一次采样，不能借用设备线程正在更新的内存。
@@ -125,7 +126,7 @@ int cubee_telemetry(struct cubee_runtime *r,int64_t now,bool changed)
     bool full = now >= r->full;
     // 每次连接最多触发一次批次准备。
     // 未确认的原包保留在进程上下文中。
-    if (full && r->first) {
+    if (full && r->first && !cubee_ota_busy(r)) {
         rc = cubee_version(r);
         if (rc) return rc;
         r->first = false;

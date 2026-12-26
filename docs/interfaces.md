@@ -107,13 +107,25 @@ control_state_file 为私有原子日志，保留最多 128 条命令结果、64
 
 ## 应用版本及启动信息
 
-设备将 `cubee-ipc` 与 `cubee-media` 作为同一个 `MAIN / FIRMWARE` 模块上报。型号为 `CB-CAM-001`，芯片型号为 `Hi3516CV610`。固件版本来自 [VERSION](../VERSION)，只使用三段数字。两个可执行文件的摘要单独保存在 `component-checksums.json`。当前没有 OTA 发布包，省略模块级 `sha256`。
+设备将 `cubee-ipc` 与 `cubee-media` 作为同一个 `MAIN / FIRMWARE` 模块上报。型号为 `CB-CAM-001`，芯片型号为 `Hi3516CV610`。固件版本来自 [VERSION](../VERSION)，只使用三段数字。首刷安装清单配套的 `component-checksums.json` 分别记录两个程序的摘要。首刷时没有独立应用包，省略模块级 `sha256`。OTA 安装后上报签名清单对应的整个应用包摘要。
 
 使用 `make prepare-inventory` 为交叉编译的两个产物生成安装清单，步骤见[开发说明](development.md)。
 
-versionInfo.boot.bootId 直接读取 Linux /proc/sys/kernel/random/boot_id，应用启动时捕获一次，重报、MQTT 重连及同次系统启动内的应用重启保持同一 UUID；缺失或非标准 UUID 时拒绝生成版本报告，不以进程随机值代替。
+每个 MAIN 进程首次启动时从 Linux `/proc/sys/kernel/random/uuid` 读取一次 `versionInfo.boot.bootId`。升级、恢复和服务重启都会生成新值。同一进程内的重报与 MQTT 重连使用原值。平台对快照内容去重，仅更新 `reportedAt` 无法证明相同版本已经重新启动。
 
-bootReason 总是给出实际观测结果。当前实现仅在标准 watchdog bootstatus 明确含 WDIOF_CARDRESET 时给 WATCHDOG_RESET；无证据、零、全 1、异常或不支持时给 UNKNOWN。没有打开 /dev/watchdog、操作寄存器或写入重启意图。本板当前无该 sysfs 接口，也无 chosen boot-reason/其他已核对启动原因节点，因此现有系统只能可靠上报 UNKNOWN。POWER_ON、SOFTWARE_RESET、OTA_REBOOT 的板端识别尚未接入，不能固定推断；OTA 本次明确不做。上述原因字符串是板端约定，TSL 本身允许长度最多 100 的字符串而未列出枚举。
+`--probe-boot` 仍读取 Linux `/proc/sys/kernel/random/boot_id`，用于辨别整机重启。只有 watchdog 的 `bootstatus` 明确包含 `WDIOF_CARDRESET` 才报告 `WATCHDOG_RESET`，其余情况报告 `UNKNOWN`。应用重载不推断整机复位原因。
+
+## MAIN 应用升级
+
+当前实现面向 `CB-CAM-001` 的单个 `MAIN / FIRMWARE`，只支持已配置的应用卷和 `firmware` 安装处理器。首刷的 `cubee-ipc` 保持监督进程 PID。在应用目录交替使用 `.ota0` 和 `.ota1`，底包原文件和开机校验清单保持不变。OTA 只重载 MAIN 应用，不改 boot、内核、根文件系统、分区表、设备身份或用户设置。
+
+1. 设备在 `cmd` 接收 `ota.switch`。核对产品、硬件、来源、版本方向、签名清单和策略。只接受允许回滚和安装后重载的单模块任务。观看、导出、属性变更和格式化期间拒绝新升级。接单记录原子落盘后在 `cmd/ack` 发送 `ACCEPTED`，不持久化下载授权。
+2. 使用预置的 P-256 发布公钥验证平台原始清单上的 SHA256withECDSA 签名。仅从设备允许的 HTTPS 桶获取数据，验证文件长度、版本、ELF 头和整个包的 SHA-256。所有目标文件名固定，包里没有命令或路径字段。
+3. `event` 上的 `otaProgress` 使用 QoS 1。按 DOWNLOADING、VERIFYING、INSTALLING、REBOOTING 顺序推进。等待 PUBACK 时重连沿用原有报告身份和时间。接单后下载中断且进程丢失，需要平台重新发起尝试。
+4. 切换前先写入一次性试启动状态。主控完成初始化并收到配置响应后才提交活动槽。相机已授权时要求媒体自检通过。试启动异常退出或看护超时则由监督器恢复原槽，恢复程序上线后报告 ROLLBACKING 和 ROLLED_BACK。激活前错误报告 FAILED。恢复程序自身无法运行时需通过本地监督日志排查，离线设备无法上报终态。
+5. SUCCESS 或 ROLLED_BACK 之后发送完整的 `versionInfo`，设备任务最终结果由平台对账。平台授权的 DOWNGRADE 与试启动失败自动恢复是两种独立操作。
+
+`.ota-state` 使用版本一小端定宽布局，监督器随首刷保留。改动记录布局前必须处理与已安装监督器的兼容性。镜像准备及密钥说明见[开发说明](development.md#制作-main-应用包)。
 
 ## 音频控制与本地扩展
 

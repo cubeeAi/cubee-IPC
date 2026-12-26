@@ -1,5 +1,6 @@
 // 常驻控制会话。所有 MQTT 调用均在主线程串行执行，后台作业不持有连接。
 #include "session.h"
+#include "ota/ota.h"
 #include "config_probe.h"
 #include "cubee_reports.h"
 #include "cubee_rtc.h"
@@ -48,6 +49,9 @@ static int cubee_confirm(struct cubee_runtime *r, const struct cubee_message *m)
     // 操作回执和维护进度分别有自己的持久队头。
     case CUBEE_REPLY: rc = cubee_journal_confirm(r->journal,m); break;
     case CUBEE_MAINTENANCE: rc = cubee_maintenance_confirm(r->jobs,m); break;
+    // 重放接单回执只结束本次发送，不能替当前执行阶段推进状态。
+    case CUBEE_OTA: rc=cubee_ota_confirm(r); break;
+    case CUBEE_OTA_REPLAY: break;
     // 录像上报按当前活动任务确认，不能误清设备版本。
     case CUBEE_REPORT: cubee_reports_confirm(r->reports); break;
     // 版本信息在确认前保留原始序列化结果，不能跨重试更新时间戳。
@@ -96,6 +100,8 @@ static int cubee_session(struct cubee_runtime *r)
     // 以当前 MQTT 本地地址定位实际出口网卡，重拨时重新选择。
     r->network = cubee_network_open(cubee_mqtt_local(r->client));
     // 每个连接独立安排首次完整遥测。
+    // 待确认的 OTA 阶段需要在新连接重发。
+    if (r->ota) r->ota->sending=false;
     r->first = true;
     r->sent_version = r->sent_capability = false;
     // 传输计数在连接结束后失效。
@@ -121,6 +127,8 @@ static int cubee_session(struct cubee_runtime *r)
         now = cubee_monotonic_ms();
         if (now<0) return -EIO;
         // 先收集工作线程结果，避免状态上报抢走可靠回执的发送位置。
+        rc = cubee_ota_poll(r);
+        if (rc) return rc;
         rc = cubee_dispatch_poll(r);
         if (rc) return rc;
         // 发送窗口满时等待 PUBACK，不消耗业务重试额度。
@@ -185,8 +193,10 @@ static int cubee_run_loop(struct cubee_runtime *r)
     const struct cubee_config *c = r->cfg;
     // 库存信息来自安装清单，构建版本不能代替实装版本。
     int rc = cubee_inventory_load(c->installed_inventory_file,&r->inventory);
-    // 同一次启动的标识贯穿所有 MQTT 重连。
-    if (!rc) rc = cubee_boot_read("/proc/sys/kernel/random/boot_id","/sys/class/watchdog",&r->boot);
+    if (!rc) rc=cubee_ota_open(r);
+    // MAIN 的每次真实启动向内核申请一个 UUID，进程内重连始终复用。
+    // 不能用整机 boot_id 代替，否则回滚恢复同一版本时平台会去重该快照。
+    if (!rc) rc = cubee_boot_read("/proc/sys/kernel/random/uuid","/sys/class/watchdog",&r->boot);
     char *sample = NULL;
     // 试编码检查组合后的载荷，避免上线后才发现上报超过限制。
     if (!rc) rc = cubee_inventory_report(r->inventory,&r->boot,time(NULL),&sample);
@@ -200,6 +210,10 @@ static int cubee_run_loop(struct cubee_runtime *r)
         if (!rc) rc = cubee_journal_recover(r->journal);
         if (!rc) rc = cubee_settings_open(&r->settings,c,r->journal,"/etc/localtime");
         if (rc) return rc;
+        // 允许使用相机时，媒体探测失败的候选应用不能提交为已确认。
+        // 隐私关闭时遵循已保存的用户选择，不额外打开硬件。
+        if (r->ota && r->ota->state.stage==CUBEE_TRIAL &&
+            cubee_camera_allowed(r->journal) && !cubee_settings_enabled(r->settings)) return -EIO;
         // 维护对象借自设置模块，在录像关闭后一起释放。
         r->jobs = cubee_settings_jobs(r->settings);
     }
@@ -207,7 +221,7 @@ static int cubee_run_loop(struct cubee_runtime *r)
     r->interval = 60;
     unsigned attempt = 0;
     // 冷启动抖动安排在本地录像初始化之后，离线也能继续采集。
-    rc = cubee_delay(0,30000);
+    rc = cubee_ota_busy(r) ? cubee_delay(3000,5000) : cubee_delay(0,30000);
     while (!rc && !cubee_stop) {
         // 过期可靠上报不能通过重写时间戳伪装为新消息。
         if ((r->version || r->capability) && time(NULL)-r->queued>86400) return -ESTALE;
@@ -253,6 +267,7 @@ int cubee_control_run(const struct cubee_config *cfg)
     int rc = cubee_rtc_init();
     if (!rc) {
         rc = cubee_run_loop(r);
+        cubee_ota_close(r);
         // 设置模块停止录像和后台维护，期间仍可访问命令日志。
         int stopped = cubee_settings_close(&r->settings);
         // 优先返回最早的错误，正常退出仍报告清理失败。

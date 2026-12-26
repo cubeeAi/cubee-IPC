@@ -1,6 +1,7 @@
 // 各运行模式互斥。没有明确要求联网时只做离线配置校验。
 #define _GNU_SOURCE
 #include "session.h"
+#include "ota/ota.h"
 #include "cubee_rtc.h"
 #include "config_probe.h"
 #include <getopt.h>
@@ -236,7 +237,7 @@ int main(int argc,char **argv)
     struct cubee_config *cfg = NULL;
     // 离线模式必须允许在还未写入设备身份时运行。
     int rc = c.mode==RTC || c.mode==BOOT ? 0 : cubee_config_load(c.path,&cfg);
-    if (!rc) rc = cubee_execute(&c,cfg);
+    if (!rc) rc = c.mode==CONNECT ? cubee_ota_run(cfg,argv) : cubee_execute(&c,cfg);
     // 所有借用配置的工作线程均应已由执行分支收回。
     cubee_config_free(&cfg);
     if (rc) fprintf(stderr,"cubee-ipc mode=%d failed (%d)\n",c.mode,rc);

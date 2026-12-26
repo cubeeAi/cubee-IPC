@@ -1,6 +1,7 @@
 // 下行消息只在控制线程解码、接单和确认。
 // 每个业务执行器都有独立的所有权，拒绝命令时不能改变硬件状态。
 #include "session.h"
+#include "ota/ota.h"
 #include "cubee_export.h"
 #include <unistd.h>
 
@@ -13,6 +14,9 @@ static int cubee_route(struct cubee_runtime *r, const struct cubee_message *m,
     // 仅 MQTT 的部署没有媒体协调器。
     // 此时平台仍应收到可关联的拒绝回执。
     if (!r->settings) return -ENOMSG;
+    // OTA 接单与观看互斥。已接单时仍需处理同任务重投。
+    if (!strcmp(t,"ota.switch")) return cubee_ota_command(r,root,cmd);
+    if (cubee_ota_busy(r)) return -EBUSY;
     // 格式化会独占介质，回放和导出不得继续打开片段。
     bool format = r->jobs && cubee_maintenance_formatting(r->jobs);
     // 属性工作线程可能正在更新摄像头或录像开关。

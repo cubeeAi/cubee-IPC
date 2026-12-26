@@ -1,4 +1,4 @@
-// 移植设备启动诊断。服务重启仍使用同一内核 boot_id。
+// 移植设备启动诊断。整机诊断读取 boot_id，应用实例在启动时读取一次 uuid。
 // 无法区分上电、软件重启等原因时，平台只接收 UNKNOWN。
 #define _POSIX_C_SOURCE 200809L
 #include "cubee_boot.h"

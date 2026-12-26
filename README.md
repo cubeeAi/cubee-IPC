@@ -70,7 +70,7 @@ Local LiveKit protobuf and WebRTC offers: H264 H265 Opus SCTP
 
 切回主路、360p、720p 或关播后，设备会按原设置自动恢复检测。若可用内存仍低于保护阈值，恢复会推迟。详见[画质与编码规则](docs/interfaces.md#直播画质控制)和[实板数据](docs/c-controller.md#main-0355-实板验收)。
 
-长期稳定性、声学回声消除、云录像、OTA 和 OpenIPC 整机固件集成仍待验证或实现。
+MAIN 应用支持[签名 OTA 和失败恢复](docs/interfaces.md#main-应用升级)。Hi3516 已启用声学回声消除，实际效果和长期稳定性仍待验证。云录像和 OpenIPC 整机固件集成尚未实现。
 
 ## 架构
 
