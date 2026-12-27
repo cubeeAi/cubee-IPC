@@ -235,6 +235,23 @@ int main(void)
     assert(!cubee_finish(s));
     cubee_confirm(s,"DONE");
     assert(atomic_load(&started)==1 && !atomic_load(&stopped));
+    // 通过真实接单和执行链路依次切换通知模式，写盘和遥测都必须读取相同值。
+    // 活动录像租约不因切换图文、关闭等操作而重新获取。
+    const char *modes[] = {"rich","off","textOnly"};
+    for (unsigned i=0; i<3; ++i) {
+        char value[32];
+        snprintf(value,sizeof(value),"\"%s\"",modes[i]);
+        // 每个模式使用独立 reqId，防止重放命中日志而跳过真实写入。
+        cubee_send(s,modes[i],"notificationMode",value);
+        assert(!cubee_finish(s));
+        cubee_confirm(s,"DONE");
+        // 用新的属性对象读取磁盘，检查 DONE 发生在持久化之后。
+        assert(!cubee_properties_load(s->path,&cfg,&saved) && !strcmp(saved.notification,modes[i]));
+        char *json = cubee_settings_json(s);
+        assert(json && strstr(json,"\"notificationMode\"") && strstr(json,value));
+        free(json);
+        assert(atomic_load(&started)==1 && !atomic_load(&stopped));
+    }
     // 新写者已持有租约，却无法完成首个分片。必须关闭候选并恢复上次事件录像。
     // 恢复旧许可时无需等待新片，启动失败也不能把候选写入持久文件。
     fail_ready = true;

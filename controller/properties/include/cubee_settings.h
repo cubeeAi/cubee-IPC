@@ -8,6 +8,9 @@
 // 整个控制会话只创建一次，网络重连期间本地录制继续运行。
 // localtime 是设备固定系统路径，测试使用临时目录。
 struct cubee_settings;
+// 连接层只借用告警队列，关闭会话不会重建检测身份。
+struct cubee_alerts;
+struct cubee_alerts *cubee_settings_alerts(struct cubee_settings *);
 int cubee_settings_open(struct cubee_settings **out, const struct cubee_config *cfg,
                         struct cubee_journal *journal, const char *localtime);
 // 关闭会等待后台工作退出，回收录像器后释放采集服务。

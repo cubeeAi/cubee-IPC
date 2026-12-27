@@ -70,7 +70,8 @@ static int cubee_ordinary(struct cubee_runtime *r, bool full)
     }
     // 静态能力只随全量消息出现，不能制造无效差异。
     if (full) {
-        ok = ok && yyjson_mut_obj_add_str(d,out,"notificationMode","off");
+        // 纯 MQTT 设备没有属性协调器，仍沿用原有关闭值。相机由快照提供真实模式。
+        if (!r->settings) ok = ok && yyjson_mut_obj_add_str(d,out,"notificationMode","off");
         // 只有实际配置了存储的设备才宣告导出协议版本。
         if (cubee_settings_storage(r->settings))
             ok = ok && yyjson_mut_obj_add_uint(d,out,"recordingExportVersion",1);

@@ -428,6 +428,48 @@ static int cubee_key(struct cubee_recorder *r, const struct cubee_parameters *p,
     return 0;
 }
 
+// 两种录像模式均在视频追上检测 PTS 后交付，不等 IDR、切段、落盘或上传。
+// 时间轴锁只保护取件。写者独占窗口、逻辑身份及时间锚点。
+static void cubee_deliver_notices(struct cubee_recorder *r,uint64_t pts,int64_t observed)
+{
+    if (!r->opt.notify) return;
+    struct cubee_timeline *t = &r->timeline;
+    struct cubee_notice batch[COUNT(t->notices)];
+    pthread_mutex_lock(&r->timeline_mutex);
+    unsigned n = 0;
+    while (n < t->waiting && t->notices[n].pts <= pts) ++n;
+    if (n) {
+        memcpy(batch,t->notices,n*sizeof(*batch));
+        t->waiting -= n;
+        memmove(t->notices,t->notices+n,t->waiting*sizeof(*batch));
+    }
+    pthread_mutex_unlock(&r->timeline_mutex);
+    for (unsigned i = 0; i < n; ++i) {
+        struct cubee_notice *v = &batch[i];
+        // 新事件沿用 store_trigger 的反推规则，已有窗口从首个触发点换算。
+        // 全时录像按同一 IDR 锚点换算，跨段临界位置不猜测下一段身份。
+        if (observed < UTC_MIN || observed > UTC_MAX || pts-v->pts > (uint64_t)(observed-UTC_MIN)) continue;
+        int64_t at = observed-(int64_t)(pts-v->pts);
+        const struct cubee_index *x = r->event ? r->w.facts : r->x;
+        if (!r->event && r->anchor && v->pts >= r->anchor)
+            at = r->utc+(int64_t)(v->pts-r->anchor);
+        const char *id = "";
+        if (x && v->pts >= x->capture) {
+            uint64_t delta = v->pts-x->capture;
+            // 事件窗口可跨文件。全时即将切段时，尚未提交的 GOP 不保证归属原文件。
+            bool known = r->event ? v->pts <= r->w.deadline :
+                delta < r->opt.segment_seconds*US && x->count < MAX_PARTS &&
+                x->marks < 96 && x->bytes <= MAX_FILE-MAX_GOP;
+            if (known && delta <= (uint64_t)(UTC_MAX-x->start)) {
+                id = x->logical;
+                at = x->start+(int64_t)delta;
+            }
+        }
+        char occurred[25];
+        if (!cubee_iso(occurred,at)) r->opt.notify(r->opt.notice_context,v,occurred,id);
+    }
+}
+
 // 时钟跳变、序号缺失和陈旧帧都会触发恢复。只有完整 IDR 才能解除等待。
 // 开启音频时使用相邻视频 PTS 修正上一帧时长，避免音画逐帧漂移。
 int cubee_engine_push(struct cubee_recorder *r, const struct cubee_capture_frame *input)
@@ -469,7 +511,7 @@ int cubee_engine_push(struct cubee_recorder *r, const struct cubee_capture_frame
         if (pts < r->previous) {
             pthread_mutex_lock(&r->timeline_mutex);
             r->timeline.observed = r->timeline.sealed = 0;
-            r->timeline.marks = r->timeline.count = 0;
+            r->timeline.waiting = r->timeline.marks = r->timeline.count = 0;
             memset(r->timeline.active,0,sizeof(r->timeline.active));
             pthread_mutex_unlock(&r->timeline_mutex);
             r->w.floor = 0;
@@ -489,6 +531,8 @@ int cubee_engine_push(struct cubee_recorder *r, const struct cubee_capture_frame
     r->sequence = input->sequence;
     r->duration = f->duration_us;
     if (stale) return 0;
+    // 在触发落盘前完成交付，未分配的录像号由后续检测索引关联。
+    cubee_deliver_notices(r,pts,observed);
     bool key = !!f->flags;
     // 触发窗口可能决定先结束前段。
     // 任意分段之后都必须等待可解码的关键帧。

@@ -31,7 +31,7 @@ void cubee_cover_policy_release(void)
 }
 
 // JPEG 的 SOF 包含真实尺寸。只接受可解析的单帧 1920×1080 以内图片。
-static bool cubee_jpeg(const uint8_t *p, size_t n)
+bool cubee_jpeg(const uint8_t *p, size_t n)
 {
     // 从文件签名开始验证。
     // 上传器的五兆字节上限也适用于本地缓存。

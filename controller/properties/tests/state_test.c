@@ -28,6 +28,24 @@ int main(void)
     struct cubee_properties p, loaded; // 两个实例不共享解码后的列表。
     assert(!cubee_properties_load("state",&cfg,&p));
     assert(!strcmp(p.osd,"timeLogo") && !strcmp(p.zone,"Asia/Shanghai"));
+    // 未配置时关闭；枚举大小写错误、空值及错误类型都不能覆写已确认值。
+    assert(!strcmp(p.notification,"off"));
+    assert(!cubee_apply(&p,"{\"identifier\":\"notificationMode\",\"value\":\"rich\"}"));
+    assert(cubee_apply(&p,"{\"identifier\":\"notificationMode\",\"value\":\"Rich\"}")==-EINVAL);
+    assert(cubee_apply(&p,"{\"identifier\":\"notificationMode\",\"value\":null}")==-EINVAL);
+    assert(!strcmp(p.notification,"rich"));
+    // 从真实序列化结果移除可选字段，模拟旧版属性文件，其他隐私字段仍需校验。
+    char *old = cubee_properties_json(&p,false);
+    char *field = old ? strstr(old,",\"notificationMode\":\"rich\"") : NULL;
+    assert(field);
+    // 连同前导逗号移除完整字段，避免把 JSON 语法错误当成缺省值测试。
+    const char *tail = field+strlen(",\"notificationMode\":\"rich\"");
+    memmove(field,tail,strlen(tail)+1);
+    // 覆盖的是本次测试的私有文件，后续正常保存应当能把旧格式升级。
+    FILE *legacy = fopen("state","wb");
+    assert(legacy && fputs(old,legacy)>=0 && !fclose(legacy));
+    free(old);
+    assert(!cubee_properties_load("state",&cfg,&loaded) && !strcmp(loaded.notification,"off"));
     // 真实时区文件仅写入测试目录。路径穿越不能作为 IANA 标识。
     assert(!cubee_zone_install("zone",p.zone));
     assert(cubee_apply(&p,"{\"identifier\":\"timeZone\",\"value\":\"../etc\"}")==-EINVAL);

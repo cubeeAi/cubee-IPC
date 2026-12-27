@@ -35,6 +35,13 @@ struct cubee_detection_settings {
     char types[4][8];
 };
 
+// 单次存在区间的首次确认。采集线程只复制事实，写者用同源视频换算 UTC。
+// policy 是上层返回的生效代际，防止等待视频的旧命中在重新开启后补发。
+struct cubee_notice {
+    uint64_t pts, policy;
+    char detection[65], target[8];
+};
+
 // 一个录像任务独占一个写者。检测和音频共享采集媒体的单调时间轴。
 // auto_mount 为空时只接受已挂载目录，不主动选择挂载对象。
 // segment_seconds 控制物理文件时长，事件可跨越多个这样的文件。
@@ -60,6 +67,11 @@ struct cubee_recording_options {
     // 上下文须存活至 stop 返回，重取写者时会在工作线程中同步调用。
     int (*prepare)(void *context);
     void *prepare_context;
+    // 上层持有上下文至写者停止。采样时仅查询代际，零表示不订阅。
+    // 写者交付时字符串仅借用到回调返回，录像身份尚未分配时为空。
+    void *notice_context;
+    uint64_t (*notice_policy)(void *);
+    void (*notify)(void *,const struct cubee_notice *,const char *occurred,const char *recording);
 };
 
 // 校验完整本机配置。平台字段解析函数只覆盖平台有权设置的部分。
@@ -166,6 +178,8 @@ struct cubee_cover {
 // 隐私代际与有界上传互斥。更新者用 end 提交，上传者只读检查后用 release 解锁。
 // 已完成的上报结果仍可重投，历史本地封面不被改写。
 void cubee_cover_policy_begin(void);
+// 两种图片复用同一 JPEG 尺寸和帧头检查，不解码或转存图像。
+bool cubee_jpeg(const uint8_t *, size_t);
 void cubee_cover_policy_end(uint64_t epoch);
 bool cubee_cover_current(const struct cubee_cover *cover);
 void cubee_cover_policy_release(void);

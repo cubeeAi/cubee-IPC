@@ -118,7 +118,9 @@ static int cubee_cancel(void *ctx,curl_off_t a,curl_off_t b,curl_off_t c,curl_of
 {
     (void)a; (void)b; (void)c; (void)d;
     struct cubee_reports *r = ctx;
-    return atomic_load(&r->stop) || cubee_maintenance_formatting(r->jobs);
+    // 授权等待和实际上传期间都可能撤销通知，不能继续发送旧图。
+    return atomic_load(&r->stop) || cubee_maintenance_formatting(r->jobs) ||
+        (r->uploading && r->uploading->notice.policy!=cubee_alerts_policy(r->alerts));
 }
 
 // 直接通过 TLS 上传一次，禁止代理和跳转。上传地址不能作为错误文本输出。
@@ -204,10 +206,10 @@ static int cubee_cover_id(char id[65])
     return 0;
 }
 
-// 终态只包含媒体引用或稳定失败码，绝不含签名 URL 和临时请求头。
-// 重投结果时复用已经持久化的事件正文。
-// 此处只在取得新的尝试结果后执行。
-int cubee_cover_result(struct cubee_cover *c,const char *reason)
+// 两种图片共用同一结果信封。用途决定唯一关联字段，绝不传输签名或临时请求头。
+// 冻结后仅按原字节重投。外部资源引用交给 JSON 写入器转义。
+static int cubee_image_result(char *wire,size_t capacity,bool notice,const char *identity,
+                              const char *reason,const char *ref)
 {
     char id[65];
     struct timespec now;
@@ -224,26 +226,98 @@ int cubee_cover_result(struct cubee_cover *c,const char *reason)
     bool ok = yyjson_mut_obj_add_str(d,o,"eventId","mediaUploadCompleted") &&
         yyjson_mut_obj_add_str(d,o,"messageId",id) && yyjson_mut_obj_add_str(d,o,"eventType","info") &&
         yyjson_mut_obj_add_sint(d,o,"timestamp",(int64_t)now.tv_sec*1000+now.tv_nsec/1000000) &&
-        yyjson_mut_obj_add_str(d,p,"recordingId",c->recording_id) &&
-        yyjson_mut_obj_add_str(d,p,"mediaType","thumbnail") &&
+        yyjson_mut_obj_add_str(d,p,notice ? "detectionId" : "recordingId",identity) &&
+        yyjson_mut_obj_add_str(d,p,"mediaType",notice ? "notificationImage" : "thumbnail") &&
         yyjson_mut_obj_add_str(d,p,"status",*reason ? "failure" : "success") &&
-        yyjson_mut_obj_add_str(d,p,*reason ? "reason" : "mediaRef",*reason ? reason : c->media_ref);
+        yyjson_mut_obj_add_str(d,p,*reason ? "reason" : "mediaRef",*reason ? reason : ref);
     size_t len;
     char *result = ok ? yyjson_mut_write(d,0,&len) : NULL;
     yyjson_mut_doc_free(d);
     if (!result) return -ENOMEM;
     // 先核对持久状态字段容量再整体替换。
     // 过大正文不能截断为不可重放的 JSON。
-    if (len>=sizeof(c->result)) { free(result); return -EMSGSIZE; }
-    memcpy(c->result,result,len+1);
+    if (len>=capacity) { free(result); return -EMSGSIZE; }
+    memcpy(wire,result,len+1);
     free(result);
+    return 0;
+}
+
+// 通知图片每次检测只产生一条最终结果，失败也不重发 alert。
+int cubee_picture_result(struct cubee_picture *p,const char *reason,const char *ref)
+{
+    return cubee_image_result(p->result,sizeof(p->result),true,p->notice.detection,reason,ref);
+}
+
+// 录像封面沿用原有持久化结果与退避规则。
+int cubee_cover_result(struct cubee_cover *c,const char *reason)
+{
+    int rc = cubee_image_result(c->result,sizeof(c->result),false,c->recording_id,reason,c->media_ref);
+    if (rc) return rc;
+    time_t now = time(NULL);
+    if (now==(time_t)-1) return -EIO;
     // 新生成的结果尚未经过 MQTT 确认。
     // 失败最多尝试三次，后续按次数退避。
     c->result_sent = false;
     c->attempts++;
     c->done = !*reason || c->attempts>=3 || !strcmp(reason,"PRIVACY_POLICY_CHANGED");
-    c->next_at = now.tv_sec + c->attempts*30;
+    c->next_at = now + c->attempts*30;
     return 0;
+}
+
+// 每张通知图片只绑定当前检测。超时复用申请身份，过期后才重新申请。
+// 申请和 PUT 合计最多三轮，旧许可、无效目的地和明确拒绝均不重试。
+int cubee_picture_upload(struct cubee_reports *r,struct cubee_picture *p)
+{
+    const char *reason = "UPLOAD_URL_UNAVAILABLE";
+    char body[512], id[65] = "", ref[257] = "";
+    for (unsigned i = 0; i < 3; ++i) {
+        // 已经关闭的通知不能因重连或再次设置 rich 而复活。
+        if (atomic_load(&r->stop)) { reason = "UPLOAD_INTERRUPTED"; break; }
+        if (p->notice.policy!=cubee_alerts_policy(r->alerts)) { reason = "PRIVACY_POLICY_CHANGED"; break; }
+        if (!*id) {
+            // 检测标识只来自本机生成器，不能借申请把外部字段拼进 JSON。
+            if (cubee_cover_id(id)) { reason = "UPLOAD_REQUEST_FAILED"; break; }
+            int n = snprintf(body,sizeof(body),"{\"schemaVersion\":1,\"type\":\"getMediaUploadUrl\","
+                "\"reqId\":\"%s\",\"ts\":%lld,\"payload\":{\"detectionId\":\"%s\","
+                "\"mediaType\":\"notificationImage\",\"fileName\":\"notification.jpg\","
+                "\"contentType\":\"image/jpeg\",\"size\":%zu}}",
+                id,(long long)time(NULL),p->notice.detection,p->size);
+            if (n<=0 || (size_t)n>=sizeof(body)) { reason = "UPLOAD_REQUEST_FAILED"; break; }
+        }
+        yyjson_doc *doc = NULL;
+        int rc = cubee_submit(r,body,id,&doc);
+        if (rc==-ETIMEDOUT) { reason = "UPLOAD_TIMEOUT"; continue; }
+        if (rc) { reason = "UPLOAD_INTERRUPTED"; break; }
+        yyjson_val *obj = yyjson_doc_get_root(doc), *g = GET(obj,"payload");
+        bool retry = false;
+        // 未获得业务授权绝不发起 PUT。地址和请求头只在当前文档存活期间使用。
+        if (!yyjson_is_true(GET(obj,"ok")) || !yyjson_equals_str(GET(obj,"code"),"DONE")) {
+            reason = "UPLOAD_URL_UNAVAILABLE";
+        } else if ((rc=cubee_grant_check(g,r->cfg,p->size))==-ETIME) {
+            *id = *ref = 0;
+            reason = "UPLOAD_URL_EXPIRED";
+            retry = true;
+        } else if (rc) reason = "UPLOAD_URL_INVALID";
+        else if (*ref && strcmp(ref,yyjson_get_str(GET(g,"mediaRef")))) reason = "UPLOAD_RESOURCE_CONFLICT";
+        else {
+            strcpy(ref,yyjson_get_str(GET(g,"mediaRef")));
+            // 与遮挡配置提交互斥。等待锁和等待授权都可能跨越一次策略切换。
+            struct cubee_cover policy = {.privacy_epoch=p->privacy};
+            cubee_cover_policy_begin();
+            if (!cubee_cover_current(&policy) || p->notice.policy!=cubee_alerts_policy(r->alerts))
+                reason = "PRIVACY_POLICY_CHANGED";
+            else {
+                r->uploading = p;
+                reason = cubee_put(r,g,p->jpeg,p->size);
+                r->uploading = NULL;
+                retry = !strcmp(reason,"UPLOAD_TIMEOUT") || !strcmp(reason,"UPLOAD_FAILED");
+            }
+            cubee_cover_policy_release();
+        }
+        yyjson_doc_free(doc);
+        if (!retry) break;
+    }
+    return cubee_picture_result(p,reason,ref);
 }
 
 // 申请、保存引用、上传、保存结果依次执行。只有持久化成功后才向桶发送数据。

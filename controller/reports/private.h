@@ -7,11 +7,33 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
+// 同一时间最多保留一轮四类目标的图片。每个槽只由其当前阶段的工作者操作。
+enum cubee_picture_state { CUBEE_EMPTY, CUBEE_CAPTURE_PENDING, CUBEE_CAPTURE_BUSY,
+                           CUBEE_UPLOAD_PENDING, CUBEE_UPLOAD_BUSY, CUBEE_RESULT };
+struct cubee_picture {
+    enum cubee_picture_state state;
+    bool interrupted; // 断线时标记仍处于阻塞硬件调用中的图片。
+    // 只保留设备内部分配的检测身份，不接受网络提供的文件名或业务标识。
+    struct cubee_notice notice;
+    uint64_t privacy;
+    // 拍摄线程转交后由上传线程释放，断线时统一回收尚未处理的缓冲。
+    uint8_t *jpeg;
+    size_t size;
+    // 结果冻结后只有 MQTT 线程可以在确认后回收该槽。
+    char result[2049];
+};
+
 struct cubee_reports {
     // 配置和维护对象由当前会话持有，必须晚于工作线程销毁。
     const struct cubee_config *cfg;
     struct cubee_maintenance *jobs;
     pthread_t thread;
+    // 告警队列借自协调器，连接断开只清理在途标记。
+    struct cubee_alerts *alerts;
+    bool alert_sent, images_pending;
+    struct cubee_picture *result_sent;
+    // 仅报告工作者设置此指针，供当前 PUT 的进度回调检查许可。
+    struct cubee_picture *uploading;
     // 条件变量和控制线程共享此锁。
     // 网络慢路径不在锁内进行。
     pthread_mutex_t lock;
@@ -37,4 +59,13 @@ int cubee_upload(struct cubee_reports *r, struct cubee_cover *c, uint8_t *jpeg);
 int cubee_cover_result(struct cubee_cover *,const char *reason);
 // 授权判定无需联网，失败不会向 URL 发出探测。
 int cubee_grant_check(yyjson_val *g,const struct cubee_config *cfg,size_t size);
+// 挂接与摘除都在报告线程不再使用当前连接时执行。
+void cubee_alerts_attach(struct cubee_reports *);
+void cubee_alerts_detach(struct cubee_reports *);
+// 仅上传工作者消费就绪图像。每个任务都必须产生可独立重发的结果。
+void cubee_alerts_upload(struct cubee_reports *);
+// 主控在检查发送窗口前通知后台有新图，不阻塞告警生产者。
+void cubee_alerts_wake(struct cubee_reports *);
+int cubee_picture_upload(struct cubee_reports *,struct cubee_picture *);
+int cubee_picture_result(struct cubee_picture *,const char *reason,const char *ref);
 #endif

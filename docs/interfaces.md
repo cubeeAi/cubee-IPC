@@ -173,7 +173,7 @@ Hi3516 采集开启时由 TalkVQE 将 AI 0/0 与共享时钟的 AO 0/0 绑定，
 - 普通属性与完整版本分开发送。连接后普通首包随机等待 0～60 秒，全量间隔采用 getConfig 基准的 80%～120%；实际变化立即按顶层增量发送，不重置全量定时器。versionInfo 在启动/重连时独立用 QoS 1 完整上报，不随每个普通周期重复。
 - 设备停录后可将已提交的录像库交给删除任务，同一 TF 卡挂载上的批次复用历史索引。执行前核对实际卷和挂载代际；删除使用原有持久提交与结果上报。
 - 已完成录像的汇总目录以有界快照保存在 TF。启动复核卷号、目录及文件元数据，对新增、已改变和未完成的事务沿用正式索引恢复。快照缺失或校验失败时重建。
-- 普通快照包含 cameraEnabled、microphoneEnabled、完整 recordingSettings、真实 storageInfo，以及能够确认的 timeZone/timeFormat。每项 storageInfo.volumeId 取当前挂载介质已核实的 8 位十六进制 FAT 卷序列，缺卡或未知时省略。全量普通属性快照带 notificationMode，当前固定为 off。未实现的 PIR、检测、功耗和夜视不填模拟值。
+- 普通快照包含 cameraEnabled、microphoneEnabled、完整 recordingSettings、真实 storageInfo，以及能够确认的 timeZone/timeFormat。每项 storageInfo.volumeId 取当前挂载介质已核实的 8 位十六进制 FAT 卷序列，缺卡或未知时省略。全量与差量快照使用已提交的 notificationMode。未实现的 PIR、功耗和夜视不填模拟值。
 - 设备启动时在首次挂载已登记 FAT32 TF 卡之前检查文件系统。除修复非正常卸载标记、空闲计数和孤立的未引用尾簇外，还会把已登记文件最后一簇缺失的 FAT 终止项恢复为链尾，保留原目录项和文件长度；其他簇链与长度不符仍拒绝。先将修改前后的扇区保存到卡外，完成修复及复查后再挂载。修复期间设备控制继续运行。
 - 自检导致介质不可用时，设备在 storageInfo 的 sd0 项上报 state=error，并附可选 reason。fat_file_truncation_required 表示已登记目录项的文件簇链与长度不符，fat_cluster_cross_link 表示文件或目录共享簇或存在环，fat_directory_repair_required 表示目录结构或名称项损坏，fat_orphan_data_recovery_required 表示存在可能需要人工恢复的未引用簇链，fat_copies_differ 表示 FAT 副本冲突，fat_io_error 表示介质读写异常。上述情况保留卡上文件及目录供诊断。
 - `networkInfo` 是实际平台通信有线口的只读快照，与其他普通属性同包。首次连接及重连沿用错峰全量，链路、IPv4 地址、默认路由或 DNS 变化会触发完整对象增量，连续通知读取到相同值时不重发。采集通过 Linux 网络通知和解析器目录文件事件驱动，沿用既有全量周期校准。启动脚本传入 `CUBEE_IFACE` 和 `CUBEE_RESOLV`，旧启动入口可由实际 MQTT 连接源地址定位物理有线口，默认读取 `/etc/resolv.conf`。
@@ -191,11 +191,28 @@ CIPC 音频端点新增 kind=9（四字节代际 + 标准 ADTS）、op=3（录�
 
 索引 schema 2 引入独立 `recordingId`、实际 AAC 标记和冻结事件。带检测信息的 schema 3 还保存段内微秒标记。历史冻结报告按原字节重发。
 
+### 实时侦测告警
+
+小瞳通过 `writeProperty` 设置 `notificationMode`，支持 `off`、`textOnly` 和 `rich`。首次安装或旧属性文件缺少字段时默认 `off`。非法类型或枚举返回 `BAD_PAYLOAD`，保留已确认值。通知策略在属性文件提交成功后生效，不重启录像器。见 [#6](https://github.com/cubeeAi/cubee-IPC/issues/6)。
+
+- `off` 停止产生新告警，重新开启后不补发关闭期间的命中。`textOnly` 只发事件，不为通知额外抓拍或上传。`rich` 先发事件，授权和隐私遮挡允许时异步关联图片，图片失败不影响告警。三种模式均保留原有侦测、录像、索引和录像封面策略。
+- 全时和事件录像中，已启用的人形、移动、宠物或车辆首次确认命中时，通过原 MQTT 事件通道上报 `detectionTriggered`（`eventType=alert`）。同一过程持续命中或跨段只触发一次。传输重试保留原 `messageId`、时间和载荷，图片就绪不再触发告警。
+- `params` 必填 `detectionId`、`channel`（当前为 0）、`target`（`person`、`motion`、`pet`、`vehicle`）及 `occurredAt`（首次确认命中的采集时间，UTC ISO 8601，毫秒精度）。已知时携带 `recordingId`，否则省略。后续 `recordingIndexed.params.detections[]` 用同一 `detectionId` 关联各段录像。
+- 可选 `imageExpected` 表示是否已安排通知图片任务，缺省按文字处理。通知图片使用 `mediaType=notificationImage`，申请及结果只携带 `detectionId` 作为业务标识，独立于录像封面。详见[图文通知图片关联](notification-image-model.md)。
+
+**设备执行边界**
+
+- 检测依赖录像器取得采集租约。关闭录像、无卡或分析暂停时不会为通知另启分析通道。同一类别共用存在区间，人形超过 3 秒、其余类别超过 750 毫秒无命中后再次确认才分配新 ID。行为规则的瞬时标记不额外发告警。
+- 首次确认按采集 PTS 暂存，下一张追上该时刻的视频帧提供 UTC 映射。最多等待 16 条，超过时淘汰最早的待换算项。录像号未分配或不能确认跨段归属时省略。复用既有 MQTT 连接，控制回执优先，其后投递实时告警，再处理历史索引。
+- 进程内最多排队 32 条告警（含在途），满时拒收新告警并汇总计数。告警和图片结果共用一个独立的 QoS 1 在途位置，PUBACK 后释放。断线重投保留原文，重启不恢复内存队列。录像索引仍走 TF 发件箱。
+- `rich` 使用现有 `thumbnail_upload.allowed_hosts` 白名单。离线、无白名单或四个图片槽均被占用时降级为文字。单独的抓拍线程串行请求 CCP1 操作 2，时间偏差超过 1 秒或 JPEG 无效则报告失败。每槽至多持有一个 512 KiB 采集缓冲，原图不落盘，结果确认前不复用槽位。
+- 上传沿用 `getMediaUploadUrl` 和 HTTPS PUT，按 `detectionId` 申请，文件名为 `notification.jpg`。每张图片最多三轮，申请超时重用请求，授权过期换新 `reqId`。关闭相机、退出图文模式或变更遮挡会使旧任务失效，断线放弃未完成的图片。最后仅发送一次 `mediaUploadCompleted` 结果，失败不带资源引用。平台仍需支持该用途与关联校验。
+
 ### 录像与缩略图上行
 
-每个完成全时段上报 recordingIndexed，来源为 local/sd0。新录像的本地来源可附 volumeId，取写入时保存在索引中的 FAT 卷序列。全时段及跨物理段的事件录像均沿用同一已核实原卷，换卡后补发仍使用原报文。历史缺字段或归属不明时省略。detections 携带已确认的 person、vehicle、pet 在场区间，以及已配置规则命中的 behavior 和 ruleId。没有命中时为 []。目标或行为的 startAt 减段 startAt 即段内出现秒数。检测只随段末上报，每包至多 32 条检测、32 个覆盖区间和 16 KiB JSON；检测续包允许 media 为空。分包身份、原时间和字节冻结。独立 TF `.event` 发件箱在视频淘汰后仍保留未确认业务事实，上限 16384 条/64 MiB；满时拒绝新关键提交，保留旧项，不无限缓存或覆盖未确认事实。PUBACK 后才推进持久进度。
+每个完成全时段上报 recordingIndexed，来源为 local/sd0。新录像的本地来源可附 volumeId，取写入时保存在索引中的 FAT 卷序列。全时段及跨物理段的事件录像均沿用同一已核实原卷，换卡后补发仍使用原报文。历史缺字段或归属不明时省略。detections 携带已确认的 person、vehicle、pet、motion 在场区间，以及已配置规则命中的 behavior 和 ruleId。没有命中时为 []。目标或行为的 startAt 减段 startAt 即段内出现秒数。完整检测时间轴随录像段或事件窗口结束上报，每包至多 32 条检测、32 个覆盖区间和 16 KiB JSON；检测续包允许 media 为空。分包身份、原时间和字节冻结。独立 TF `.event` 发件箱在视频淘汰后仍保留未确认业务事实，上限 16384 条/64 MiB；满时拒绝新关键提交，保留旧项，不无限缓存或覆盖未确认事实。PUBACK 后才推进持久进度。
 
-缩略图只在段内真实抓取，上传前核对 PTS 属于该完成段的实际覆盖。事件录像按逻辑录像 ID 采集一张，首次失败可在后续物理段补抓。图片若跨切段返回，等待同一事件的物理分片提交，再按实际 PTS 归属。申请使用 req/resp 的 getMediaUploadUrl；[请求 Schema](../configs/products/getMediaUploadUrl.request.schema.json)将五个 payload 字段列为必填。图片按 HTTPS PUT 原始字节直传，成功后冻结 mediaUploadCompleted；失败省略 mediaRef/ranges。预留 mediaRef 不当作已生效 thumbnailRef，签名 URL 不写入属性、索引、缓存或日志。
+缩略图只在段内真实抓取，上传前核对 PTS 属于该完成段的实际覆盖。事件录像按逻辑录像 ID 采集一张，首次失败可在后续物理段补抓。图片若跨切段返回，等待同一事件的物理分片提交，再按实际 PTS 归属。申请使用 req/resp 的 getMediaUploadUrl；[请求 Schema](../configs/products/getMediaUploadUrl.request.schema.json)要求录像封面携带 `recordingId`、`mediaType=thumbnail`、`fileName`、`contentType` 和 `size`，禁止携带 `detectionId`。图片按 HTTPS PUT 原始字节直传，成功后冻结 mediaUploadCompleted；失败省略 mediaRef/ranges。预留 mediaRef 不当作已生效 thumbnailRef，签名 URL 不写入属性、索引、缓存或日志。
 
 `thumbnail_upload.allowed_hosts` 必须显式配置，缺省关闭；只接受最多四个精确 COS 桶域名。用户本轮确认的域名已放入 device.example.json。其他返回域名、HTTP、非标准端口和重定向拒绝。失败最多三次有界尝试，过期重申用新 reqId，不给原请求续期。
 

@@ -16,6 +16,10 @@
 struct cubee_hit { uint64_t pts; unsigned mask; };
 struct cubee_timeline {
     struct cubee_hit hits[32];
+    // 仅首次确认排队，和用于延长事件窗口的重复命中分开。
+    // 最多暂存四轮全类别命中，写者收到相应视频帧后立即取走。
+    struct cubee_notice notices[16];
+    unsigned waiting;
     // head 指向下一条未消费的命中。
     // seq 是本轮分析创建过的身份计数，不因事实被收走而回退。
     unsigned head, count, marks, seq;
@@ -129,6 +133,8 @@ int cubee_store_recover_trigger(struct cubee_recorder *);
 
 // 检测采集线程拥有控制通道的分析租约，完成后无论成功与否都主动释放。
 void *cubee_detector_run(void *);
+// 输入为已完成区域和跨帧过滤的类别位图，来自同一有效观察。
+void cubee_timeline_confirm(struct cubee_recorder *,uint64_t pts,unsigned mask);
 void cubee_timeline_collect(struct cubee_recorder *, struct cubee_index *, bool seal);
 // 一次只借用一帧数据。
 // 失败后必须关闭本轮写者再重新恢复。

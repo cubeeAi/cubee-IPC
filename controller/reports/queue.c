@@ -63,7 +63,9 @@ int cubee_submit(struct cubee_reports *r,const char *wire,const char *id,yyjson_
 // 后台工作者不会主动创建第二个连接。
 int cubee_reports_poll(struct cubee_reports *r,struct cubee_mqtt *client,unsigned tag)
 {
-    if (!r || !cubee_mqtt_room(client)) return 0;
+    if (!r) return 0;
+    cubee_alerts_wake(r);
+    if (!cubee_mqtt_room(client)) return 0;
     int rc = 0;
     pthread_mutex_lock(&r->lock);
     // 在途消息只能发送一次。
@@ -153,22 +155,32 @@ static int cubee_next_cover(struct cubee_reports *r)
 
 // 每五秒唤醒一次，按原始分片顺序发送。单批上限保护离线积压时的公平性。
 // 格式化接单后不再打开下一项文件，跨卡的后续提交由存储层复核。
-// 一次连接只拥有一个工作者。
+// 一次连接只拥有一个上传工作者。通知图片可提前唤醒，不能加快历史扫描频率。
 // 每次处理完有限批量后让出时间，避免积压状态下持续占用磁盘。
 static void *cubee_report_loop(void *ctx)
 {
     struct cubee_reports *r = ctx;
     const struct cubee_storage_options *o = &r->cfg->recording.storage;
+    struct timespec end = cubee_end(5);
     while (!atomic_load(&r->stop)) {
-        // 唤醒与取消使用相同条件变量。
-        // 只有退出标志会在调度期内提前结束等待。
-        struct timespec end = cubee_end(5);
+        // 通知图片复用原有请求槽，传输确认与业务授权仍由 cubee_submit 串行处理。
         pthread_mutex_lock(&r->lock);
-        while (!atomic_load(&r->stop) && !pthread_cond_timedwait(&r->changed,&r->lock,&end)) {}
+        int wait = 0;
+        while (!atomic_load(&r->stop) && !r->images_pending && !wait)
+            wait = pthread_cond_timedwait(&r->changed,&r->lock,&end);
+        bool images = r->images_pending;
+        r->images_pending = false;
         pthread_mutex_unlock(&r->lock);
+        if (atomic_load(&r->stop)) break;
+        if (images) cubee_alerts_upload(r);
+        // 连续新图也要让已到期的索引获得处理机会。
+        struct timespec now = cubee_end(0);
+        if (now.tv_sec < end.tv_sec || (now.tv_sec==end.tv_sec && now.tv_nsec<end.tv_nsec)) continue;
         // 先恢复录像索引，再处理关联封面。
         // 两类任务共用同一传输槽，不能并发抢占确认。
         for (int count = 0; count < 16 && !atomic_load(&r->stop); ++count) {
+            // 每个历史包之间处理已抓好的图片，避免等待整个离线批次。
+            cubee_alerts_upload(r);
             if (cubee_maintenance_formatting(r->jobs)) break;
             // file 和 part 始终来自同一份已经验证的待发状态。
             // 未收到确认的包不会推进磁盘计数。
@@ -183,9 +195,13 @@ static void *cubee_report_loop(void *ctx)
         // 白名单为空时不读取封面图片。
         // 即使卡上残留旧任务也不能主动连接云存储。
         if (r->cfg->host_count) {
-            for (int i = 0; i < 4 && !atomic_load(&r->stop); ++i)
+            for (int i = 0; i < 4 && !atomic_load(&r->stop); ++i) {
+                cubee_alerts_upload(r);
                 if (cubee_maintenance_formatting(r->jobs) || cubee_next_cover(r)) break;
+            }
         }
+        // 批次结束后再计时，慢速封面上传不能令后台无间隔扫描。
+        end = cubee_end(5);
     }
     return NULL;
 }
@@ -193,13 +209,15 @@ static void *cubee_report_loop(void *ctx)
 // 一个网络会话只创建一个报告工作者，初始化失败按相反顺序释放。
 // 调用方保证配置和维护对象在工作者生命周期内有效。
 // 构造完成之前不对外暴露内部对象。
-int cubee_reports_open(struct cubee_reports **out,const struct cubee_config *cfg,struct cubee_maintenance *jobs)
+int cubee_reports_open(struct cubee_reports **out,const struct cubee_config *cfg,struct cubee_maintenance *jobs,
+                       struct cubee_alerts *alerts)
 {
     struct cubee_reports *r = calloc(1,sizeof(*r));
     if (!r) return -ENOMEM;
     atomic_init(&r->stop,false);
     r->cfg = cfg;
     r->jobs = jobs;
+    r->alerts = alerts;
     // 条件变量的时间基准必须与截止时间一致。
     // 设置失败时不降级为受校时影响的系统时间。
     pthread_condattr_t attr;
@@ -214,7 +232,7 @@ int cubee_reports_open(struct cubee_reports **out,const struct cubee_config *cfg
             // 互斥量和条件变量全部成功后再启动线程。
             // 只有工作者已创建才向上层返回句柄。
             rc = pthread_create(&r->thread,NULL,cubee_report_loop,r);
-            if (!rc) { *out = r; return 0; }
+            if (!rc) { cubee_alerts_attach(r); *out = r; return 0; }
             pthread_mutex_destroy(&r->lock);
         }
         pthread_cond_destroy(&r->changed);
@@ -237,6 +255,7 @@ void cubee_reports_close(struct cubee_reports **out)
     // 等待退出时不能占用交接互斥量。
     // 线程退出后才允许销毁同步对象和回收存储。
     pthread_join(r->thread,NULL);
+    cubee_alerts_detach(r);
     pthread_cond_destroy(&r->changed);
     pthread_mutex_destroy(&r->lock);
     free(r);

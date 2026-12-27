@@ -13,6 +13,8 @@ struct cubee_settings {
     struct cubee_journal *journal;
     struct cubee_maintenance *jobs;
     struct cubee_capture *capture;
+    // 告警跨连接排队，晚于录像器退出、先于采集服务释放。
+    struct cubee_alerts *alerts;
     const char *localtime;
     // 根据同一控制状态路径派生，分别供属性快照和卡维护任务使用。
     char *path, *deletions;

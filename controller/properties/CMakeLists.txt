@@ -6,7 +6,7 @@ target_include_directories(cubee_properties PUBLIC include)
 # 配置、控制与采集接口由公开头文件使用。
 # 内部工作线程不对调用者暴露 pthread 状态。
 target_link_libraries(cubee_properties PUBLIC cubee_config cubee_control cubee_capture cubee_storage
-                      PRIVATE cubee_device cubee_fields pthread)
+                      PRIVATE cubee_device cubee_fields cubee_reports pthread)
 if(BUILD_TESTING)
     # 所有文件写入私有目录，不修改开发机系统时区。
     cubee_test(cubee-properties-test tests/state_test.c cubee_properties cubee_fields)

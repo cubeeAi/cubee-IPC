@@ -10,6 +10,8 @@
 struct cubee_properties {
     struct cubee_recording_options options;
     char zone[65], format[4], osd[9], night[9];
+    // 随属性快照原子提交，关通知不改变录像和检测许可。
+    char notification[9];
     // 许可单独保存在控制日志中，不能重复写入属性文件。
     bool camera, microphone;
 };
@@ -17,7 +19,7 @@ struct cubee_properties {
 // 每类变更具有独立的硬件操作和回滚范围。
 enum cubee_change {
     CUBEE_ZONE, CUBEE_DISPLAY, CUBEE_DETECT, CUBEE_RECORD, CUBEE_CAMERA, CUBEE_MIC,
-    CUBEE_PRIVACY, CUBEE_REGIONS
+    CUBEE_PRIVACY, CUBEE_REGIONS, CUBEE_NOTIFICATION
 };
 
 // 单通道数组按整份替换。解析返回后不保留消息中的任何指针。

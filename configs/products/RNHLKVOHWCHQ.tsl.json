@@ -977,12 +977,16 @@
           {
             "label": "文字与图片",
             "value": "rich"
+          },
+          {
+            "label": "关闭通知",
+            "value": "off"
           }
         ]
       },
       "accessMode": "rw",
       "required": false,
-      "description": "设备告警内容生成模式：textOnly为仅文字，rich为图文。消息投递与媒体访问由平台处理。",
+      "description": "设备告警内容生成模式：textOnly为仅文字，rich为图文，off为关闭。消息投递与媒体访问由平台处理。",
       "riskLevel": 0,
       "riskDescription": null,
       "requireConfirm": false,
@@ -1161,9 +1165,22 @@
           "name": "关联录像标识",
           "dataType": "string",
           "specs": {
-            "maxLength": 64
+            "maxLength": 64,
+            "minLength": 1
           },
-          "description": "原recordingIndexed的逻辑录像身份，绑定认证设备；索引与上传结果允许乱序到达。"
+          "description": "thumbnail 必填，沿用 recordingIndexed 的逻辑录像标识。notificationImage 禁止携带。",
+          "required": false
+        },
+        {
+          "name": "关联侦测标识",
+          "specs": {
+            "maxLength": 64,
+            "minLength": 1
+          },
+          "dataType": "string",
+          "required": false,
+          "identifier": "detectionId",
+          "description": "仅 notificationImage 必填，沿用同一设备 detectionTriggered 的 detectionId。其他用途禁止携带。"
         },
         {
           "identifier": "mediaType",
@@ -1174,16 +1191,25 @@
               {
                 "label": "录像事件缩略图",
                 "value": "thumbnail"
+              },
+              {
+                "label": "通知图片",
+                "value": "notificationImage"
               }
             ],
             "values": [
               {
                 "name": "录像事件缩略图",
                 "value": "thumbnail"
+              },
+              {
+                "name": "通知图片",
+                "value": "notificationImage"
               }
             ]
           },
-          "description": "可扩展用途枚举；本期仅定义thumbnail，video等类型后续另行定义协议与限制，当前不支持。"
+          "description": "thumbnail 为录像封面，notificationImage 为独立通知图片。此服务不申请视频上传地址。",
+          "required": true
         },
         {
           "identifier": "fileName",
@@ -1192,7 +1218,8 @@
           "specs": {
             "maxLength": 255
           },
-          "description": "仅用于合法扩展名校验，不接收设备目录、COS路径或对象key；实际位置由服务端生成。"
+          "description": "仅用于合法扩展名校验，不接收设备目录、COS路径或对象key；实际位置由服务端生成。",
+          "required": true
         },
         {
           "identifier": "contentType",
@@ -1201,7 +1228,8 @@
           "specs": {
             "maxLength": 100
           },
-          "description": "thumbnail沿用现有图片策略：image/jpeg、image/png、image/webp、image/gif；须与实际内容及后缀匹配。后续用途按各自规则校验。"
+          "description": "notificationImage 仅支持 image/jpeg。thumbnail 支持 image/jpeg、image/png、image/webp、image/gif。须与实际内容及后缀匹配。",
+          "required": true
         },
         {
           "identifier": "size",
@@ -1212,7 +1240,8 @@
             "max": 5242880,
             "unit": "byte"
           },
-          "description": "当前thumbnail限制1～5MiB，复用现有图片上限；按实际文件长度填写。后续增加媒体用途时再定义独立大小及传输限制。"
+          "description": "按实际文件长度填写，两种图片均为 1～5242880 字节。",
+          "required": true
         }
       ],
       "outputParams": [
@@ -1223,7 +1252,7 @@
           "specs": {
             "maxLength": 256
           },
-          "description": "服务端生成的不透明资源身份，绑定设备、recordingId、用途、类型和字节数；申请成功仅表示已预留，尚不能作为已上传封面。"
+          "description": "服务端生成的不透明资源标识，绑定可信设备、用途、相应的 recordingId 或 detectionId、文件类型和字节数。申请成功仅表示已预留，须在上传并核验后使用。"
         },
         {
           "identifier": "uploadUrl",
@@ -1323,7 +1352,7 @@
           "description": "UTC ISO8601绝对时刻；沿用现有COS签名期限。到期后以新reqId重新申请，不靠重复旧请求延长凭据。"
         }
       ],
-      "description": "设备通过 MQTT req/resp 主动调用，type=getMediaUploadUrl，参数和响应结果置于 payload。本期仅支持 mediaType=thumbnail。服务端按可信设备身份生成私有 COS 上传资源，返回 mediaRef、uploadUrl、method、headers、expiresAt。相同 reqId 与载荷重试复用原结果，不延长有效期；新申请使用新 reqId。设备直传后通过 mediaUploadCompleted 回报同一 recordingId，成功携带 mediaRef，失败携带 reason，均不带 ranges。后端校验资源归属、对象存在、类型和长度后关联封面。允许结果与索引乱序，不重复创建记录。本服务不作为下行命令或规则动作。",
+      "description": "设备通过 MQTT req/resp 主动调用，type=getMediaUploadUrl，参数和响应结果置于 payload。thumbnail 只带 recordingId，notificationImage 只带 detectionId，两者必须且只能选一。服务端按可信设备身份生成私有 COS 上传资源，返回 mediaRef、uploadUrl、method、headers、expiresAt。相同 reqId 与载荷重试复用原结果，不延长有效期。新申请使用新 reqId。设备通过 mediaUploadCompleted 回报相同用途与业务标识，成功携带 mediaRef，失败携带 reason，均不带 ranges。后端核验资源归属、对象存在、类型和长度后关联录像封面或通知图片。允许结果与索引或告警乱序，不重复创建记录。本服务不作为下行命令或规则动作。",
       "confirmText": null,
       "deprecated": false,
       "replacementPropertyIdentifier": null,
@@ -2456,9 +2485,20 @@
             "minLength": 1
           },
           "dataType": "string",
-          "required": true,
+          "required": false,
           "identifier": "recordingId",
-          "description": "原recordingIndexed的逻辑录像标识，与可信设备身份共同定位；云上传不创建新录像或检测身份。"
+          "description": "thumbnail 或 video 必填，沿用 recordingIndexed 的逻辑录像标识。notificationImage 禁止携带。"
+        },
+        {
+          "name": "关联侦测标识",
+          "specs": {
+            "maxLength": 64,
+            "minLength": 1
+          },
+          "dataType": "string",
+          "required": false,
+          "identifier": "detectionId",
+          "description": "仅 notificationImage 必填，沿用同一设备 detectionTriggered 的 detectionId。其他用途禁止携带。"
         },
         {
           "name": "媒体类型",
@@ -2471,6 +2511,10 @@
               {
                 "label": "缩略图",
                 "value": "thumbnail"
+              },
+              {
+                "label": "通知图片",
+                "value": "notificationImage"
               }
             ]
           },
@@ -2505,7 +2549,7 @@
           "dataType": "string",
           "required": false,
           "identifier": "mediaRef",
-          "description": "上传成功时必填，失败时省略；云端逻辑视频或缩略图资源标识，不含签名URL或访问凭据。同一逻辑视频的已上传单元关联同一云端视频资源。"
+          "description": "成功时必填，失败时省略。表示视频、录像封面或通知图片的资源标识，不含签名 URL 或访问凭据。同一逻辑视频的已上传单元关联同一云端视频资源。"
         },
         {
           "name": "该来源实际可回放区间",
@@ -2541,7 +2585,7 @@
           "dataType": "array",
           "required": false,
           "identifier": "ranges",
-          "description": "video上传成功时必填，1～32个实际可播的左闭右开UTC区间；thumbnail成功或上传失败时省略。长录像可按已完成的上传单元增量补充，同一recordingId/mediaRef下取已确认区间并集，不能跨缺口。"
+          "description": "video上传成功时必填，1～32个实际可播的左闭右开UTC区间；图片上传成功或上传失败时省略。长录像可按已完成的上传单元增量补充，同一recordingId/mediaRef下取已确认区间并集，不能跨缺口。"
         },
         {
           "name": "失败原因",
@@ -2555,8 +2599,93 @@
           "description": "上传失败时必填，成功时省略；稳定的失败原因码或简短原因，不含凭据和敏感载荷。"
         }
       ],
-      "description": "录像或缩略图上传获得真实最终结果后上报，使用原recordingId关联recordingIndexed，不重新创建录像或检测。success必须有mediaRef；video成功还必须有1～32个实际ranges，thumbnail成功不携带视频区间；failure必须有reason并省略mediaRef/ranges。单包完整UTF-8 JSON不超过16KiB；长录像按已完成上传单元有界上报，同一云视频资源的已确认区间增量合并，不覆盖或清空已有副本。不同结果使用不同messageId，同一结果重传保留身份、原时间与载荷。结果可早于索引到达，按可信设备身份和recordingId关联；失败不移除已成功的本地或云端来源，迟到结果不能复活已失效资源。云服务自行生成的事实走内部可信链路，不伪装设备MQTT；本模型不代表云上传、过期清理或投影已实现。",
+      "description": "thumbnail、video 仅用 recordingId 关联录像，notificationImage 仅用 detectionId 关联同一设备的侦测告警，两个标识必须且只能提供一个。通知图片每次侦测最多关联一张，最终失败也回报，不修改封面、不新增录像、检测或告警。success 必须有 mediaRef 并省略 reason，仅 video 成功时必须提供 1～32 个实际 ranges，图片禁止携带 ranges。failure 必须有 reason 并省略 mediaRef 和 ranges。单包完整 UTF-8 JSON 不超过 16KiB。长录像按已完成上传单元有界上报，同一云视频资源的已确认区间增量合并，不覆盖或清空已有副本。不同结果使用不同 messageId，同一结果重传保留身份、原时间与载荷。结果可早于索引或告警到达，按可信设备、用途及对应标识关联。失败不移除已成功的资源，迟到结果不能复活已失效资源。云服务自行生成的事实走内部可信链路，不伪装设备 MQTT。本模型不代表云上传、过期清理或投影已实现。",
       "sortOrder": 20
+    },
+    {
+      "identifier": "detectionTriggered",
+      "name": "实时侦测告警",
+      "eventType": "alert",
+      "outputParams": [
+        {
+          "name": "一次检测过程的稳定标识",
+          "specs": {
+            "maxLength": 64,
+            "minLength": 1
+          },
+          "dataType": "string",
+          "required": true,
+          "identifier": "detectionId"
+        },
+        {
+          "name": "视频通道",
+          "specs": {
+            "max": 15,
+            "min": 0
+          },
+          "dataType": "int",
+          "required": true,
+          "identifier": "channel",
+          "description": "当前单通道设备固定为 0。"
+        },
+        {
+          "name": "检测目标",
+          "specs": {
+            "enumItems": [
+              {
+                "label": "移动",
+                "value": "motion"
+              },
+              {
+                "label": "人形",
+                "value": "person"
+              },
+              {
+                "label": "宠物",
+                "value": "pet"
+              },
+              {
+                "label": "车辆",
+                "value": "vehicle"
+              }
+            ]
+          },
+          "dataType": "enum",
+          "required": true,
+          "identifier": "target"
+        },
+        {
+          "name": "侦测发生时间",
+          "specs": {
+            "maxLength": 32
+          },
+          "dataType": "string",
+          "required": true,
+          "identifier": "occurredAt",
+          "description": "首次确认命中的采集时间，采用 UTC ISO 8601 毫秒格式，与录像时间轴一致。"
+        },
+        {
+          "name": "逻辑录像标识",
+          "specs": {
+            "maxLength": 64,
+            "minLength": 1
+          },
+          "dataType": "string",
+          "required": false,
+          "identifier": "recordingId",
+          "description": "已知时携带，尚未分配时省略，后续通过 detectionId 关联录像。"
+        },
+        {
+          "name": "已安排通知图片",
+          "specs": {},
+          "dataType": "bool",
+          "required": false,
+          "identifier": "imageExpected",
+          "description": "true 表示已安排通知图片任务，图片尚未确认可用。false 或缺省按文字处理。此字段不授予上传或查看权限。"
+        }
+      ],
+      "description": "已启用的目标首次确认命中时上报，同一侦测过程持续命中或跨录像段只触发一次，复用 recordingIndexed 中的 detectionId。通知模式为 off 时不上报，图文模式不等待图片上传。图片结果通过 mediaUploadCompleted 按 detectionId 关联，不重复触发告警。",
+      "sortOrder": 30
     }
   ]
 }

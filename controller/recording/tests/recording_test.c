@@ -333,6 +333,81 @@ static void cubee_test_event(void)
     cubee_test_reset();
 }
 
+// 回调只记录确认时刻，不读取活动索引。下方用正式发件箱独立核对两条链路。
+struct cubee_alarm_test {
+    unsigned count;
+    uint64_t policy;
+    char ids[4][65], occurred[25];
+};
+
+// 零表示关闭期间即使目标持续出现也不生成待补发任务。
+static uint64_t cubee_test_policy(void *ctx)
+{
+    return ((struct cubee_alarm_test *)ctx)->policy;
+}
+
+// 目标顺序和首次确认时间与录像时间轴的输入保持一致。
+static void cubee_test_notice(void *ctx,const struct cubee_notice *v,const char *occurred,const char *recording)
+{
+    struct cubee_alarm_test *a = ctx;
+    const char *targets[] = {"person","vehicle","pet","motion"};
+    unsigned i = a->count++%4;
+    assert(EQ(v->target,targets[i]) && v->policy==a->policy);
+    // 只有第一组确认可能早于文件分配。再次确认必须使用新身份。
+    if (a->count<=4) {
+        strcpy(a->ids[i],v->detection);
+        strcpy(a->occurred,occurred);
+    } else {
+        assert(!EQ(a->ids[i],v->detection));
+        assert(*recording);
+    }
+}
+
+// 从过滤完成的四类目标出发，经过真实写者、跨段和最终索引。
+// 关闭期间保留检测，再开启也不能把持续在场误认为首次出现。
+static void cubee_test_alerts(bool event,bool enabled)
+{
+    struct cubee_recorder *r = cubee_test_writer(event,false);
+    struct cubee_alarm_test a = {.policy=enabled};
+    r->opt.notice_policy = cubee_test_policy;
+    r->opt.notice_context = &a;
+    r->opt.notify = cubee_test_notice;
+    r->opt.post_record_sec = 10;
+    r->detecting = true;
+    int64_t utc = cubee_record_now()/1000*1000-2*US;
+    // 每帧都是关键帧，十六帧后进入第二个物理文件。
+    // 直至切段之后才移走目标，跨段仍是第一次确认的身份。
+    for (unsigned i=0; i<22; ++i) {
+        if (i==4) a.policy=1;
+        cubee_timeline_confirm(r,US+i*64000,15);
+        cubee_test_frame(r,utc,i,false);
+        assert(a.count==(enabled ? 4u : 0u));
+    }
+    char first[4][65], when[25];
+    assert(!cubee_iso(when,utc));
+    if (enabled) assert(EQ(a.occurred,when));
+    for (unsigned i=0; i<4; ++i) {
+        strcpy(first[i],r->timeline.active[i+1].id);
+        if (enabled) assert(EQ(first[i],a.ids[i]));
+    }
+    // 三秒以上无命中后所有类别都应该重新触发。窗口尾录仍然有效。
+    for (unsigned i=22; i<=70; ++i) {
+        cubee_timeline_confirm(r,US+i*64000,i==70 ? 15 : 0);
+        cubee_test_frame(r,utc,i,false);
+    }
+    assert(a.count==(enabled ? 8u : 4u));
+    assert(!cubee_engine_finish(r,event ? "event_end" : "stop"));
+    char file[65], *json;
+    unsigned part;
+    assert(!cubee_recording_report(&storage,file,&part,&json));
+    // 同一批检测即使没有生成告警也必须出现在录像索引。
+    assert(strstr(json,when));
+    for (unsigned i=0; i<4; ++i) assert(strstr(json,first[i]));
+    free(json);
+    cubee_test_close(r);
+    cubee_test_reset();
+}
+
 // 模拟已提交后掉电且部分尾部未提交，恢复只保留有效 GOP。
 static void cubee_test_recovery(void)
 {
@@ -718,6 +793,11 @@ int main(void)
     cubee_test_event();
     cubee_test_recovery();
     cubee_test_detection();
+    // 四类目标与两种录像模式共用确认逻辑，分别覆盖启用及中途恢复。
+    cubee_test_alerts(true,true);
+    cubee_test_alerts(true,false);
+    cubee_test_alerts(false,true);
+    cubee_test_alerts(false,false);
     cubee_test_cover();
     cubee_test_long_event();
     cubee_test_media_changed();

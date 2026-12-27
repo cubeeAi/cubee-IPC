@@ -12,7 +12,7 @@
 // 可靠发布标记只在当前连接有效，不作为平台消息字段传输。
 enum cubee_sender {
     CUBEE_REPLY = 1, CUBEE_MAINTENANCE, CUBEE_VERSION, CUBEE_CAPABILITY, CUBEE_REPORT,
-    CUBEE_OTA, CUBEE_OTA_REPLAY
+    CUBEE_OTA, CUBEE_OTA_REPLAY, CUBEE_ALERT
 };
 
 struct cubee_export;

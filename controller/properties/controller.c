@@ -1,5 +1,6 @@
 // 所有写属性命令在 MQTT 线程接单，执行线程只负责一项已经确认的工作。
 #include "private.h"
+#include "cubee_reports.h"
 
 // 格式化只能在录像器完全归还写入目录后执行。
 // 维护服务仅在暂停成功且终态已提交后请求恢复，实际录制状态取自提交的快照。
@@ -79,6 +80,10 @@ static int cubee_start(struct cubee_settings *s)
     // 卡暂时拔出不应移除历史管理和重试能力。
     s->storage = !cubee_recording_validate(&s->active.options);
     if (s->storage) {
+        // 先恢复通知策略，再允许观察线程启动检测。无白名单时仍可发文字。
+        rc = cubee_alerts_open(&s->alerts,s->capture,cfg->host_count>0);
+        if (rc) return rc;
+        cubee_alerts_configure(s->alerts,s->current.notification,s->current.camera,s->current.options.privacy_epoch);
         // 维护服务复制回调表，回调中的协调器指针要存活到关闭维护服务以后。
         // 恢复格式化作业可能早于下面的观察者启动。
         const struct cubee_maintenance_hooks hooks = {s,cubee_remove,cubee_pause,cubee_resume};
@@ -161,6 +166,8 @@ int cubee_settings_close(struct cubee_settings **out)
     cubee_maintenance_close(&s->jobs);
     // 录像、维护和观看都归还租约后才释放采集服务。
     // 即使录像收尾失败，也必须继续尝试停止采集。
+    // 观察者和录像器不再入队，等待正在进行的截图归还采集引用。
+    cubee_alerts_close(s->alerts);
     int stopped = cubee_capture_free(&s->capture);
     pthread_mutex_destroy(&s->status);
     pthread_mutex_destroy(&s->writer);
@@ -236,6 +243,8 @@ static int cubee_advance(struct cubee_settings *s, bool live_active)
             // 不能用本次运行状态跳过持久撤销，重复设置同值由日志内部消除。
             rc = cubee_camera_set(s->journal,false);
             s->current.camera = false;
+            // 撤销相机许可立即取消旧图，不能等待直播停止或录像收尾。
+            cubee_alerts_configure(s->alerts,s->current.notification,false,s->current.options.privacy_epoch);
             // 直播租约尚未释放时只有关闭意图已经提交。
             // 下一次轮询继续等候，不提前停掉共享录像服务。
             if (rc || live_active) return rc;
@@ -277,6 +286,8 @@ static int cubee_advance(struct cubee_settings *s, bool live_active)
         // 许可重新开启时在此提交用户意愿，前面的媒体自检不能代替日志。
         s->current = s->candidate;
         if (s->kind==CUBEE_CAMERA && s->current.camera) rc = cubee_camera_set(s->journal,true);
+        if (!rc && s->kind==CUBEE_CAMERA && s->current.camera)
+            cubee_alerts_configure(s->alerts,s->current.notification,true,s->current.options.privacy_epoch);
         if (s->kind==CUBEE_MIC && s->current.microphone) rc = cubee_microphone_set(s->journal,true);
         if (rc) return rc;
     }
@@ -303,6 +314,7 @@ int cubee_settings_poll(struct cubee_settings *s, bool live_active)
 }
 
 // 主线程借用的访问器不跨线程持有活动录像器指针。
+struct cubee_alerts *cubee_settings_alerts(struct cubee_settings *s) { return s ? s->alerts : NULL; }
 struct cubee_capture *cubee_settings_capture(struct cubee_settings *s) { return s ? s->capture : NULL; }
 struct cubee_maintenance *cubee_settings_jobs(struct cubee_settings *s) { return s ? s->jobs : NULL; }
 // 返回的是只读设备路径，与当前是否插卡分别判断。

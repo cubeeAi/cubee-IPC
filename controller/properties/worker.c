@@ -1,5 +1,6 @@
 // 工作线程处理慢速设备操作，MQTT 线程只交接不可变的候选状态。
 #include "private.h"
+#include "cubee_reports.h"
 #include "cubee_zone.h"
 #include <time.h>
 
@@ -79,6 +80,10 @@ int cubee_recorder_apply(struct cubee_settings *s, const struct cubee_properties
     // 设备持久化的是用户选择，运行时另算实际可用音轨。
     // 重开麦克风时仍能恢复先前的录音意图。
     s->runtime = p->options;
+    // 工作线程只借用稳定的队列，不读取协调器正在替换的属性副本。
+    s->runtime.notice_context = s->alerts;
+    s->runtime.notice_policy = cubee_alerts_policy;
+    s->runtime.notify = cubee_alerts_push;
     s->runtime.audio = p->microphone && p->options.audio;
     if (s->runtime.auto_mount) {
         // 格式化后卷序号可能已经变化，读取维护服务的已提交身份。
@@ -211,6 +216,8 @@ static int cubee_regions_apply(struct cubee_settings *s, const struct cubee_prop
         rc = cubee_properties_save(s->path,p);
         // 改名后同步目录也可能失败，必须恢复旧文件才能继续对外供帧。
         if (rc && cubee_properties_save(s->path,old)) rc = -EUCLEAN;
+        // 与封面同时切换遮挡代际，旧任务即使已获上传授权也不可再发送。
+        if (privacy && !rc) cubee_alerts_configure(s->alerts,p->notification,p->camera,p->options.privacy_epoch);
         if (privacy) cubee_cover_policy_end(rc ? old->options.privacy_epoch : p->options.privacy_epoch);
     }
     if (rc) {
@@ -270,6 +277,13 @@ void *cubee_property_thread(void *ctx)
     case CUBEE_PRIVACY:
     case CUBEE_REGIONS:
         rc = cubee_regions_apply(s,p);
+        break;
+    // 通知策略没有硬件副作用，原子保存后才对新命中可见。
+    // 同一属性重写不更换代际，写盘失败时恢复上次确认值。
+    case CUBEE_NOTIFICATION:
+        rc = cubee_properties_save(s->path,p);
+        if (!rc) cubee_alerts_configure(s->alerts,p->notification,p->camera,p->options.privacy_epoch);
+        else if (cubee_properties_save(s->path,&s->active)) rc = -EUCLEAN;
         break;
     // 实时检测先等待录像器确认，再提交用户属性。
     // 写盘失败时恢复上一次已确认的检测策略。

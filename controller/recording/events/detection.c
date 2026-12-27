@@ -321,6 +321,15 @@ static int cubee_observe(struct cubee_recorder *r, struct cubee_filter *f, const
         }
         f->samples = 0;
     }
+    cubee_timeline_confirm(r,pts,mask);
+    return 0;
+}
+
+// 仅在持有时间轴锁时调用。过滤后的掩码同时驱动存在区间、实时通知和事件窗口。
+// 空掩码也要推进超时，否则离开后的首次命中会沿用旧身份。
+void cubee_timeline_confirm(struct cubee_recorder *r,uint64_t pts,unsigned mask)
+{
+    struct cubee_timeline *t = &r->timeline;
     // 同类目标共用一个存在区间。
     // 人物短时遮挡允许更长的接续时间。
     for (unsigned i = 1; i <= 4; ++i) {
@@ -332,8 +341,25 @@ static int cubee_observe(struct cubee_recorder *r, struct cubee_filter *f, const
             memset(m,0,sizeof(*m));
         }
         if (!(mask&(1u<<(i-1)))) continue;
-        if (!*m->id) *m = cubee_new_mark(t,i,pts,NULL);
-        else m->last = pts;
+        if (*m->id) {
+            m->last = pts;
+            continue;
+        }
+        *m = cubee_new_mark(t,i,pts,NULL);
+        // 只对存在过程发一次告警。越线等独立瞬时标记不再派生同类提醒。
+        // 不依赖事件录像的 hits，关闭通知时仍完整保留上面的标记。
+        uint64_t policy = r->opt.notice_policy ? r->opt.notice_policy(r->opt.notice_context) : 0;
+        if (!policy) continue;
+        // 视频消费停滞时优先最近命中，不能阻塞检测或覆盖录像事实。
+        if (t->waiting == COUNT(t->notices)) {
+            --t->waiting;
+            memmove(t->notices,t->notices+1,t->waiting*sizeof(*t->notices));
+        }
+        struct cubee_notice *notice = &t->notices[t->waiting++];
+        notice->pts = pts;
+        notice->policy = policy;
+        strcpy(notice->detection,m->id);
+        strcpy(notice->target,m->target);
     }
     // 连续录像仅记录检测事实，无需待触发队列。
     // 事件队列溢出时保留更接近当前画面的命中。
@@ -341,7 +367,6 @@ static int cubee_observe(struct cubee_recorder *r, struct cubee_filter *f, const
         if (t->count == 32) { t->head = (t->head+1)%32; --t->count; }
         t->hits[(t->head+t->count++)%32] = (struct cubee_hit){pts,mask};
     }
-    return 0;
 }
 
 // 时间轴裁剪在写者线程进行，检测工作线程不会等待磁盘操作。

@@ -2,6 +2,13 @@
 #include "state.h"
 #include "cubee_zone.h"
 
+// 写属性和重启加载使用同一枚举，显式空值或非字符串不能当成关闭。
+static bool cubee_notification_valid(const char *s)
+{
+    // 平台枚举区分大小写，最长的 textOnly 占八个字节，目标数组另留终止符。
+    return s && (!strcmp(s,"off") || !strcmp(s,"textOnly") || !strcmp(s,"rich"));
+}
+
 // JSON 子树仅借用到本次调用结束，录像设置只保留值和稳定的模式常量。
 static int cubee_settings(yyjson_val *v, struct cubee_properties *p, bool detection)
 {
@@ -78,6 +85,11 @@ int cubee_properties_patch(struct cubee_properties *p, yyjson_val *payload, enum
         // 旧文件可能尚无时间格式，首次设置叠加方式时补齐。
         // 已经明确选择的小时制不得被覆盖。
         if (!*p->format) strcpy(p->format,"24h");
+    } else if (!strcmp(key,"notificationMode")) {
+        if (!cubee_notification_valid(s)) return -EINVAL;
+        // 独立提交，不借用显示或录像设置的重启流程。
+        *kind = CUBEE_NOTIFICATION;
+        strcpy(p->notification,s);
     } else if (!strcmp(key,"nightVisionMode")) {
         if (!s || (strcmp(s,"infrared") && strcmp(s,"off") && strcmp(s,"color"))) return -EINVAL;
         // 识别已知模式后返回能力不足，让平台和错误枚举值区分。
@@ -93,7 +105,7 @@ int cubee_properties_load(const char *path, const struct cubee_config *cfg, stru
     // 本地录像选项仍提供固定路径、卷身份和资源预算。
     // 用户属性只覆盖可远程修改的字段。
     *p = (struct cubee_properties){.options=cfg->recording,.zone="Asia/Shanghai",
-                                  .format="24h",.osd="timeLogo"};
+                                  .format="24h",.osd="timeLogo",.notification="off"};
     // 只有具备目标主机白名单才为缩略图上传打开相关选项。
     // 不会从恢复文件里扩大上传范围。
     p->options.cover = cfg->host_count > 0;
@@ -118,12 +130,15 @@ int cubee_properties_load(const char *path, const struct cubee_config *cfg, stru
     const char *format = cubee_optional(obj,"timeFormat",3);
     const char *zone = cubee_optional(obj,"timeZone",64);
     const char *osd = cubee_optional(obj,"osdMode",8);
+    // 只有旧快照缺少字段时才继承关闭默认值。
+    const char *mode = yyjson_obj_get(obj,"notificationMode") ? cubee_text(obj,"notificationMode",8) : "off";
     const char *night = cubee_optional(obj,"nightVisionMode",8);
     uint64_t schema = yyjson_get_uint(yyjson_obj_get(obj,"schemaVersion"));
     // 旧版无 osdMode 时按小时制存在与否恢复。
     // 明确的 null 或空字符串不等同于省略。
     if (!CUBEE_KEYS(obj,"schemaVersion","recordingSettings","detectionSettings","timeZone",
-                    "timeFormat","osdMode","nightVisionMode","privacyZones","detectionZones","privacyEpoch") ||
+                    "timeFormat","osdMode","nightVisionMode","privacyZones","detectionZones","privacyEpoch","notificationMode") ||
+        !cubee_notification_valid(mode) ||
         (schema != 1 && schema != 2) ||
         !zone || (*zone && !cubee_zone_data(zone,NULL)) || !format ||
         (*format && strcmp(format,"12h") && strcmp(format,"24h")) || !osd ||
@@ -155,6 +170,8 @@ int cubee_properties_load(const char *path, const struct cubee_config *cfg, stru
         strcpy(p->format,format);
         strcpy(p->osd,*osd ? osd : *format ? "time" : "off");
         strcpy(p->night,night);
+        // 加载和写入复用同一字段，后续修改其他属性时须原样带回。
+        strcpy(p->notification,mode);
     }
     yyjson_doc_free(doc);
     return rc;
@@ -211,6 +228,8 @@ char *cubee_properties_json(const struct cubee_properties *p, bool telemetry)
         cubee_regions_write(d,obj,&p->options.zones,false) &&
         yyjson_mut_obj_add_str(d,obj,"timeZone",p->zone) &&
         yyjson_mut_obj_add_str(d,obj,"osdMode",p->osd) &&
+        // 持久化和遥测在此共用一处取值，增量比较也能看到模式变化。
+        yyjson_mut_obj_add_str(d,obj,"notificationMode",p->notification) &&
         (!*p->format || yyjson_mut_obj_add_str(d,obj,"timeFormat",p->format)) &&
         (!*p->night || yyjson_mut_obj_add_str(d,obj,"nightVisionMode",p->night));
     // 上报真实隐私开关，持久文件只记录自身的版本。

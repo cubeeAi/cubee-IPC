@@ -53,6 +53,7 @@ static int cubee_confirm(struct cubee_runtime *r, const struct cubee_message *m)
     case CUBEE_OTA: rc=cubee_ota_confirm(r); break;
     case CUBEE_OTA_REPLAY: break;
     // 录像上报按当前活动任务确认，不能误清设备版本。
+    case CUBEE_ALERT: cubee_alerts_confirm(r->reports); break;
     case CUBEE_REPORT: cubee_reports_confirm(r->reports); break;
     // 版本信息在确认前保留原始序列化结果，不能跨重试更新时间戳。
     case CUBEE_VERSION: free(r->version); r->version = NULL; break;
@@ -121,7 +122,7 @@ static int cubee_session(struct cubee_runtime *r)
     r->sample = 0;
     // 仅在具备存储维护功能时启动录像事件上报。
     // 上传线程的生存期不超过本次连接。
-    if (r->jobs && (rc=cubee_reports_open(&r->reports,r->cfg,r->jobs))) return rc;
+    if (r->jobs && (rc=cubee_reports_open(&r->reports,r->cfg,r->jobs,cubee_settings_alerts(r->settings)))) return rc;
     while (!cubee_stop) {
         // 同一轮所有截止时间共用一次单调时钟采样。
         now = cubee_monotonic_ms();
@@ -130,6 +131,9 @@ static int cubee_session(struct cubee_runtime *r)
         rc = cubee_ota_poll(r);
         if (rc) return rc;
         rc = cubee_dispatch_poll(r);
+        if (rc) return rc;
+        // 控制回执优先，实时消息先于普通遥测及历史录像发送。
+        rc = cubee_alerts_poll(r->reports,r->client,CUBEE_ALERT);
         if (rc) return rc;
         // 发送窗口满时等待 PUBACK，不消耗业务重试额度。
         if (now >= r->retry && cubee_mqtt_room(r->client)) {
