@@ -2676,15 +2676,15 @@
           "description": "已知时携带，尚未分配时省略，后续通过 detectionId 关联录像。"
         },
         {
-          "name": "已安排通知图片",
+          "name": "通知图片已上传",
           "specs": {},
           "dataType": "bool",
           "required": false,
           "identifier": "imageExpected",
-          "description": "true 表示已安排通知图片任务，图片尚未确认可用。false 或缺省按文字处理。此字段不授予上传或查看权限。"
+          "description": "true 表示设备已成功上传通知图片，并已上报同一 detectionId 的成功结果。false 或缺省按文字处理。旧版 0.3.66 的 true 仅表示已安排图片任务，仍须核验上传结果。此字段不授予上传或查看权限。"
         }
       ],
-      "description": "已启用的目标首次确认命中时上报，同一侦测过程持续命中或跨录像段只触发一次，复用 recordingIndexed 中的 detectionId。通知模式为 off 时不上报，图文模式不等待图片上传。图片结果通过 mediaUploadCompleted 按 detectionId 关联，不重复触发告警。",
+      "description": "首次确认命中时记录 occurredAt，持续命中或跨段只告警一次，与 recordingIndexed 共用 detectionId。off 不上报，textOnly 直接报文字。rich 先抓拍上传并上报 mediaUploadCompleted，收到 MQTT PUBACK 后再上报 detectionTriggered。上传成功时 imageExpected=true，抓拍、授权或上传失败时降级为文字，置 false。未安排图片任务时直接报文字。",
       "sortOrder": 30
     }
   ]

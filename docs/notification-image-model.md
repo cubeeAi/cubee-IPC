@@ -12,14 +12,14 @@
 
 | 定义 | 参数位置 | 字段 | 类型与约束 |
 |---|---|---|---|
-| `detectionTriggered` · alert | outputParams | 新增 `imageExpected` | bool，可选。true 表示本次已安排通知图片任务，尚未确认图片可用。false 或缺省只按文字处理 |
+| `detectionTriggered` · alert | outputParams | 新增 `imageExpected` | bool，可选。true 表示通知图片已上传成功且设备已上报成功结果。false 或缺省只按文字处理 |
 | `getMediaUploadUrl` · async | inputParams | `mediaType` | 必填，保留 `thumbnail`，新增 `notificationImage`（通知图片） |
 | 同上 | inputParams | 新增 `detectionId`，调整 `recordingId` 说明 | string，1～64 字符，按用途二选一 |
 | 同上 | outputParams | `mediaRef` | 保留原字段和结构，描述改为绑定可信设备、用途、相应业务 ID、文件类型和字节数 |
 | `mediaUploadCompleted` · info | outputParams | `mediaType` | 必填，保留 `thumbnail` 和 `video`，新增 `notificationImage` |
 | 同上 | outputParams | 新增 `detectionId`，将 `recordingId` 的全局必填改为条件必填 | string，1～64 字符，按用途二选一。更新 `mediaRef` 和事件说明以覆盖通知图片 |
 
-`imageExpected` 记录触发时的决定。平台无需根据可能已变化的设备属性猜测本次是否会有图片。该字段不授予上传或查看权限，也不要求等待图片才能处理告警。
+图片上传申请使用首次命中时生成的 `detectionId`，申请时尚无 `detectionTriggered`。设备按本次上传的最终结果设置 `imageExpected`。该字段不授予上传或查看权限，不能代替对象核验。
 
 ### 按用途校验
 
@@ -39,19 +39,7 @@
 
 以下只展示业务对象。外层保留原 MQTT 事件信封和 req/resp 信封，事件时间戳为毫秒，申请的 `ts` 为秒。
 
-**1. 立即发送 `detectionTriggered.params`**　此时尚未分配录像号。
-
-```json
-{
-  "detectionId": "det-demo-1",
-  "channel": 0,
-  "target": "person",
-  "occurredAt": "2026-12-27T08:00:00.123Z",
-  "imageExpected": true
-}
-```
-
-**2. 异步申请 `getMediaUploadUrl.payload`**　文件长度取实际 JPEG 字节数。
+**1. 抓拍后申请 `getMediaUploadUrl.payload`**　文件长度取实际 JPEG 字节数。
 
 ```json
 {
@@ -63,7 +51,7 @@
 }
 ```
 
-**3. 上报 `mediaUploadCompleted.params`**　实际 PUT 成功后回报授权中的资源标识。申请时预留的标识本身不能证明文件可用。
+**2. 上报 `mediaUploadCompleted.params`**　实际 PUT 成功后回报授权中的资源标识。申请时预留的标识本身不能证明文件可用。
 
 ```json
 {
@@ -74,7 +62,19 @@
 }
 ```
 
-若任务最终失败，第三步改用以下报文。抓拍失败、授权被拒或上传前隐私策略变化也能结束这次等待，即使尚未获得资源标识。
+**3. 发送 `detectionTriggered.params`**　收到上述结果的 MQTT PUBACK 后才发送告警，保留首次命中的时间与标识。成功示例如下，未分配录像号时省略 `recordingId`。
+
+```json
+{
+  "detectionId": "det-demo-1",
+  "channel": 0,
+  "target": "person",
+  "occurredAt": "2026-12-27T08:00:00.123Z",
+  "imageExpected": true
+}
+```
+
+**失败降级**　抓拍失败、授权被拒、上传中断或重试耗尽时，第二步上报失败结果，第三步使用同一侦测身份并将 `imageExpected` 设为 false，只发一条文字告警。若连结果都无法编码，直接保留文字告警。
 
 ```json
 {
@@ -87,7 +87,7 @@
 
 ## 模式、时序与隐私
 
-- `off` 不产生新告警或通知图片任务，重新开启不补发。`textOnly` 发送文字告警，`imageExpected=false`。`rich` 在允许抓拍且成功安排任务时置 true，不能安排时直接发文字。三个模式都不改变普通封面策略。
+- `off` 不产生新告警或通知图片任务，重新开启不补发。`textOnly` 发送文字告警，`imageExpected=false`。`rich` 仅在 PUT 返回 2xx 并已上报成功结果后置 true。离线、无上传白名单或图片槽已满时不安排任务，直接生成文字告警，不上报图片结果。三个模式都不改变普通封面策略。
 - 抓拍取本次确认命中附近、经过隐私遮挡的真实画面，不挪用其他时刻的封面。上传前重新核对摄像头许可、当前通知模式、隐私策略版本和上传授权。许可收回、退出 rich 或遮挡规则变化时取消尚未上传的旧图，已承诺的任务回报失败。重新开启不重传旧图。
 - 同一告警只发一次 `alert`，图片结果始终为 `info`。同一申请重传保持 `reqId`、时间和内容，地址过期后换新 `reqId`，保留 `detectionId`。有限重试结束后只报一次最终结果。告警与结果各有独立 `messageId`，各自重传时保留原时间、身份及完整报文。
 - 平台按可信租户、设备、用途和侦测 ID 核对授权及对象，验证文件存在、类型和长度后才允许展示。结果先到时仅在有界期限内暂存，关联到同一条 `imageExpected=true` 的告警后才可见。孤立结果不创建告警。图片不可用或等待超时保留文字，后续有效图片仅更新原记录，不产生第二次提醒。
@@ -97,12 +97,14 @@
 
 [现有授权入口](https://github.com/cubeeAi/AiBot/blob/master/cubee-core-parent/cubee-core-device/src/main/java/com/cubee/core/device/application/DeviceRequestService.java) 走录像缩略图服务，[结果处理](https://github.com/cubeeAi/AiBot/blob/master/cubee-core-parent/cubee-core-device/src/main/java/com/cubee/core/device/application/recording/RecordingProjectionService.java) 进入录像解析。后台需先按用途分流通知图片，再执行各自的身份校验，避免通知结果写入录像表。仅更新 TSL 无法启用此链路。
 
-启用固件的通知图片功能前，接收端须兼容旧报文与新分支。旧设备缺少 `imageExpected` 时保持文字行为。新设备遇到不支持新用途的后台时保留文字告警，禁止改用 `thumbnail` 代传。回退时先停用通知图片发送，保留对在途结果的兼容。
+启用固件的通知图片功能前，接收端须兼容旧报文与新分支。旧设备缺少 `imageExpected` 时保持文字行为。0.3.66 先发告警，true 仅代表已安排任务，须兼容结果晚到。0.3.67 起先发结果，PUBACK 仅确认 MQTT 投递，不能代替对象核验。新设备遇到不支持新用途的后台时保留文字告警，禁止改用 `thumbnail` 代传。回退时先停用通知图片发送，保留对在途结果的兼容。
 
 | 场景 | 预期 |
 |---|---|
 | 无录像号、同段两次命中、一次命中跨两段 | 可先关联通知图、两次各有独立图片、跨段只关联一次 |
 | 同时存在录像封面和通知图 | 各自更新，任一方失败不影响另一方 |
+| 等待授权或 PUT 进行中 | 不发送该侦测的告警，其他文字告警仍可发送 |
+| PUT 成功或失败 | 先报成功或失败结果，收到 PUBACK 后只发一条对应的图文或文字告警 |
 | 结果先到、事件重投、过期重申、失败迟到 | 一条告警，最多一张有效图片，不重复提醒 |
 | 缺少身份、双身份、跨设备或跨用途引用、文件不符 | 拒绝关联，禁止展示 |
 | 关闭通知、仅文字、隐私变化、抓拍失败、网络超时 | 按模式停止或降级，录像索引保持原有行为 |

@@ -195,18 +195,18 @@ CIPC 音频端点新增 kind=9（四字节代际 + 标准 ADTS）、op=3（录�
 
 小瞳通过 `writeProperty` 设置 `notificationMode`，支持 `off`、`textOnly` 和 `rich`。首次安装或旧属性文件缺少字段时默认 `off`。非法类型或枚举返回 `BAD_PAYLOAD`，保留已确认值。通知策略在属性文件提交成功后生效，不重启录像器。见 [#6](https://github.com/cubeeAi/cubee-IPC/issues/6)。
 
-- `off` 停止产生新告警，重新开启后不补发关闭期间的命中。`textOnly` 只发事件，不为通知额外抓拍或上传。`rich` 先发事件，授权和隐私遮挡允许时异步关联图片，图片失败不影响告警。三种模式均保留原有侦测、录像、索引和录像封面策略。
-- 全时和事件录像中，已启用的人形、移动、宠物或车辆首次确认命中时，通过原 MQTT 事件通道上报 `detectionTriggered`（`eventType=alert`）。同一过程持续命中或跨段只触发一次。传输重试保留原 `messageId`、时间和载荷，图片就绪不再触发告警。
+- `off` 停止产生新告警，重新开启后不补发关闭期间的命中。`textOnly` 只发事件，不为通知额外抓拍或上传。`rich` 先抓拍并上传，再按最终结果发送一条图文或文字告警。三种模式均保留原有侦测、录像、索引和录像封面策略。
+- 全时和事件录像中，已启用的人形、移动、宠物或车辆首次确认命中时记录时间和身份，按通知模式通过原 MQTT 事件通道上报 `detectionTriggered`（`eventType=alert`）。同一过程持续命中或跨段只触发一次。传输重试保留原 `messageId`、时间和载荷，图片就绪不再触发告警。
 - `params` 必填 `detectionId`、`channel`（当前为 0）、`target`（`person`、`motion`、`pet`、`vehicle`）及 `occurredAt`（首次确认命中的采集时间，UTC ISO 8601，毫秒精度）。已知时携带 `recordingId`，否则省略。后续 `recordingIndexed.params.detections[]` 用同一 `detectionId` 关联各段录像。
-- 可选 `imageExpected` 表示是否已安排通知图片任务，缺省按文字处理。通知图片使用 `mediaType=notificationImage`，申请及结果只携带 `detectionId` 作为业务标识，独立于录像封面。详见[图文通知图片关联](notification-image-model.md)。
+- 可选 `imageExpected` 仅在通知图上传成功并已上报成功结果后为 true，false 或缺省按文字处理。0.3.66 的 true 仅代表已安排抓拍。通知图片使用 `mediaType=notificationImage`，申请及结果只携带 `detectionId` 作为业务标识，独立于录像封面。详见[图文通知图片关联](notification-image-model.md)。
 
 **设备执行边界**
 
 - 检测依赖录像器取得采集租约。关闭录像、无卡或分析暂停时不会为通知另启分析通道。同一类别共用存在区间，人形超过 3 秒、其余类别超过 750 毫秒无命中后再次确认才分配新 ID。行为规则的瞬时标记不额外发告警。
 - 首次确认按采集 PTS 暂存，下一张追上该时刻的视频帧提供 UTC 映射。最多等待 16 条，超过时淘汰最早的待换算项。录像号未分配或不能确认跨段归属时省略。复用既有 MQTT 连接，控制回执优先，其后投递实时告警，再处理历史索引。
-- 进程内最多排队 32 条告警（含在途），满时拒收新告警并汇总计数。告警和图片结果共用一个独立的 QoS 1 在途位置，PUBACK 后释放。断线重投保留原文，重启不恢复内存队列。录像索引仍走 TF 发件箱。
+- 进程内最多排队 32 条告警（含在途及等待图片的预留位置），满时拒收新告警并汇总计数。告警和图片结果共用一个独立的 QoS 1 在途位置，PUBACK 后释放。断线重投保留原文，重启不恢复内存队列。录像索引仍走 TF 发件箱。
 - `rich` 使用现有 `thumbnail_upload.allowed_hosts` 白名单。离线、无白名单或四个图片槽均被占用时降级为文字。单独的抓拍线程串行请求 CCP1 操作 2，时间偏差超过 1 秒或 JPEG 无效则报告失败。每槽至多持有一个 512 KiB 采集缓冲，原图不落盘，结果确认前不复用槽位。
-- 上传沿用 `getMediaUploadUrl` 和 HTTPS PUT，按 `detectionId` 申请，文件名为 `notification.jpg`。每张图片最多三轮，申请超时重用请求，授权过期换新 `reqId`。关闭相机、退出图文模式或变更遮挡会使旧任务失效，断线放弃未完成的图片。最后仅发送一次 `mediaUploadCompleted` 结果，失败不带资源引用。平台仍需支持该用途与关联校验。
+- 上传沿用 `getMediaUploadUrl` 和 HTTPS PUT，按 `detectionId` 申请，文件名为 `notification.jpg`。每张图片最多三轮，申请超时重用请求，授权过期换新 `reqId`。关闭相机、退出图文模式或变更遮挡会使旧任务失效，断线放弃未完成的图片。每个已安排的图片任务先上报一条 `mediaUploadCompleted`，收到该结果的 MQTT PUBACK 后才将同一 `detectionId` 的 `detectionTriggered` 放入发送队列。HTTP PUT 返回 2xx 且成功结果已编码才发送图文。抓拍、授权、上传最终失败或断线中断时，结果带失败原因，告警降级为文字。若结果编码失败，保留文字告警并计入丢失结果数。没有安排图片任务时直接发文字。PUBACK 只表示传输确认，平台仍需核验对象。
 
 ### 录像与缩略图上行
 

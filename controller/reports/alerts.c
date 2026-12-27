@@ -23,9 +23,11 @@ struct cubee_alerts {
     // 采集和上传并行，各自只有一个消费者。完成结果在确认前也占用原槽。
     struct cubee_picture pictures[4];
     // 仅保存可直接交给 MQTT 的 JSON。每个条目最多含一个检测和一个录像身份。
-    // 32 个告警与时间轴的命中队列容量相同，不随离线时间增长。
+    // count 只计入已有正文的告警，reserved 计入仍在图片槽中的告警。
+    // 两者之和最多为 32。预留不提前占用物理下标，避免未就绪的队头堵住纯文字。
+    // 图片成功或失败的结果本身保存在图片槽中，不再占用一条告警容量。
     char wire[32][512];
-    unsigned head, count, dropped; // 队头包括已发未确认的条目，丢弃数在主控恢复投递后汇总。
+    unsigned head, count, reserved, dropped; // 队头包括已发未确认的条目，丢弃数在主控恢复投递后汇总。
 };
 
 #define COUNT(a) (sizeof(a)/sizeof((a)[0]))
@@ -68,24 +70,11 @@ static struct cubee_picture *cubee_find_picture(struct cubee_alerts *a,enum cube
     return NULL;
 }
 
-// 首次确认的输入只来自录像层生成的十六进制身份、固定类别和规范 UTC。
-// 队列满时拒绝新告警，保留所有在途身份；不得影响原有录像标记。
-void cubee_alerts_push(void *ctx,const struct cubee_notice *v,const char *occurred,const char *recording)
+// 只在持锁且已确认有容量时调用。这里的图片标志取最终结果，申请到上传地址还不算成功。
+// 告警从入队开始正文即被冻结，断线重投不能根据当前设置重新生成。
+static void cubee_enqueue_alert(struct cubee_alerts *a,const struct cubee_notice *v,
+                                const char *occurred,const char *recording,int64_t timestamp,bool uploaded)
 {
-    struct cubee_alerts *a = ctx;
-    if (!a) return;
-    // 外层 timestamp 是生成消息的 UTC 毫秒，内层 occurredAt 已按采集锚点换算。
-    // 记录墙钟只做一次，不能在 MQTT 层每轮发送时重取。
-    struct timespec now;
-    if (clock_gettime(CLOCK_REALTIME,&now)) return;
-    pthread_mutex_lock(&a->lock);
-    // 视频追上检测时钟前可能发生模式切换，不能以新许可处理旧命中。
-    if (!a->enabled || a->generation!=v->policy) goto done; // 关闭期间创建的标记只留在录像索引。
-    // 满队列中也可能包含正在等待 PUBACK 的消息，禁止移动在途队头。
-    if (a->count==COUNT(a->wire)) { ++a->dropped; goto done; } // 此处不做网络重试。
-    // 仅在线、允许上传且尚有容量时承诺图片。无槽位直接降级文字。
-    struct cubee_picture *p = a->rich && a->images && a->online ?
-        cubee_find_picture(a,CUBEE_EMPTY) : NULL;
     // 仅生产者能追加尾部，队头即使在锁外发送也不会被覆盖。
     char *wire = a->wire[(a->head+a->count)%COUNT(a->wire)]; // 环形队列无需移动已冻结正文。
     // detectionId 含本次采集的随机前缀和序号。派生消息名与索引分包命名分离。
@@ -94,16 +83,68 @@ void cubee_alerts_push(void *ctx,const struct cubee_notice *v,const char *occurr
         "{\"eventId\":\"detectionTriggered\",\"eventType\":\"alert\",\"messageId\":\"alert-%s\","
         "\"timestamp\":%" PRId64 ",\"params\":{\"detectionId\":\"%s\",\"channel\":0,"
         "\"target\":\"%s\",\"occurredAt\":\"%s\",\"imageExpected\":%s%s%s%s}}",
-        v->detection,(int64_t)now.tv_sec*1000+now.tv_nsec/1000000,v->detection,v->target,occurred,
-        p ? "true" : "false",*recording ? ",\"recordingId\":\"" : "",recording,*recording ? "\"" : "");
-    // 禁止将截断消息或没有对应告警的图片交给后续消费者。
-    if (n<=0 || (size_t)n>=sizeof(a->wire[0])) { ++a->dropped; goto done; }
-    ++a->count; // 先保留告警位置，截图结果不能使告警丢失。
-    if (p) { // 只有明确承诺图片的事件才允许触发采集。
-        // 只复制首次采集时钟及策略，不持有录像器或临时消息引用。
-        *p = (struct cubee_picture){.state=CUBEE_CAPTURE_PENDING,.notice=*v,.privacy=a->privacy};
-        pthread_cond_signal(&a->changed);
+        v->detection,timestamp,v->detection,v->target,occurred,
+        uploaded ? "true" : "false",*recording ? ",\"recordingId\":\"" : "",recording,*recording ? "\"" : "");
+    if (n<=0 || (size_t)n>=sizeof(a->wire[0])) { ++a->dropped; return; }
+    ++a->count;
+}
+
+// 在结果收到 PUBACK 后，才将预留位置转为可发送告警。持锁完成交接，避免并发文字挤占容量。
+// 结果本身无法编码时也必须释放预留并保留文字提醒，此时 uploaded 已置为 false。
+static void cubee_release_alert(struct cubee_alerts *a,struct cubee_picture *p)
+{
+    // 每次创建图片任务只预留一次，断线重投同一结果时仍保留原预留。
+    // 此处是图片槽归还容量的唯一入口，结果的重复 PUBACK 由连接层过滤。
+    --a->reserved;
+    cubee_enqueue_alert(a,&p->notice,p->occurred,p->recording,p->timestamp,p->uploaded);
+    // 队列已拷贝完整报文，下一次抓拍可以安全复用这份上下文。
+    p->state = CUBEE_EMPTY;
+}
+
+// 调用方持有队列锁。失败结果也需要正常投递，只有编码失败才跳过结果直接降级。
+static void cubee_finish_picture(struct cubee_alerts *a,struct cubee_picture *p,int rc)
+{
+    // rc 只描述结果编码，HTTP 结果由 uploaded 单独保存。
+    if (!rc) p->state = CUBEE_RESULT;
+    else {
+        ++a->dropped; // 计入丢失的图片结果，不能再把该图片标成可关联。
+        cubee_release_alert(a,p);
     }
+}
+
+// 首次确认的输入只来自录像层生成的十六进制身份、固定类别和规范 UTC。
+// 等待中的图片只预留容量，文字告警无需排在未完成的上传之后。
+void cubee_alerts_push(void *ctx,const struct cubee_notice *v,const char *occurred,const char *recording)
+{
+    struct cubee_alerts *a = ctx;
+    if (!a) return;
+    // 外层时间戳保留首次交付时间，内层 occurredAt 由采集时钟换算。
+    struct timespec now;
+    if (clock_gettime(CLOCK_REALTIME,&now)) return;
+    int64_t timestamp = (int64_t)now.tv_sec*1000+now.tv_nsec/1000000;
+    pthread_mutex_lock(&a->lock);
+    // 视频追上检测时钟前可能发生模式切换，不能以新许可处理旧命中。
+    if (!a->enabled || a->generation!=v->policy) goto done;
+    // 已发送未确认、可立即发送和等待图片的告警合计不得超过环形队列容量。
+    if (a->count+a->reserved>=COUNT(a->wire)) { ++a->dropped; goto done; }
+    struct cubee_picture *p = a->rich && a->images && a->online ?
+        cubee_find_picture(a,CUBEE_EMPTY) : NULL;
+    if (!p) {
+        // 没有安排图片任务就不生成上传结果，直接按文字投递。
+        cubee_enqueue_alert(a,v,occurred,recording,timestamp,false);
+        goto done;
+    }
+    // 录像身份允许缺省，但禁止截断时间或身份后再与上传结果关联。
+    if (strlen(occurred)>=sizeof(p->occurred) || strlen(recording)>=sizeof(p->recording)) {
+        ++a->dropped;
+        goto done;
+    }
+    // 赋值同时清除上一张图的成功标记和断线标记，失败不能继承旧图状态。
+    *p = (struct cubee_picture){.state=CUBEE_CAPTURE_PENDING,.notice=*v,.privacy=a->privacy,.timestamp=timestamp};
+    strcpy(p->occurred,occurred);
+    strcpy(p->recording,recording);
+    ++a->reserved;
+    pthread_cond_signal(&a->changed);
 done:
     pthread_mutex_unlock(&a->lock);
 }
@@ -163,8 +204,7 @@ static void *cubee_snapshot_loop(void *ctx)
             // 失败只保留稳定原因码。未获媒体引用也必须给已承诺的图片一个终态。
             const char *reason = rc==-ENOTCONN ? "UPLOAD_INTERRUPTED" :
                                  rc==-ECANCELED ? "PRIVACY_POLICY_CHANGED" : "SNAPSHOT_FAILED";
-            if (cubee_picture_result(p,reason,NULL)) { ++a->dropped; p->state = CUBEE_EMPTY; }
-            else p->state = CUBEE_RESULT;
+            cubee_finish_picture(a,p,cubee_picture_result(p,reason,NULL));
         } else {
             // 在同一临界区发布指针所有权和唤醒标记，上传者只读完整图片。
             p->state = CUBEE_UPLOAD_PENDING;
@@ -244,8 +284,7 @@ void cubee_alerts_detach(struct cubee_reports *r)
         if (p->state!=CUBEE_UPLOAD_PENDING && p->state!=CUBEE_CAPTURE_PENDING) continue;
         free(p->jpeg);
         p->jpeg = NULL;
-        if (cubee_picture_result(p,"UPLOAD_INTERRUPTED",NULL)) { ++a->dropped; p->state = CUBEE_EMPTY; }
-        else p->state = CUBEE_RESULT;
+        cubee_finish_picture(a,p,cubee_picture_result(p,"UPLOAD_INTERRUPTED",NULL));
     }
     pthread_mutex_unlock(&a->lock);
 }
@@ -268,9 +307,8 @@ void cubee_alerts_upload(struct cubee_reports *r)
         free(p->jpeg);
         p->jpeg = NULL;
         pthread_mutex_lock(&a->lock);
-        // 上传失败也有正常结果。只有无法生成有效结果报文才丢弃并计数。
-        if (rc) { ++a->dropped; p->state = CUBEE_EMPTY; }
-        else p->state = CUBEE_RESULT;
+        // 上传失败仍有结果报文，确认后交付文字告警。
+        cubee_finish_picture(a,p,rc);
         pthread_mutex_unlock(&a->lock);
     }
 }
@@ -286,10 +324,11 @@ int cubee_alerts_poll(struct cubee_reports *r,struct cubee_mqtt *client,unsigned
     // 在主控线程汇总过载，避免在检测线程刷日志或泄露目标和图像。
     unsigned dropped = a->dropped; // 离线期间累计至下一次可发送时。
     a->dropped = 0;
-    // 同一侦测的结果可能极快就绪。优先发送告警，确保平台先拿到关联身份。
-    struct cubee_picture *p = a->count ? NULL : cubee_find_picture(a,CUBEE_RESULT);
+    // 优先交付就绪结果，避免连续文字消息令已完成的图片一直占槽。
+    // 尚在抓拍或申请授权的槽位不会阻塞文字告警。
+    struct cubee_picture *p = cubee_find_picture(a,CUBEE_RESULT);
     // 只读借用的两种正文都由确认路径回收，断线不会把缓冲转交给生产者。
-    const char *wire = a->count ? a->wire[a->head] : p ? p->result : NULL;
+    const char *wire = p ? p->result : a->count ? a->wire[a->head] : NULL;
     pthread_mutex_unlock(&a->lock);
     if (dropped) fprintf(stderr,"notification queue dropped=%u\n",dropped);
     if (!wire) return 0; // 没有业务消息时不消耗发送窗口。
@@ -314,8 +353,8 @@ void cubee_alerts_confirm(struct cubee_reports *r)
         a->head = (a->head+1)%COUNT(a->wire);
         r->alert_sent = false;
     } else if (r->result_sent) {
-        // 此时 JPEG 早已释放，复用槽位也不会让旧结果关联到新检测。
-        r->result_sent->state = CUBEE_EMPTY;
+        // 确认只代表 MQTT 收到结果，不能用它代替 HTTP 上传成功判定。
+        cubee_release_alert(a,r->result_sent);
         r->result_sent = NULL; // 清除借用，下一轮才可接收新的结果。
     }
     pthread_mutex_unlock(&a->lock);

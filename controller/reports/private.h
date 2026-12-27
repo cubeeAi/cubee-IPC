@@ -16,6 +16,10 @@ struct cubee_picture {
     // 只保留设备内部分配的检测身份，不接受网络提供的文件名或业务标识。
     struct cubee_notice notice;
     uint64_t privacy;
+    // 推迟告警时复制录像写者的短期借用参数，不能保留指向栈或索引的指针。
+    char occurred[25], recording[65];
+    int64_t timestamp; // 重连或等待上传均不改变首次命中的告警时间。
+    bool uploaded; // 仅 PUT 成功且资源引用已写入结果后，才可上报图文。
     // 拍摄线程转交后由上传线程释放，断线时统一回收尚未处理的缓冲。
     uint8_t *jpeg;
     size_t size;

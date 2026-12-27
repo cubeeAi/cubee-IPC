@@ -10,6 +10,8 @@
 // 白名单和虚构签名必须命中同一 authority，保证成功路径不会被目标校验提前拦下。
 #define HOST "test-0.cos.test-region.myqcloud.com"
 static atomic_uint captures, uploads; // 分别由截图和上传工作者递增，主线程在收到终态后检查。
+// 在 HTTP 调用中间停住上传工作者，确认主体发送完成前没有发出告警。
+static atomic_bool hold_put, entered_put;
 static atomic_bool fail_capture, fail_upload; // 仅注入设备和服务端错误，策略变更通过正式入口执行。
 // 故障注入选择授权等待期间的真实状态切换，不在包装函数里伪造校验结论。
 enum cubee_change_test { KEEP, SWITCH_MODE, COVER_CHANGED, DISABLE_CAMERA };
@@ -41,6 +43,11 @@ CURLcode __wrap_curl_easy_perform(CURL *curl)
     assert(curl);
     // 在真正会发送字节的位置计数，避免仅按最终错误码判断是否泄露旧图。
     atomic_fetch_add(&uploads,1);
+    atomic_store(&entered_put,true); // 只有到达真实 PUT 边界后，主线程才开始检查告警队列。
+    // 仅测试线程能放行。设置等待上限，断言失败也不会永久阻塞测试。
+    for (int i=0; i<2000 && atomic_load(&hold_put); ++i)
+        nanosleep(&(struct timespec){.tv_nsec=1000000},NULL);
+    assert(!atomic_load(&hold_put));
     return CURLE_OK;
 }
 
@@ -118,7 +125,7 @@ static void cubee_grant(struct cubee_reports *r,const char *detection)
     cubee_reports_confirm(r); // 只有专属可靠回执才能释放申请等待。
 }
 
-// 模拟已经通过跨帧确认的首次命中，验证没有录像号也能即时发送。
+// 模拟已经通过跨帧确认的首次命中，验证没有录像号也能创建告警。
 static void cubee_trigger(struct cubee_alerts *a,const char *id)
 {
     // 每次命中冻结当时的代际，后续测试仅切换配置，不回写该副本。
@@ -128,20 +135,32 @@ static void cubee_trigger(struct cubee_alerts *a,const char *id)
     cubee_alerts_push(a,&v,"2026-12-27T08:00:00.123Z","");
 }
 
-// 首次上报与上传结果必须拥有不同事件身份。测试不依赖服务端响应顺序。
+// 只有当前检测的上传结果收到传输确认后，才能出现这一条告警。
+// 失败路径也要核对原始时间、身份和图片标志，避免把失败结果当成新的触发。
+static void cubee_check_alert(struct cubee_reports *r,const char *id,bool image)
+{
+    cubee_wait_wire(r,1);
+    assert(strstr(wire,"detectionTriggered") && strstr(wire,id));
+    assert(strstr(wire,"2026-12-27T08:00:00.123Z") && !strstr(wire,"recordingId"));
+    // 两个分支都要求布尔字段明确出现，缺失字段会掩盖错误的降级路径。
+    assert(strstr(wire,image ? "\"imageExpected\":true" : "\"imageExpected\":false"));
+    cubee_alerts_confirm(r);
+    // 每次侦测只提醒一次，后续轮询不能残留第二个告警或结果。
+    sender = 0;
+    assert(!cubee_alerts_poll(r,NULL,1) && !sender);
+}
+
+// 覆盖成功、HTTP 拒绝、授权期间策略变化和未获得 JPEG 四种时序。
 static void cubee_test_image(struct cubee_reports *r,const char *id,const char *failure,enum cubee_change_test change)
 {
     cubee_alerts_configure(r->alerts,"rich",true,0);
-    // 此时未提供任何授权。若告警发送依赖上传结果，下面的等待必然超时。
-    cubee_trigger(r->alerts,id);
-    cubee_wait_wire(r,1);
-    // 即使稍后截图失败，也不能把已安排任务的初始报文改成文字模式。
-    assert(strstr(wire,"detectionTriggered") && strstr(wire,"\"imageExpected\":true"));
-    assert(strstr(wire,id) && !strstr(wire,"recordingId"));
-    cubee_alerts_confirm(r);
-    // 抓拍失败直接等待 info 结果，申请地址会因没有模拟回执而暴露错误分支。
+    cubee_trigger(r->alerts,id); // 每一项都经真实策略代际和容量检查。
+    // 抓拍失败直接产生失败结果，不能再申请地址。
     if (!atomic_load(&fail_capture)) {
         cubee_wait_wire(r,2);
+        // 申请已经发出，尚无授权时必须保持告警通道空闲。
+        sender = 0;
+        assert(!cubee_alerts_poll(r,NULL,1) && !sender);
         // 模拟在等待授权时撤销后立即恢复许可，旧图片仍不得继续上传。
         if (change==SWITCH_MODE) {
             cubee_alerts_configure(r->alerts,"off",true,0);
@@ -154,7 +173,18 @@ static void cubee_test_image(struct cubee_reports *r,const char *id,const char *
             // 相机撤销即时生效，图文偏好仍保留，不能仅按 rich 字符串判定。
             cubee_alerts_configure(r->alerts,"rich",false,0);
         }
+        // 不复用上一个用例的到达信号，避免本次授权还没送达就放行。
+        atomic_store(&entered_put,false);
+        atomic_store(&hold_put,change==KEEP);
         cubee_grant(r,id); // 所有撤销场景都故意返回有效授权。
+        if (change==KEEP) {
+            // 授权到手和 HTTP 真正成功是两个独立阶段，不能提前发出图文告警。
+            for (int i=0; i<2000 && !atomic_load(&entered_put); ++i)
+                nanosleep(&(struct timespec){.tv_nsec=1000000},NULL);
+            assert(atomic_load(&entered_put));
+            assert(!cubee_alerts_poll(r,NULL,1) && !sender);
+            atomic_store(&hold_put,false); // 放行后才允许读取最终 HTTP 状态。
+        }
     }
     cubee_wait_wire(r,1);
     if (change==COVER_CHANGED) {
@@ -168,7 +198,12 @@ static void cubee_test_image(struct cubee_reports *r,const char *id,const char *
     assert(strstr(wire,id) && !strstr(wire,"recordingId") && !strstr(wire,"uploadUrl"));
     if (failure) assert(strstr(wire,failure) && strstr(wire,"failure") && !strstr(wire,"mediaRef")); // 失败不能泄露预留资源身份。
     else assert(strstr(wire,"\"mediaRef\":\"item\"") && !strstr(wire,"reason")); // 只有已上传成功时才交付可核验的身份。
+    // 在确认结果前，再次轮询也不能抢发关联告警。
+    sender = 0;
+    assert(!cubee_alerts_poll(r,NULL,1) && !sender);
     cubee_alerts_confirm(r);
+    // 预期值来自用例的故障注入，不能根据设备实际返回的状态反推。
+    cubee_check_alert(r,id,!failure);
 }
 
 // 在一个授权未返回时产生第二条告警。告警必须能越过等待中的申请独立投递。
@@ -179,8 +214,6 @@ static void cubee_test_pending(struct cubee_reports **session,const struct cubee
     struct cubee_alerts *a = r->alerts;
     cubee_alerts_configure(a,"rich",true,0);
     cubee_trigger(a,"det-pending");
-    cubee_wait_wire(r,1);
-    cubee_alerts_confirm(r);
     cubee_wait_wire(r,2);
     // 发送缓冲稍后要被第二条告警复用，先保留待授权的完整申请。
     char request[sizeof(wire)];
@@ -204,6 +237,86 @@ static void cubee_test_pending(struct cubee_reports **session,const struct cubee
     cubee_wait_wire(*session,1);
     assert(!strcmp(request,wire)); // 结果的 messageId 与时间戳也必须完全相同。
     cubee_alerts_confirm(*session);
+    // 旧授权被撤销时已出现的检测仍保留文字，重投结果不应产生两次提醒。
+    cubee_check_alert(*session,"det-pending",false);
+}
+
+// 已知录像号时故意拒绝上传授权。图文转文字不能改变命中的原始身份。
+// 同时模拟录像写者交付后复用缓冲区，检查队列保存的是副本。
+static void cubee_test_denied(struct cubee_reports *r)
+{
+    cubee_alerts_configure(r->alerts,"rich",true,0);
+    struct cubee_notice v = {.policy=cubee_alerts_policy(r->alerts),.target="pet",.detection="det-denied",.pts=120000};
+    // 使用可写数组模拟录像窗口及临时 UTC 缓冲，避免常量字符串掩盖悬空引用。
+    char recording[] = "rec-denied", occurred[] = "2026-12-27T08:00:02.123Z";
+    cubee_alerts_push(r->alerts,&v,occurred,recording);
+    // 告警要等授权返回才编码。此时原始字符串已不可再借用。
+    recording[0] = occurred[0] = 0;
+    cubee_wait_wire(r,2);
+    // 即使已知录像号，图片授权仍只绑定本次检测。
+    assert(strstr(wire,"det-denied") && !strstr(wire,"recordingId"));
+    yyjson_doc *d = yyjson_read(wire,strlen(wire),0);
+    const char *id = cubee_text(yyjson_doc_get_root(d),"reqId",64);
+    assert(id);
+    // 先给请求 PUBACK，确认传输成功不能提前解除告警等待。
+    cubee_reports_confirm(r);
+    sender = 0;
+    assert(!cubee_alerts_poll(r,NULL,1) && !sender);
+    // 否定响应沿用申请的 reqId。若误用检测号，真实等待线程会继续等到超时。
+    char json[256];
+    int n = snprintf(json,sizeof(json),"{\"schemaVersion\":1,\"type\":\"getMediaUploadUrl\","
+        "\"reqId\":\"%s\",\"ts\":1,\"ok\":false,\"code\":\"DENIED\"}",id);
+    assert(n>0 && (size_t)n<sizeof(json));
+    yyjson_doc_free(d);
+    // 业务拒绝无需等待重试或发出 PUT，即可明确进入文字分支。
+    struct cubee_message msg = {CUBEE_RESPONSE,(uint8_t *)json,(size_t)n,1};
+    cubee_reports_response(r,&msg);
+    cubee_wait_wire(r,1);
+    // 上报明确的业务拒绝原因，不能将无授权误判为 HTTP 失败或抓拍失败。
+    assert(strstr(wire,"UPLOAD_URL_UNAVAILABLE") && strstr(wire,"det-denied"));
+    cubee_alerts_confirm(r);
+    // 恢复最初的采集时间和录像身份，不能拿上一条告警的状态或当前墙钟填充。
+    cubee_wait_wire(r,1);
+    assert(strstr(wire,"detectionTriggered") && strstr(wire,"\"imageExpected\":false"));
+    assert(strstr(wire,"det-denied") && strstr(wire,"\"recordingId\":\"rec-denied\""));
+    assert(strstr(wire,"2026-12-27T08:00:02.123Z") && strstr(wire,"\"target\":\"pet\""));
+    cubee_alerts_confirm(r);
+}
+
+// 断线发生在申请期间，重连后只投递一次中断结果和一次文字告警。
+// 剩余容量全部交给文字任务，确保延迟的那一条不会被挤掉。
+static void cubee_test_disconnect(struct cubee_reports **session,const struct cubee_config *cfg)
+{
+    struct cubee_reports *r = *session;
+    struct cubee_alerts *a = r->alerts;
+    cubee_alerts_configure(a,"rich",true,0);
+    cubee_trigger(a,"det-interrupted");
+    cubee_wait_wire(r,2);
+    cubee_reports_close(session); // 主动收口待授权请求，让旧连接的响应不再有效。
+    // 离线时 rich 自动转文字。队列最多还能接纳 31 次新命中。
+    for (unsigned i=0; i<32; ++i) {
+        char id[32];
+        snprintf(id,sizeof(id),"queued-%u",i);
+        cubee_trigger(a,id);
+    }
+    assert(!cubee_reports_open(session,cfg,NULL,a));
+    r = *session;
+    cubee_wait_wire(r,1);
+    // 断线时授权未完成，结果已经冻结，重连不能为这张图重新申请地址。
+    assert(strstr(wire,"UPLOAD_INTERRUPTED") && strstr(wire,"det-interrupted"));
+    cubee_alerts_confirm(r);
+    // 结果确认后原告警排在已经就绪的文字之后，满队列也不会丢失。
+    // 消费全部已就绪消息，同时验证中断结果没有改变它们之间的发送次序。
+    for (unsigned i=0; i<31; ++i) {
+        char id[32];
+        snprintf(id,sizeof(id),"\"queued-%u\"",i);
+        cubee_wait_wire(r,1);
+        // 这些命中产生在离线期，恢复连接后也不能再补拍。
+        assert(strstr(wire,id) && strstr(wire,"\"imageExpected\":false"));
+        cubee_alerts_confirm(r);
+    }
+    // 这一条必须仍然存在，且后面不能再跟上超出容量的 queued-31。
+    cubee_check_alert(r,"det-interrupted",false);
 }
 
 // 模拟尚未收到第一条 PUBACK 时的突发告警。队头必须固定，满时拒绝新消息。
@@ -290,11 +403,15 @@ int main(void)
     cubee_test_image(r,"det-stop","PRIVACY_POLICY_CHANGED",DISABLE_CAMERA);
     // 此测试内部会更换连接，后续场景必须使用回传的新会话。
     cubee_test_pending(&r,&cfg);
+    // 区分结果已生成时的断线与授权尚未到达时的断线。
+    cubee_test_disconnect(&r,&cfg);
+    // 验证有录像号且拿不到授权时仍能收到携带录像号的告警。
+    cubee_test_denied(r);
     // 最后一项从采集接口直接返回错误，确保没有依赖之前任务留下的图像缓冲。
     atomic_store(&fail_capture,true);
     cubee_test_image(r,"det-capture","SNAPSHOT_FAILED",KEEP);
     // 正常上传和服务端返回 403 各到达一次 PUT，其余场景必须提前结束。
-    assert(atomic_load(&captures)==7 && atomic_load(&uploads)==2);
+    assert(atomic_load(&captures)==9 && atomic_load(&uploads)==2);
     cubee_reports_close(&r);
     cubee_alerts_close(a); // 最后等待抓拍退出，防止线程在测试结束后继续持有队列。
     return 0;

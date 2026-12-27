@@ -1,5 +1,5 @@
 // 临时 COS 授权只驻留在当前工作线程内存，校验在任何外部网络请求之前完成。
-// 只支持平台既定的封面上传约定。
+// 录像封面和通知图片共用授权校验与 PUT 实现。
 // 签名信息随授权文档一起释放，持久状态只记录资源引用和重试事实。
 // 调用方不会向此处交付未校验长度的图片。
 #include "private.h"
@@ -242,10 +242,12 @@ static int cubee_image_result(char *wire,size_t capacity,bool notice,const char 
     return 0;
 }
 
-// 通知图片每次检测只产生一条最终结果，失败也不重发 alert。
+// 返回值表示结果能否编码。上传失败也有合法的失败报文，此时告警降级为文字。
 int cubee_picture_result(struct cubee_picture *p,const char *reason,const char *ref)
 {
-    return cubee_image_result(p->result,sizeof(p->result),true,p->notice.detection,reason,ref);
+    int rc = cubee_image_result(p->result,sizeof(p->result),true,p->notice.detection,reason,ref);
+    p->uploaded = !rc && !*reason;
+    return rc;
 }
 
 // 录像封面沿用原有持久化结果与退避规则。
