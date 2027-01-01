@@ -44,6 +44,8 @@ make test-controller-arm-sfu
 
 ## 诊断与实板证据
 
+使用 TURN/TLS 前，确认固件在 `/etc/ssl/certs/ca-certificates.crt` 提供可读的系统 CA 集合。信令的 `ca_cert_file` 只配置 WSS，不能替代 KVS WebRTC 校验中继证书所用的系统路径。若镜像缺失该文件，在制备阶段安装与 WSS 同源且已验证的公共 CA 集合，保留已有系统信任设置。用中继域名校验完整证书链，并在实板阻断测试进程的 UDP 后验证媒体和控制通道。不要跳过证书校验。
+
 运行 `make build-storage-probe-arm` 会另行生成板上只读诊断程序。部署路径使用 `build/armv7/cubee-ipc`，主机功能测试使用 `build/host/cubee-ipc`。原始 CMake 二进制保留在各架构构建目录，便于定位错误。离线检查可用 `--probe-rtc` 和 `--probe-boot`，配置检查默认不联网。
 
 在 CB-CAM-001 上通过串口临时运行 C 主控，使用 C 端浏览器检查实际解码。以下为优化前的基线。默认直播实测 2560×1440，MMZ 总量 65,536 KiB，余量 10,076 KiB，NPU 接收计数在观看期间从 242 增至 290。主控当次 VmRSS 为 8,780 KiB。这个数属于 Linux，不能换算为 MMZ。

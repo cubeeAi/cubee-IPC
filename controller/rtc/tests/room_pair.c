@@ -2,6 +2,8 @@
 // 两个端点分别使用自己的凭据，任何测试报错都不得回显 Token。
 #define _POSIX_C_SOURCE 200809L
 #include "cubee_room.h"
+#include "../livekit/cubee_signal.h"
+#include "livekit_rtc.pb.h"
 #include "peer.h"
 #include "direct.h"
 #include "publisher.h"
@@ -10,6 +12,103 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include <stdatomic.h>
+#include <sys/socket.h>
+#include <com/amazonaws/kinesis/video/webrtcclient/Include.h>
+
+// 只在本测试进程的第一次发布屏蔽 STUN，模拟信令可用但首个 UDP 映射无回包。
+static atomic_bool cubee_drop;
+static atomic_uint cubee_dropped;
+static unsigned cubee_restarts;
+static bool cubee_block_both;
+static bool cubee_tls_only;
+// 隔离测试仅丢弃首次提名，普通连通检查和所有响应仍正常通过。
+static atomic_bool cubee_drop_nomination;
+static atomic_uint cubee_nominations;
+
+// 只检查 STUN Binding 请求里的无载荷 USE-CANDIDATE 标志，不访问属性值。
+static bool cubee_nomination(const uint8_t *p,size_t n)
+{
+    if (n<20 || p[0] || p[1]!=1 || memcmp(p+4,"\x21\x12\xa4\x42",4)) return false;
+    for (size_t i=20; i+4<=n;) {
+        size_t len=(size_t)p[i+2]*256+p[i+3];
+        if (!p[i] && p[i+1]==0x25 && !len) return true;
+        // 线上的 STUN 属性按四字节补齐。
+        i+=4+((len+3)&~(size_t)3);
+    }
+    return false;
+}
+ssize_t __real_sendto(int,const void *,size_t,int,const struct sockaddr *,socklen_t);
+STATUS __real_restartIce(PRtcPeerConnection);
+
+// 暂存首次发布的 Answer 并保持 WSS 顺序，模拟 SID 先到、应答晚于重启下限。
+// 仍按原读超时返回空闲，让房间在此期间处理候选和预算。
+static bool cubee_late_answer;
+static int64_t cubee_answer_due;
+int __real_cubee_signal_read(struct cubee_signal *,uint8_t *,size_t *,int);
+int __wrap_cubee_signal_read(struct cubee_signal *s,uint8_t *buf,size_t *size,int wait)
+{
+    static uint8_t pending[CUBEE_SIGNAL_LIMIT];
+    static size_t length;
+    if (!cubee_late_answer) return __real_cubee_signal_read(s,buf,size,wait);
+    struct timespec now;
+    if (!length) {
+        int rc=__real_cubee_signal_read(s,buf,size,wait);
+        if (rc || !*size || buf[0]!=(LIVEKIT_PB_SIGNAL_RESPONSE_ANSWER_TAG<<3|2)) return rc;
+        memcpy(pending,buf,*size);
+        length=*size;
+        assert(!clock_gettime(CLOCK_MONOTONIC,&now));
+        cubee_answer_due=(int64_t)now.tv_sec*1000+now.tv_nsec/1000000+2850;
+    }
+    assert(!clock_gettime(CLOCK_MONOTONIC,&now));
+    if ((int64_t)now.tv_sec*1000+now.tv_nsec/1000000<cubee_answer_due) {
+        const struct timespec pause={0,10000000};
+        nanosleep(&pause,NULL);
+        *size=0;
+        return -ETIMEDOUT;
+    }
+    *size=length;
+    memcpy(buf,pending,length);
+    cubee_late_answer=false;
+    return 0;
+}
+
+// 只对测试进程的指定故障生效，不存储报文。WSS 始终通过真实网络栈。
+ssize_t __wrap_sendto(int fd,const void *buf,size_t n,int flags,const struct sockaddr *to,socklen_t len)
+{
+    // 限定本轮测试进程，丢弃全部原生 UDP 包。TURN/TLS 使用内核 TCP 套接字。
+    if (cubee_tls_only) {
+        int type=0;
+        socklen_t size=sizeof(type);
+        assert(!getsockopt(fd,SOL_SOCKET,SO_TYPE,&type,&size));
+        if (type==SOCK_DGRAM) {
+            atomic_fetch_add(&cubee_dropped,1);
+            return (ssize_t)n;
+        }
+    }
+    if (atomic_load(&cubee_drop_nomination) && cubee_nomination(buf,n) &&
+        !atomic_fetch_add(&cubee_nominations,1)) return (ssize_t)n;
+    if (atomic_load(&cubee_drop) && n>=20 && !memcmp((const uint8_t *)buf+4,"\x21\x12\xa4\x42",4)) {
+        atomic_fetch_add(&cubee_dropped,1);
+        return (ssize_t)n;
+    }
+    return __real_sendto(fd,buf,n,flags,to,len);
+}
+
+// 只有真正调用 SDK 才解除故障，排除初次协商侥幸成功的情况。
+STATUS __wrap_restartIce(PRtcPeerConnection pc)
+{
+    STATUS rc=__real_restartIce(pc);
+    if (cubee_answer_due) {
+        struct timespec now;
+        assert(!cubee_late_answer && !clock_gettime(CLOCK_MONOTONIC,&now));
+        assert((int64_t)now.tv_sec*1000+now.tv_nsec/1000000>=cubee_answer_due+1000);
+    }
+    ++cubee_restarts;
+    if (!cubee_block_both) atomic_store(&cubee_drop,false);
+    return rc;
+}
 
 // 人工构造的恢复帧和 Opus 静音包，不访问摄像头或用户录制内容。
 // 首帧带有可供协商的 SPS 和 PPS。
@@ -41,7 +140,7 @@ static void cubee_pump(struct cubee_room *a,struct cubee_room *b)
 
 // 两个入口仅编译进本测试进程，检查 SFU 是否向对端真实发送新 SID 的视频。
 int cubee_test_video_subscription(struct cubee_room *r,const char *sid,bool enabled);
-unsigned cubee_test_video_count(void);
+unsigned cubee_test_video_count(unsigned segment);
 
 // 切换前后都要验证对端实际收帧。仅观察发布端返回值无法确认 SFU 是否转发。
 // 先订阅对应 SID，发送一段新的恢复帧并实际计数。
@@ -50,19 +149,55 @@ static void cubee_test_watch(struct cubee_room *a,struct cubee_room *b,struct cu
     // 观察端只能订阅本轮发送端返回的远端身份。
     // 旧的 SID 即使仍保留在测试变量中也不能复用。
     const char *sid=cubee_room_video_sid(b);
-    cubee_check(cubee_test_video_subscription(a,sid,true),"watch video");
-    // 记录订阅前计数，重复切档以本轮增量验收。
-    // 过往已转发的十个访问单元不能使下一次测试提前成功。
-    unsigned base=cubee_test_video_count();
+    int subscription=-EAGAIN;
+    // 只标记合成 IDR 的末尾，上一条轨道的迟到包不能通过本轮验收。
+    // 只有该测试进程使用这十一段，生产发送和解码均不依赖标记。
+    static unsigned segment;
+    ++segment;
+    assert(segment<12);
+    uint8_t payload[64];
+    size_t n=frame->payload_size;
+    assert(n<=sizeof(payload)-3);
+    memcpy(payload,frame->payload,n);
+    payload[n]=0xac;
+    payload[n+1]=0xb7;
+    payload[n+2]=(uint8_t)segment;
+    struct cubee_frame tagged=*frame;
+    tagged.payload=payload;
+    tagged.payload_size=n+3;
+    // 跨网验收按单调时钟拆分订阅等待与收到恢复点的时间，不与 UI 首帧混用。
+    struct timespec begin,now;
+    assert(!clock_gettime(CLOCK_MONOTONIC,&begin));
+    long first=-1,subscribe=-1;
     // 每次推进双方信令后再提交恢复点。
     // 等待窗口有明确上限，收到十帧后停止本次投递。
-    for (int i=0;i<170 && cubee_test_video_count()-base<10;++i) {
+    unsigned received=0;
+    for (int i=0;i<170 && received<10;++i) {
         cubee_pump(a,b);
+        // 沿用本轮原有预算，名册等待和解码进度均计入，订阅只发一次。
+        if (subscription==-EAGAIN) {
+            subscription=cubee_test_video_subscription(a,sid,true);
+            if (subscription!=-EAGAIN) {
+                cubee_check(subscription,"watch video");
+                assert(!clock_gettime(CLOCK_MONOTONIC,&now));
+                subscribe=(now.tv_sec-begin.tv_sec)*1000L+(now.tv_nsec-begin.tv_nsec)/1000000L;
+            }
+        }
         frame->timestamp_us+=frame->duration_us;
-        cubee_check(cubee_room_frame(b,frame),"stream");
+        tagged.timestamp_us=frame->timestamp_us;
+        cubee_check(cubee_room_frame(b,&tagged),"stream");
+        // 同一轮使用同一份计数，避免批量到达的十帧在记录首帧前就结束循环。
+        received=cubee_test_video_count(segment);
+        if (first<0 && received>0) {
+            assert(!clock_gettime(CLOCK_MONOTONIC,&now));
+            first=(now.tv_sec-begin.tv_sec)*1000L+(now.tv_nsec-begin.tv_nsec)/1000000L;
+        }
     }
-    fprintf(stderr,"observed video frames=%u\n",cubee_test_video_count()-base);
-    assert(cubee_test_video_count()-base>=10);
+    assert(!clock_gettime(CLOCK_MONOTONIC,&now));
+    long elapsed=(now.tv_sec-begin.tv_sec)*1000L+(now.tv_nsec-begin.tv_nsec)/1000000L;
+    fprintf(stderr,"observed video frames=%u first_ms=%ld elapsed_ms=%ld sub_ms=%ld\n",
+            received,first,elapsed,subscribe);
+    assert(received>=10 && first>=0 && subscribe>=0);
     // 先取消观察再触发下一次发布。
     // 额外推进几次信令，以便接收端处理停用通知。
     cubee_check(cubee_test_video_subscription(a,sid,false),"stop watch");
@@ -120,13 +255,14 @@ static void cubee_test_voice_window(void)
 // 运行器负责隔离网络、签发短期令牌和启动官方服务。
 int main(int argc,char **argv)
 {
-    assert(argc==2);
+    // 机内测试使用回环。隔离跨网验收可传入受测试 CA 约束的 WSS 地址。
+    assert(argc==2 || argc==3);
     cubee_check(cubee_rtc_init(),"init");
     cubee_test_voice_window();
     struct cubee_room *a=NULL,*b=NULL;
     // 两个账号拥有相同的会话但不同的参与者身份。
     // 共享授权范围使定向发送和第三方拒绝都可验证。
-    struct cubee_admission grant={.url="wss://localhost:18443",.session="local",.ca=argv[1],
+    struct cubee_admission grant={.url=argc==3 ? argv[2] : "wss://localhost:18443",.session="local",.ca=argv[1],
         .identity="viewer:1:local",.room="ipc/camera_test/local",.token=getenv("CUBEE_CLIENT_1"),
         .expires=time(NULL)+60};
     // 由运行器分别启动 AVC 和 HEVC 两种会话，覆盖相同的信令、切档和接收断言。
@@ -138,7 +274,41 @@ int main(int argc,char **argv)
     // 它随后作为指定麦克风的接收端。
     // 只有第一个承担发布职责的端点接收策略，另一端仅加入数据通道。
     strcpy(grant.direct_viewer,"viewer:2:local");
-    cubee_check(cubee_room_open(&a,&grant,&frame,true),"primary");
+    // 使用生产直播的预连接路径，验证接管后的信令和首帧投递。
+    const char *relay=getenv("CUBEE_TEST_TURN_TLS");
+    cubee_tls_only=relay && !strcmp(relay,"1");
+    struct cubee_dial *dial=cubee_room_dial(&grant);
+    assert(dial);
+    // 正常起播作为对照。只在隔离进程中按需制造首轮丢包或持续不可达。
+    const char *failure=getenv("CUBEE_TEST_FIRST_ICE");
+    cubee_late_answer=failure && !strcmp(failure,"late-answer");
+    cubee_block_both=failure && !strcmp(failure,"timeout");
+    bool nominate=failure && !strcmp(failure,"nominate");
+    atomic_store(&cubee_drop_nomination,nominate);
+    atomic_store(&cubee_drop,failure && !nominate);
+    int start_rc=cubee_room_finish(&a,&grant,&frame,true,dial,0);
+    if (failure && !strcmp(failure,"late-answer")) assert(cubee_answer_due && !cubee_late_answer);
+    if (nominate) {
+        // 第二次必须来自同一次协商，禁止靠重启整个 ICE 或下一个房间碰巧通过。
+        atomic_store(&cubee_drop_nomination,false);
+        unsigned count=atomic_load(&cubee_nominations);
+        fprintf(stderr,"nomination checks=%u restarts=%u rc=%d\n",count,cubee_restarts,start_rc);
+        assert(count>1 && !cubee_restarts && !start_rc);
+    } else if (failure) assert(atomic_load(&cubee_dropped)>0 && cubee_restarts==1);
+    else assert(!cubee_restarts);
+    if (cubee_block_both) {
+        // 持续不通必须在原预算内失败，不能移交无效房间或循环重建。
+        assert(start_rc==-ETIMEDOUT && !a);
+        cubee_check(cubee_rtc_shutdown(),"shutdown");
+        return 0;
+    }
+    cubee_check(start_rc,"primary");
+    // 对照组和强制 TCP 中继必须按最终选路区分，不能仅凭入房参数判定。
+    assert(cubee_room_tcp_video(a,NULL)==cubee_tls_only);
+    if (cubee_tls_only) {
+        assert(atomic_load(&cubee_dropped)>0);
+        fprintf(stderr,"TURN/TLS ready; direct UDP dropped=%u\n",atomic_load(&cubee_dropped));
+    }
     cubee_check(cubee_room_frame(a,&frame),"first key");
     grant.identity="viewer:2:local";
     grant.token=getenv("CUBEE_CLIENT_2");

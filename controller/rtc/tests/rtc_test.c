@@ -2,6 +2,7 @@
 // 建立 ICE、DTLS、SRTP 与 SCTP 后，必须在接收端收到帧和定向控制正文。
 #include "cubee_rtc.h"
 #include "room_internal.h"
+#include "../webrtc/layout.h"
 #include "peer.h"
 #include <assert.h>
 #include <errno.h>
@@ -349,6 +350,13 @@ static void cubee_receipt(void)
     bool audio;
     assert(!cubee_publication(ack, sizeof(ack), &audio, sid));
     assert(!audio && !strcmp(sid, "TR_1"));
+    // 订阅迟到不能让上一代 SID 触发新轨刷新。测试真实字段号、截断和尾随消息。
+    const uint8_t sub[]={0xba,1,6,0x0a,4,'T','R','_','1',0};
+    assert(cubee_video_subscribed(sub,sizeof(sub)-1,sid)==1);
+    assert(!cubee_video_subscribed(sub,sizeof(sub)-1,"TR_2"));
+    assert(cubee_video_subscribed(sub,sizeof(sub)-2,sid)==-EPROTO);
+    assert(cubee_video_subscribed(sub,sizeof(sub),sid)==-EPROTO);
+    assert(cubee_video_subscribed(ack,sizeof(ack),sid)==-ENOMSG);
     assert(cubee_publication(ack, sizeof(ack)-1, &audio, sid) == -EPROTO);
     // 仅更换 cid 不能改变回执里的真实媒体类型。
     // 此时视频 SID 不能用于音频。
@@ -359,13 +367,58 @@ static void cubee_receipt(void)
     assert(!cubee_publication(ack, sizeof(ack), &audio, sid) && audio);
 }
 
+// 平台只配置 STUN 时可避免域名解析。显式中继和混合配置必须完整保留。
+static void cubee_room_servers(void)
+{
+    const char *own="stun:192.0.2.1:3478";
+    char *urls[]={"stun:edge.invalid:3478","stun:other.invalid:3478"};
+    livekit_pb_ice_server_t server={.urls_count=2,.urls=urls};
+    livekit_pb_join_response_t join={.ice_servers_count=1,.ice_servers={server}};
+    struct cubee_ice_config ice;
+    assert(!cubee_room_ice(&ice,&join,own));
+    assert(ice.count==1 && ice.servers[0].url==own && !ice.servers[0].credential);
+    // 未启用直连、仅主机候选、服务器没有配置 ICE 都不能额外引入地址。
+    assert(!cubee_room_ice(&ice,&join,NULL) && ice.count==2 && ice.servers[0].url==urls[0]);
+    assert(!cubee_room_ice(&ice,&join,"") && ice.count==2);
+    join.ice_servers_count=0;
+    assert(!cubee_room_ice(&ice,&join,own) && !ice.count);
+    join.ice_servers_count=1;
+    // 强制中继时即使服务端只给 STUN 也不改变策略，稍后由建连层拒绝。
+    join.has_client_configuration=true;
+    join.client_configuration.force_relay=LIVEKIT_PB_CLIENT_CONFIG_SETTING_ENABLED;
+    assert(!cubee_room_ice(&ice,&join,own) && ice.relay && ice.count==2);
+    join.has_client_configuration=false;
+    urls[1]="turn:relay.invalid:3478";
+    join.ice_servers[0].username="fixture";
+    assert(!cubee_room_ice(&ice,&join,own) && !ice.relay && ice.count==2);
+    assert(ice.servers[1].url==urls[1] && ice.servers[1].username==join.ice_servers[0].username);
+    urls[1]=NULL;
+    assert(cubee_room_ice(&ice,&join,own)==-EPROTO);
+}
+
 // main 在同一进程连续建连，覆盖旧连接回收后再次创建的路径。
+// 同一负载类型在两个档位交替出现。旧槽只标记来源，活动槽完整保留。
+static void cubee_inactive_source(void)
+{
+    char offer[]="m=video 9 RTP/AVP 96\r\na=mid:0\r\na=inactive\r\n"
+                 "a=ssrc:17 cname:old\r\na=ssrc:17 msid:cubee v0\r\na=msid:cubee v0\r\n"
+                 "a=ssrc-group:FID 17 18\r\na=ssrc:17 label:v0\r\n"
+                 "m=video 9 RTP/AVP 96\r\na=mid:1\r\na=sendonly\r\n"
+                 "a=ssrc:23 cname:now\r\na=msid:cubee v1\r\n";
+    cubee_disable_sources(offer);
+    assert(!strcmp(offer,"m=video 9 RTP/AVP 96\r\na=mid:0\r\na=inactive\r\n"
+                         "a=ssrc:17 cname:old\r\nm=video 9 RTP/AVP 96\r\na=mid:1\r\na=sendonly\r\n"
+                         "a=ssrc:23 cname:now\r\na=msid:cubee v1\r\n"));
+}
+
 int main(void)
 {
+    cubee_inactive_source();
     assert(!cubee_rtc_init());
     // 先单独验证服务器回执分支。
     // 再启动实际传输，以便区分两类失败。
     cubee_receipt();
+    cubee_room_servers();
     cubee_pair(CUBEE_FRAME_H265);
     cubee_pair(CUBEE_FRAME_H264);
     assert(!cubee_rtc_shutdown());

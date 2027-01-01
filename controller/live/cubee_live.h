@@ -19,6 +19,9 @@ int cubee_live_start(struct cubee_live **out, const struct cubee_admission *auth
 int cubee_live_pause(struct cubee_live *);
 int cubee_live_resume(struct cubee_live *);
 
+// 仅在异步入房线程仍借用观看授权时返回真。
+bool cubee_live_pending(struct cubee_live *live);
+
 // cubee_live_step 每轮推进信令和至多一帧视频。无帧可用时正常返回。
 // published 只在本轮成功提交视频时为真。负值表示本次观看必须结束。
 int cubee_live_step(struct cubee_live *live, bool *published);

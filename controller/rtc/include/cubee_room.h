@@ -20,6 +20,30 @@ struct cubee_admission {
 
 struct cubee_room;
 
+// 直播已通过授权后，可与首个编码帧并行建立信令。授权在 finish 返回前保持有效。
+// 返回空指针表示没有可用的并行资源，finish 仍可沿用串行建连。
+struct cubee_dial;
+struct cubee_race;
+// 直播分离两路协商，SFU 工作线程只借用授权至 pending 结束，永远不访问采集队列。
+struct cubee_race *cubee_race_start(struct cubee_dial *,const struct cubee_frame *,bool);
+bool cubee_race_pending(struct cubee_race *);
+int cubee_race_step(struct cubee_race *,struct cubee_room **);
+bool cubee_race_idr(struct cubee_race *);
+int cubee_race_frame(struct cubee_race *,struct cubee_room *,const struct cubee_frame *,bool *);
+int cubee_race_lost(struct cubee_race *,struct cubee_room **,int);
+int cubee_race_close(struct cubee_race **);
+
+// 可选副路预览仅在观看工作者内借用新帧。回调退出前必须归还采集槽。
+typedef int (*cubee_preview_fn)(void *,struct cubee_room *,bool);
+void cubee_dial_preview(struct cubee_dial *,void *,cubee_preview_fn);
+void cubee_room_preview_frame(struct cubee_room *,const struct cubee_frame *);
+struct cubee_dial *cubee_room_dial(const struct cubee_admission *auth);
+
+// 每次 dial 必须配对一次 finish，包含取流失败的路径。错误时释放未接管的信令。
+// 只有真实关键帧、身份和发布许可全部就绪后，直播才能发轨。
+int cubee_room_finish(struct cubee_room **out, const struct cubee_admission *auth,
+                      const struct cubee_frame *first, bool audio, struct cubee_dial *dial, int source_rc);
+
 // cubee_room_open 核对实际房间与身份，使用恢复帧的真实规格发起发布。
 // 仅在轨道回执和握手均成功后交付句柄。不得在网络回调内调用。
 // first 为空时仅建立可靠数据连接。
@@ -43,6 +67,8 @@ int cubee_room_frame(struct cubee_room *room, const struct cubee_frame *frame);
 const char *cubee_room_video_sid(const struct cubee_room *room);
 const char *cubee_room_audio_sid(const struct cubee_room *room);
 bool cubee_room_idr(struct cubee_room *room);
+// SFU 实际承担视频且选中了 TCP 中继时，副路使用受限码率。
+bool cubee_room_tcp_video(const struct cubee_room *room,const struct cubee_race *race);
 
 // cubee_room_send 仅投递给经过当前参与者列表复核的单个观看者。
 int cubee_room_send(struct cubee_room *room, const char *viewer, const uint8_t *data, size_t size);

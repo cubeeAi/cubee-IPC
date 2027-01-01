@@ -73,30 +73,34 @@ int cubee_send_user(struct cubee_publisher *p,const char *viewer,const char *top
     return cubee_peer_data(p,buf,out.bytes_written);
 }
 
-// cubee_publisher_create 将服务端 ICE 列表展开为有界视图。
-// 不在主控和核心之间传递 protobuf 类型，也不额外复制授权正文。
-// 服务器数量和每组 URL 数量不能分别作为底层固定数组的长度。
-int cubee_publisher_create(struct cubee_publisher **out, uint8_t kind, uint16_t width,
-                           uint16_t height, bool audio, const livekit_pb_join_response_t *join,
-                           const char *profile)
+// cubee_room_ice 只展开一次入房配置。保持原有地址上限和强制中继策略。
+// 只有全为普通 STUN 时才用本次平台校验过的数字地址，避免两个 SDK 重复查 DNS。
+// 混合 TURN、未知协议及无地址的场景仍由原有 SDK 适配层分别处理。
+int cubee_room_ice(struct cubee_ice_config *ice, const livekit_pb_join_response_t *join,
+                   const char *stun)
 {
-    if (!join) return -EINVAL;
-    struct cubee_ice_config ice = {0};
-    // 中继策略独立于服务器列表，不能由于列表为空而降级。
-    ice.relay = join->has_client_configuration &&
-        join->client_configuration.force_relay == LIVEKIT_PB_CLIENT_CONFIG_SETTING_ENABLED;
-    for (unsigned i = 0; i < join->ice_servers_count; ++i) {
-        const livekit_pb_ice_server_t *server = join->ice_servers+i;
-        for (unsigned j = 0; j < server->urls_count; ++j) {
-            // 展开后的总条目数才是实际会占用的地址槽位。
-            if (ice.count == CUBEE_ICE_LIMIT) return -EPROTO;
-            ice.servers[ice.count++] = (struct cubee_ice_server){
-                server->urls[j], server->username, server->credential
+    if (!join || !ice) return -EINVAL;
+    *ice=(struct cubee_ice_config){.relay=join->has_client_configuration &&
+        join->client_configuration.force_relay==LIVEKIT_PB_CLIENT_CONFIG_SETTING_ENABLED};
+    bool local=stun && *stun && !ice->relay;
+    for (unsigned i=0; i<join->ice_servers_count; ++i) {
+        const livekit_pb_ice_server_t *server=join->ice_servers+i;
+        for (unsigned j=0; j<server->urls_count; ++j) {
+            // 先完整校验数量，禁止用合并掩盖超限或缺失的地址。
+            const char *url=server->urls[j];
+            if (ice->count==CUBEE_ICE_LIMIT || !url) return -EPROTO;
+            if (strncmp(url,"stun:",5) || !url[5]) local=false;
+            ice->servers[ice->count++]=(struct cubee_ice_server){
+                url,server->username,server->credential
             };
         }
     }
-    // 连接创建过程中同步复制已校验的地址。返回后房间可以释放 JoinResponse。
-    return cubee_peer_open(out,kind,width,height,audio,&ice,profile);
+    if (local && ice->count) {
+        // STUN 仅发现当前套接字的映射。两个 Peer 仍独立建连和检查候选。
+        ice->servers[0]=(struct cubee_ice_server){.url=stun};
+        ice->count=1;
+    }
+    return 0;
 }
 
 // cubee_trickle 将服务端增量发布候选交给 WebRTC 解析，拒绝跨连接混用。

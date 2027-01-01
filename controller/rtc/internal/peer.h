@@ -14,7 +14,7 @@ struct cubee_publisher;
 // 单个 STUN 地址不需要用户名和凭据，强制中继则必须有 TURN。
 enum { CUBEE_ICE_LIMIT = 21 };
 struct cubee_ice_server {
-    // 地址和凭据来自经过身份复核的同一条入房响应。
+    // 地址来自入房响应或本次直播授权。TURN 凭据只来自入房响应。
     // SDK 只复制它实际使用的字段。
     const char *url, *username, *credential;
 };
@@ -46,6 +46,10 @@ int cubee_peer_track(const struct cubee_publisher *p, bool audio, uint16_t *widt
 typedef int (*cubee_sdp_writer)(char *sdp, uint8_t *buf, size_t capacity, size_t *written);
 int cubee_peer_offer(struct cubee_publisher *p, bool gather, cubee_sdp_writer writer,
                      uint8_t *buf, size_t capacity, size_t *written);
+// 初次发布没有选路时更新 ICE，返回 1 才需在原信令链路发出新 Offer。
+int cubee_peer_restart_pending(struct cubee_publisher *p);
+// 只读当前选中的本地候选，不能从配置中出现 TURN 推断实际走了中继。
+bool cubee_peer_tcp_relay(struct cubee_publisher *p);
 // 仅本轮协商可应用应答。媒体开始后不能重放旧的 SDP。
 int cubee_peer_answer(struct cubee_publisher *p, const char *sdp);
 // 候选字符串交给核心同步解析，调用者继续持有它的存储。

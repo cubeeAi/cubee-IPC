@@ -29,4 +29,8 @@ int cubee_signal_read(struct cubee_signal *s, uint8_t *buf, size_t *size, int ti
 // cubee_signal_close 幂等释放连接及其持有的授权头。
 void cubee_signal_close(struct cubee_signal **s);
 
+// 与原入房并行的短时直连信令。传空输出表示在离房时收回握手资源。
+struct cubee_early;
+struct cubee_early *cubee_early_start(const char *,const char *,time_t,const char *);
+void cubee_early_take(struct cubee_early **,struct cubee_signal **);
 #endif

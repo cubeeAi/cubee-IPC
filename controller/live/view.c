@@ -82,8 +82,8 @@ static void *cubee_view_worker(void *arg)
     if (!atomic_load(&v->cancel))
         v->error = cubee_live_start(&v->live,&v->watch->auth,o,v->watch->kind,v->session);
     // 后续循环只复用已加入的连接，不允许凭旧授权自动重连。
-    // 令牌在进入实时循环前销毁。
-    cubee_watch_release(&v->watch);
+    // 异步 SFU 握手只借用这一次凭据，归还后立即擦除，取消时等待线程回收。
+    if (!cubee_live_pending(v->live)) cubee_watch_release(&v->watch);
     while (!v->error && !atomic_load(&v->cancel)) {
         // 暂停后只推进心跳和授权时限。断线、超时或取消不允许自动重连。
         if (atomic_load(&v->hold)) {
@@ -107,17 +107,19 @@ static void *cubee_view_worker(void *arg)
         // 工作线程独占所有信令和视频提交操作。
         // 媒体生产者通过有界队列供帧。
         v->error = cubee_live_step(v->live,&sent);
+        if (v->watch && !cubee_live_pending(v->live)) cubee_watch_release(&v->watch);
         if (v->error || atomic_load(&v->cancel)) break;
         // 不能把收到 SDP Answer 当作发布成功。
         // 只有成功交付第一帧之后才允许控制线程提交 DONE。
         if (sent && !atomic_load(&v->first)) atomic_store(&v->first,true);
         // 音频和控制与已建好的视频共用房间。
         // 首帧之前不对外开放数据处理。
-        if (o->service && atomic_load(&v->first))
+        if (o->service && cubee_live_room(v->live) && atomic_load(&v->first))
             v->error = o->service(o->context,cubee_live_room(v->live),sent);
     }
     // 在底层读取线程和所有 WebRTC 回调都停止之后才报告资源释放。
     v->cleanup = cubee_live_stop(&v->live);
+    cubee_watch_release(&v->watch);
     // 先完成所有同步清理和结果写入，再发布退出标志。
     atomic_store(&v->ended,true);
     return NULL;

@@ -44,8 +44,10 @@ set(size_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/webrtc-size-t.patch")
 set(receiver_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/webrtc-receiver.patch")
 # 可靠与有损通道分别配置，直到对端确认 DCEP 后才交付可靠通道。
 set(channel_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/webrtc-data-channel.patch")
+# 提名必须等待本轮响应。首次选路失败无旧发送对，先到的入站检查不能跳过 TURN 登记。
+set(ice_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/webrtc-initial-ice.patch")
 # 补丁发生改变时重新配置，避免旧副本继续参与链接。
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${size_patch}" "${receiver_patch}" "${channel_patch}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${size_patch}" "${receiver_patch}" "${channel_patch}" "${ice_patch}")
 file(COPY "${DEPS}/webrtc-c-1.20.2/src" DESTINATION "${WEB}")
 # git apply 只检查源码上下文。
 # 此处不能读取或者修改外部项目的索引。
@@ -68,6 +70,12 @@ execute_process(COMMAND "${GIT_EXECUTABLE}" apply --no-index "${channel_patch}"
     WORKING_DIRECTORY "${WEB}" RESULT_VARIABLE rc)
 if(NOT rc EQUAL 0)
     message(FATAL_ERROR "Unable to apply pinned WebRTC data channel patch")
+endif()
+# 与其它传输补丁一样，只处理固定版本的构建副本。
+execute_process(COMMAND "${GIT_EXECUTABLE}" apply --no-index "${ice_patch}"
+    WORKING_DIRECTORY "${WEB}" RESULT_VARIABLE rc)
+if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "Unable to apply pinned ICE nomination and restart patch")
 endif()
 set(PIC "${DEPS}/kvs-pic-1.3.2/src")
 # 子工程只构建库。

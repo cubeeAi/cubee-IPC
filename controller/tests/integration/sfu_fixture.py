@@ -162,20 +162,35 @@ async def run(folder):
     parent = os.environ["CUBEE_PARENT_NET"]
     if os.readlink("/proc/self/ns/net") == parent or socket.if_nameindex() != [(1, "lo")]:
         raise RuntimeError("requires isolated network")
-    # 只有回环接口时构造一个文档专用测试地址，供两个 ICE 端点互连。
-    # 文档专用网段只供此测试中的主客双方使用。
     # 没有通往外部的默认路由。
+    relay = os.environ.get("CUBEE_TEST_TURN_TLS") == "1"
+    # SDK 过滤文档网段的中继候选。在无出口的独立网络模拟可路由的 TURN 端点。
+    import ipaddress
+    node = str(ipaddress.IPv4Address(os.environ["CUBEE_TEST_PUBLIC_NODE"])) if relay else "192.0.2.10"
     for cmd in ("link set lo up", "link add test0 type dummy",
-                "address add 192.0.2.10/24 dev test0", "link set test0 up"):
+                f"address add {node}/24 dev test0", "link set test0 up"):
         # 任何一步失败均退出。
         # 不能更改为使用宿主机的正常网络。
         subprocess.run(["ip", *cmd.split()], check=True, timeout=4)
 
-    # 证书只对 localhost 生效，测试不修改系统证书库。
+    if relay and os.environ.get("CUBEE_TEST_DELAY_SIGNAL") == "1":
+        # 强制对端的 UDP 检查先于信令候选到达，验证仍能通过 TURN 建立权限。
+        # 仅延迟私有回环里的两条 TCP 链路，SFU 内部媒体转发保留原路径。
+        def tc(rule):
+            subprocess.run(["tc", *rule.split()], check=True, timeout=4)
+
+        tc("qdisc add dev lo root handle 1: prio bands 3 priomap" + " 0" * 16)
+        tc("qdisc add dev lo parent 1:3 handle 30: netem delay 50ms")
+        for port in (18443, int(os.environ.get("CUBEE_TEST_TURN_TLS_PORT", "443"))):
+            for direction in ("sport", "dport"):
+                tc("filter add dev lo protocol ip parent 1: prio 1 u32 match ip protocol 6 0xff "
+                   f"match ip {direction} {port} 0xffff flowid 1:3")
+
+    # 仅供隔离的信令与 TURN 端点，测试不修改系统证书库。
     cert, key = folder / "cert.pem", folder / "key.pem"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
                     "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=localhost",
-                    "-addext", "subjectAltName=DNS:localhost"], check=True,
+                    "-addext", "subjectAltName=DNS:localhost,DNS:turn.cubee.test"], check=True,
                    stderr=subprocess.DEVNULL, timeout=10)
     # 临时密钥只在服务端读取。
     # 设备测试程序接收公开证书作为本轮信任根。
@@ -189,11 +204,24 @@ async def run(folder):
     # 显式配置本地候选和 STUN 地址。
     # 避免默认主机名在离线环境中引起解析失败。
     config.write_text("port: 17880\nbind_addresses: ['127.0.0.1']\n"
-                      "rtc:\n  node_ip: 192.0.2.10\n  use_external_ip: false\n"
-                      "  stun_servers: ['192.0.2.10:17882']\n  udp_port: 17882\n  tcp_port: 17881\n"
+                      f"rtc:\n  node_ip: {node}\n  use_external_ip: false\n"
+                      f"  stun_servers: ['{node}:17882']\n  udp_port: 17882\n  tcp_port: 17881\n"
                       f"keys:\n  '{api}': '{secret}'\n")
     # 配置位于仅当前用户可访问的临时目录中。
     # 文件也仅向所有者开放。
+    if relay:
+        # 测试根和解析仅挂到本进程的私有挂载命名空间，绝不改写宿主文件。
+        if os.readlink("/proc/self/ns/mnt") == os.environ["CUBEE_PARENT_MNT"]:
+            raise RuntimeError("private mount namespace required")
+        hosts = folder / "hosts"
+        hosts.write_text(f"127.0.0.1 localhost\n{node} turn.cubee.test\n")
+        subprocess.run(["mount", "--bind", hosts, "/etc/hosts"], check=True)
+        subprocess.run(["mount", "--bind", cert, "/etc/ssl/certs/ca-certificates.crt"], check=True)
+        with config.open("a") as out:
+            # 项目与上游均默认通告 443，隔离测试应让 TLS 监听端口与通告一致。
+            port = int(os.environ.get("CUBEE_TEST_TURN_TLS_PORT", "443"))
+            out.write(f"turn:\n  enabled: true\n  domain: turn.cubee.test\n  tls_port: {port}\n"
+                      f"  cert_file: {cert}\n  key_file: {key}\n")
     config.chmod(0o600)
     # 服务端输出不落盘，测试结果仅由 C 客户端实际握手和发布状态判定。
     proc = await asyncio.create_subprocess_exec(sys.argv[1], "--config", config,

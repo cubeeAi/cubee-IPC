@@ -51,7 +51,11 @@ if(BUILD_TESTING)
     # 该测试需要隔离网络和本地 LiveKit Server，由开发机脚本单独运行。
     # 集成测试端需要订阅视频并断言实际解包，正式 IPC 只能订阅授权语音。
     # 同一套收发代码单独编译，测试观察接口不会链接到产品。
+    # 与独立模拟器验收端配合，只访问本机的临时授权夹具。
+    cubee_test(cubee-independent-test tests/independent.c cubee_rtc)
     cubee_test(cubee-room-pair-test tests/room_pair.c cubee_rtc cubee_peer cubee_livekit_protocol cubee_source)
+    # 仅在隔离测试拦截首轮 STUN 和延迟 Answer，以真实重协商和恢复收帧判定成功。
+    target_link_options(cubee-room-pair-test PRIVATE -Wl,--wrap=sendto,--wrap=restartIce,--wrap=cubee_signal_read)
     target_sources(cubee-room-pair-test PRIVATE livekit/room.c webrtc/publisher.c)
     target_compile_definitions(cubee-room-pair-test PRIVATE CUBEE_TEST_RECEIVER _DEFAULT_SOURCE)
     target_include_directories(cubee-room-pair-test PRIVATE internal)

@@ -1,0 +1,131 @@
+--- a/src/source/Ice/IceAgent.c
++++ b/src/source/Ice/IceAgent.c
+@@ -604,2 +604,10 @@
+     CHK_STATUS(findCandidateWithIp(&candidateIpAddr, pIceAgent->remoteCandidates, &pDuplicatedIceCandidate));
++    /* 入站检查可能先于信令到达。此时已有候选对，但还没有向 TURN 登记该对端。
++     * 只在信令确认同一 UDP 地址后复用原候选，保留原有地址过滤和去重。 */
++    if (pDuplicatedIceCandidate != NULL && pDuplicatedIceCandidate->iceCandidateType == ICE_CANDIDATE_TYPE_PEER_REFLEXIVE &&
++        remoteProtocol == KVS_SOCKET_PROTOCOL_UDP) {
++        pIceCandidate = pDuplicatedIceCandidate;
++        freeIceCandidateIfFail = FALSE;
++        goto registerTurnPeer;
++    }
+     CHK(pDuplicatedIceCandidate == NULL, retStatus);
+@@ -622,3 +630,4 @@
++registerTurnPeer:
+     /* pass remote candidate to each turnConnection */
+     CHK_STATUS(doubleListGetHeadNode(pIceAgent->localCandidates, &pCurNode));
+     while (pCurNode != NULL) {
+@@ -751,3 +760,7 @@
+     if (!ATOMIC_LOAD_BOOL(&pIceAgent->restart)) {
+         pIceAgent->isControlling = isControlling;
++    } else if (pIceAgent->pDataSendingIceCandidatePair == NULL) {
++        /* 首次建连未选路，没有脱离旧列表的发送对需要单独释放。
++         * 重启后的首对归新列表所有，销毁时不能再按遗留发送对释放。 */
++        ATOMIC_STORE_BOOL(&pIceAgent->restart, FALSE);
+     }
+@@ -2633,6 +2646,10 @@
+     // reset transaction id list to ignore future connectivity check response.
+     transactionIdStoreClear(pNominatedCandidatePair->pTransactionIdStore);
++    /* 普通连通检查成功不代表对端已经收到 USE-CANDIDATE。
++     * 保持提名状态，由原定时器重发，只有本轮匹配并通过校验的
++     * Binding 成功响应才允许转到 READY 并启动 DTLS。 */
++    pNominatedCandidatePair->state = ICE_CANDIDATE_PAIR_STATE_IN_PROGRESS;
+-
++
+     // move not nominated candidate pairs to frozen state so the second connectivity check only checks the nominated pair.
+     CHK_STATUS(doubleListGetHeadNode(pIceAgent->iceCandidatePairs, &pCurNode));
+     while (pCurNode != NULL) {
+--- a/src/source/Ice/TurnConnection.c
++++ b/src/source/Ice/TurnConnection.c
+@@ -115,7 +115,9 @@
+     pTurnConnection->currRecvDataLen = 0;
+     pTurnConnection->allocationExpirationTime = INVALID_TIMESTAMP_VALUE;
+     pTurnConnection->nextAllocationRefreshTime = 0;
+-    pTurnConnection->currentTimerCallingPeriod = DEFAULT_TURN_TIMER_INTERVAL_BEFORE_READY;
++    /* TCP 建连、TLS 和分配连续等待本地调度。缩短首次检查周期，保持报文重发节拍。 */
++    pTurnConnection->currentTimerCallingPeriod = protocol == KVS_SOCKET_PROTOCOL_TCP
++        ? 10 * HUNDREDS_OF_NANOS_IN_A_MILLISECOND : DEFAULT_TURN_TIMER_INTERVAL_BEFORE_READY;
+     pTurnConnection->ipFamilyType = turnServerIpFamily;
+
+     SNPRINTF(turnStateMachineName, MAX_STATE_MACHINE_NAME_LENGTH, "%s-%p", TURN_STATE_MACHINE_NAME, (PVOID) pTurnConnection);
+@@ -383,6 +385,11 @@
+                     // change after reaching TURN_PEER_CONN_STATE_READY due to refreshing permission and channel.
+                     if (!pTurnPeer->ready) {
+                         pTurnPeer->ready = TRUE;
++                    }
++                    /* 只有认证成功且事务匹配的绑定才能打开通道并开始计算权限有效期。
++                     * 后续仍使用 SDK 原有的权限刷新与重绑流程。 */
++                    if (pTurnConnection->protocol == KVS_SOCKET_PROTOCOL_TCP) {
++                        pTurnPeer->permissionExpirationTime = TURN_PERMISSION_LIFETIME + currentTime;
+                     }
+                     pTurnPeer->connectionState = TURN_PEER_CONN_STATE_READY;
+
+@@ -793,7 +800,10 @@
+
+     pTurnPeer = &pTurnConnection->turnPeerList[pTurnConnection->turnPeerCount++];
+
+-    pTurnPeer->connectionState = TURN_PEER_CONN_STATE_CREATE_PERMISSION;
++    /* RFC 8656 §12: ChannelBind 同时安装权限。TCP 初次绑定省去独立的
++     * CreatePermission 往返；原通道号、认证、响应匹配和失败处理不变。 */
++    pTurnPeer->connectionState = pTurnConnection->protocol == KVS_SOCKET_PROTOCOL_TCP
++        ? TURN_PEER_CONN_STATE_BIND_CHANNEL : TURN_PEER_CONN_STATE_CREATE_PERMISSION;
+     pTurnPeer->address = *pPeerAddress;
+     pTurnPeer->xorAddress = *pPeerAddress;
+     /* safe to down cast because DEFAULT_TURN_MAX_PEER_COUNT is enforced */
+@@ -1225,6 +1235,13 @@
+     MUTEX_LOCK(pTurnConnection->lock);
+     locked = TRUE;
+
++    /* 分配成功即恢复原周期。只在定时器线程中改周期，避免接收回调反向获取队列锁。 */
++    if (pTurnConnection->currentTimerCallingPeriod < DEFAULT_TURN_TIMER_INTERVAL_BEFORE_READY &&
++        (ATOMIC_LOAD_BOOL(&pTurnConnection->hasAllocation) || ATOMIC_LOAD_BOOL(&pTurnConnection->stopTurnConnection))) {
++        CHK_STATUS(timerQueueUpdateTimerPeriod(pTurnConnection->timerQueueHandle, customData, timerId,
++                                               DEFAULT_TURN_TIMER_INTERVAL_BEFORE_READY));
++        pTurnConnection->currentTimerCallingPeriod = DEFAULT_TURN_TIMER_INTERVAL_BEFORE_READY;
++    }
+     CHK_STATUS(stepTurnConnectionStateMachine(pTurnConnection));
+
+     stopScheduling = ATOMIC_LOAD_BOOL(&pTurnConnection->shutdownComplete);
+--- a/src/source/Ice/TurnConnection.h
++++ b/src/source/Ice/TurnConnection.h
+@@ -193,6 +193,8 @@
+     UINT64 nextAllocationRefreshTime;
+
+     UINT64 currentTimerCallingPeriod;
++    /* 初次 TLS 分配区分状态检查和同一事务重发。只由定时器持锁更新。 */
++    UINT64 nextAllocateSend;
+     BOOL deallocatePacketSent;
+     TurnProfileDiagnostics turnProfileDiagnostics;
+     PStateMachine pStateMachine;
+--- a/src/source/Ice/TurnConnectionStateMachine.c
++++ b/src/source/Ice/TurnConnectionStateMachine.c
+@@ -281,6 +281,16 @@
+     }
+
+     CHK_STATUS(getTurnConnectionIpAddress(pTurnConnection, &pTurnServerIp));
++    if (pTurnConnection->protocol == KVS_SOCKET_PROTOCOL_TCP) {
++        /* 读线程也使用同一套接字锁驱动 TLS。完成前不提交应用层请求。
++         * 每轮仍检查握手超时，收到挑战后无需等到下次重发。 */
++        PSocketConnection socket = pTurnConnection->pControlChannel;
++        MUTEX_LOCK(socket->lock);
++        BOOL ready = socket->pTlsSession != NULL && socket->pTlsSession->state == TLS_SESSION_STATE_CONNECTED;
++        MUTEX_UNLOCK(socket->lock);
++        CHK(ready && currentTime >= pTurnConnection->nextAllocateSend, STATUS_SUCCESS);
++        pTurnConnection->nextAllocateSend = currentTime + DEFAULT_TURN_TIMER_INTERVAL_BEFORE_READY;
++    }
+     CHK_STATUS(iceUtilsSendStunPacket(pTurnConnection->pTurnPacket, NULL, 0, pTurnServerIp, pTurnConnection->pControlChannel, NULL, FALSE));
+
+ CleanUp:
+@@ -358,7 +368,10 @@
+         pTurnConnection->state = TURN_STATE_ALLOCATION;
+     } else {
+         CHK(currentTime <= pTurnConnection->stateTimeoutTime, STATUS_TURN_CONNECTION_ALLOCATION_FAILED);
+-    }
++        /* 新的认证请求立即发送，仅限制相同 Allocate 的重复发送。 */
++        CHK(pTurnConnection->protocol != KVS_SOCKET_PROTOCOL_TCP || currentTime >= pTurnConnection->nextAllocateSend, STATUS_SUCCESS);
++    }
++    pTurnConnection->nextAllocateSend = currentTime + DEFAULT_TURN_TIMER_INTERVAL_BEFORE_READY;
+
+     getTurnConnectionIpAddress(pTurnConnection, &pTurnServerIp);
+     CHK_STATUS(iceUtilsSendStunPacket(pTurnConnection->pTurnPacket, pTurnConnection->longTermKey, ARRAY_SIZE(pTurnConnection->longTermKey),

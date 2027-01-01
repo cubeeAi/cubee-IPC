@@ -17,6 +17,8 @@ int cubee_source_open(struct cubee_source **out, const struct cubee_frame **init
 
 // 发布准备结束后激活队列。仅接受新的解码恢复点，丢弃预热增量帧。
 int cubee_source_activate(struct cubee_source *source);
+// 仅在实际视频路径变化时通知副路，和下一次 IDR 合并发送。
+void cubee_source_tcp_relay(struct cubee_source *source, bool relay);
 // frame 为空表示暂时无帧。非空时在下一次读取前必须调用 release。
 // idr 为真时合并一次关键帧请求，不阻塞当前读取者。
 int cubee_source_next(struct cubee_source *source, bool idr, const struct cubee_frame **frame);

@@ -234,10 +234,11 @@ static void cubee_pair(bool timeout)
     // 等待真实传输就绪，起始时只有恢复点会触发双发。
     // 循环上限约束真实等待时间，注入的逻辑时间只推进设备租约。
     // 不使用真实网络耗时作为是否允许进入双发的断言。
+    int64_t dual_at=0;
     for (int i=0;i<400;i++) {
         // 即使最后一轮才连接，后续的提交也晚于建连并在双发期限以内。
         cubee_direct_tick(path,CUBEE_VIEWER,"PA_1",2800+3*i);
-        if (cubee_direct_idr(path)) break;
+        if (cubee_direct_idr(path)) { dual_at=2800+3*i; break; }
         assert(!restored && i<399);
         usleep(10000);
     }
@@ -251,22 +252,28 @@ static void cubee_pair(bool timeout)
     }
     // 只有接收回调核验过解密后的尾部字节才允许模拟终端提交。
     assert(atomic_load(&received));
-    cubee_input(CUBEE_VIEWER,"commit","",4100);
+    // 复现解码与确认累计超过 1.8 秒。原轨在确认之前仍必须保持。
+    assert(dual_at);
+    cubee_direct_tick(path,CUBEE_VIEWER,"PA_1",dual_at+2100);
+    // 双发期间仍要限制中继的关键帧，只有直连提交才恢复原编码预算。
+    assert(!restored && !committed && !cubee_direct_committed(path));
+    cubee_input(CUBEE_VIEWER,"commit","",dual_at+2200);
     // 空 SFU 指针在正常转发时必然报错。
     // 提交后继续发送成功表明新视频仅写入直连发送器。
-    assert(committed && !restored);
+    assert(committed && !restored && cubee_direct_committed(path));
     f.timestamp_us+=40000;
     assert(!cubee_direct_frame(path,NULL,&f));
     // 只接受前进的解码计数，同一帧不能通过反复报告无限延长停发。
-    cubee_input(CUBEE_VIEWER,"health","9",4600);
-    cubee_input(CUBEE_VIEWER,"health","9",6000);
+    cubee_input(CUBEE_VIEWER,"health","9",dual_at+2700);
+    cubee_input(CUBEE_VIEWER,"health","9",dual_at+4100);
     // 超时点选在有效健康消息之后两秒，且离重复消息不到一秒。
     // 如果实现误把重复解码进度当作续租，本轮将得不到恢复确认。
-    if (timeout) cubee_direct_tick(path,CUBEE_VIEWER,"PA_1",6601);
-    else cubee_input(CUBEE_VIEWER,"fallback","",6100);
-    assert(restored && cubee_direct_idr(path));
+    if (timeout) cubee_direct_tick(path,CUBEE_VIEWER,"PA_1",dual_at+4701);
+    else cubee_input(CUBEE_VIEWER,"fallback","",dual_at+4200);
+    // 直连失联后必须与恢复帧一起重新启用中继限制。
+    assert(restored && !cubee_direct_committed(path) && cubee_direct_idr(path));
     // 模拟迟到的旧提交，恢复状态不得退回直连。
-    cubee_input(CUBEE_VIEWER,"commit","",6700);
+    cubee_input(CUBEE_VIEWER,"commit","",dual_at+4800);
     // 等待恢复帧期间不得投递预测帧，下一帧 IDR 必须进入 SFU。
     f.flags=0;
     assert(!cubee_direct_frame(path,NULL,&f));

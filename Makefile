@@ -31,6 +31,13 @@ test-controller: build-controller
 
 # 单独运行官方 SFU 集成测试。私有 netns 不配置默认路由，退出后自动释放。
 # 仅允许显式指定的主机服务，不依赖开发机已有的房间、密钥或端口。
+.PHONY: test-controller-turn-tls
+# 只在无外部路由、独立挂载的测试网络验证 UDP 不可达时的 TURN/TLS 媒体握手。
+test-controller-turn-tls: build-controller
+	@test -x "$(LIVEKIT_SERVER)"
+	@test -n "$(CUBEE_TEST_PUBLIC_NODE)" || { echo 'Set CUBEE_TEST_PUBLIC_NODE for isolated TURN tests'; exit 1; }
+	CUBEE_TEST_TURN_TLS=1 CUBEE_PARENT_MNT=$$(readlink /proc/self/ns/mnt) CUBEE_PARENT_NET=$$(readlink /proc/self/ns/net) unshare -Urnm -- python3 -B controller/tests/integration/sfu_fixture.py "$(LIVEKIT_SERVER)" build/controller-host/cubee-room-pair-test
+
 test-controller-sfu: build-controller
 	@test -x "$(LIVEKIT_SERVER)" || { echo 'Set LIVEKIT_SERVER to the host LiveKit Server binary'; exit 1; }
 	CUBEE_PARENT_NET=$$(readlink /proc/self/ns/net) unshare -Urn -- python3 -B controller/tests/integration/sfu_fixture.py "$(LIVEKIT_SERVER)" build/controller-host/cubee-sfu-test

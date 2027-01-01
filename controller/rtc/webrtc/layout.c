@@ -125,7 +125,7 @@ static int cubee_reject_old(char **dest,size_t *space,const char *m,const char *
 {
     size_t length;
     const char *mid=cubee_remote_mid(m,end,&length);
-    // 拒绝段只使用最初的媒体声明与 MID。
+    // 拒绝段保留原有负载编号、编码映射与 MID。
     // 截断或过短的媒体声明不能继续改写。
     const char *line=strstr(m,"\r\n");
     if (!mid || !line || line>=end || line-m<10) return -EPROTO;
@@ -141,6 +141,15 @@ static int cubee_reject_old(char **dest,size_t *space,const char *m,const char *
     if (!rc) rc=cubee_sdp_append(dest,space,attributes,sizeof(attributes)-1);
     if (!rc) rc=cubee_sdp_append(dest,space,mid,length);
     if (!rc) rc=cubee_sdp_append(dest,space,direction,sizeof(direction)-1);
+    // 项目固定的 Pion 会逐个解析端口为零的动态负载。只拷贝本段编码映射，
+    // 不回送候选、密钥、流标识或历史轨道方向。沿用原应答的总容量限制。
+    for (const char *attr=line+2;!rc && attr<end;) {
+        const char *next=memchr(attr,'\n',(size_t)(end-attr));
+        if (!next || next==attr || next[-1]!='\r') return -EPROTO;
+        if (next-attr>9 && !memcmp(attr,"a=rtpmap:",9))
+            rc=cubee_sdp_append(dest,space,attr,(size_t)(next+1-attr));
+        attr=next+1;
+    }
     return rc;
 }
 
@@ -248,8 +257,8 @@ int cubee_offer_order(struct cubee_layout *p,char *sdp)
     return 0;
 }
 
-// 退役轨道不能继续声明 SSRC 和 MSID。
-// 对端看到保留的发送标记仍可能将原流映射到已停用的接收器。
+// 停用轨不再声明流身份，但仍需标明其 SSRC。否则延迟抵达的旧 RTP 会
+// 触发 Pion 的未声明源兼容逻辑，占用无 MID 的接收器，阻止原槽重新启用。
 void cubee_disable_sources(char *sdp)
 {
     // 读写指针均在原始可写缓冲区中。
@@ -266,10 +275,15 @@ void cubee_disable_sources(char *sdp)
             const char *flag=strstr(read,"\na=inactive");
             inactive=flag && (!next || flag<next);
         }
-        // 停用时只删流身份与 SSRC 关联。
-        // 保留 m-line、MID、方向和编解码能力以支持同一位置重新启用。
-        if (!inactive || (strncmp(read,"a=ssrc:",7) && strncmp(read,"a=ssrc-group:",13) &&
-                          strncmp(read,"a=msid:",7))) {
+        // 只保留来源的 cname，不保留 msid、标签及重传分组。
+        bool keep=true;
+        if (inactive && !strncmp(read,"a=ssrc:",7)) {
+            const char *attr=memchr(read,' ',(size_t)(end-read));
+            keep=attr && end-attr>7 && !strncmp(attr," cname:",7);
+        } else if (inactive && (!strncmp(read,"a=ssrc-group:",13) || !strncmp(read,"a=msid:",7))) {
+            keep=false;
+        }
+        if (keep) {
             size_t n=(size_t)(end-read);
             memmove(write,read,n);
             write+=n;

@@ -22,12 +22,18 @@ enum cubee_live_quality {
     CUBEE_LIVE_ECONOMY = 1, CUBEE_LIVE_STANDARD = 2, CUBEE_LIVE_HD = 3, CUBEE_LIVE_UHD = 4
 };
 
+// .live 首字节之后的本地控制，零仍只请求 IDR。切换预算也请求恢复帧。
+// 只允许固定档，网络输入不能传入编码器的原始参数。
+enum cubee_live_budget { CUBEE_LIVE_TCP = 1, CUBEE_LIVE_NORMAL = 2 };
+
 // cubee_live_stream 由本地直播 socket 线程独占，借用帧仅持续到下次取帧。
 struct cubee_live_stream {
     void *context;
     // next 以有限时间等待完整 AU，0 表示暂时无帧，1 表示有帧，负值结束直播副路。
     int (*next)(void *context, struct cubee_frame *frame);
     int (*keyframe)(void *context);
+    // 可选，仅标准档独立 H.264 编码器支持，不能影响主路录像。
+    int (*budget)(void *context, enum cubee_live_budget budget);
     void (*close)(void *context);
 };
 

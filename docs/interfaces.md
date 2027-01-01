@@ -29,7 +29,9 @@ ACCEPTED 表示接单，DONE 表示实际执行完成，与 MQTT PUBACK 不同�
 
 `supportedVideoCodecs` 接受最多两个小写编码名 `h264`、`h265`。包含 `h265` 时选 H.265，省略、空数组或仅声明 `h264` 时选 H.264。同一会话首次接单确定编码，同一 `reqId` 的重投沿用原回执。如果客户端声明 H.265 后协商或解码失败，结束原会话，再以 `["h264"]` 和新的会话身份重建一次。设备协议按 [Issue #3](https://github.com/cubeeAi/cubee-IPC/issues/3) 更新，上游应同步使用新的建会载荷。
 
-新固件允许 `startLive.mediaConnection.direct`（`{"version":1,"stun":""}`）、本次 `viewerIdentity` 和 `activeUntil`。支持空地址或单个自有 `stun:IPv4:端口`。原房间首帧后通过定向可靠主题 `cubee.ipc.direct.v1` 协商，终端实际呈现后才停交原轨视频，失联或进度过期从新 IDR 恢复。保留语音、控制、授权与停止合同。详见[直连 v1](live-p2p.md#v1-实现与验收)。
+新固件允许 `startLive.mediaConnection.direct`（`{"version":1,"stun":""}`）、本次 `viewerIdentity` 和 `activeUntil`。支持空地址或单个自有 `stun:IPv4:端口`。MAIN 0.3.75 起支持授权后独立 WSS 与 SFU 并行协商，观看端使用响应中同源的 `direct.signalUrl`，设备复核实际编码格式和入房中继策略后可提前发送视频。旧协商、提交和健康进度继续使用定向可靠主题 `cubee.ipc.direct.v1`，终端实际呈现后才停交原轨视频，失联或进度过期从新 IDR 恢复。保留语音、控制、授权与停止合同。详见[直连 v1](live-p2p.md#v1-实现与验收)。
+
+MAIN 0.3.76 候选版本支持平台独立视频租约。设备直连握手带 `X-Cubee-Direct: 2`，首包仍只含本次发布票据的摘要。只有 Core 复核同代次的两端后发出的 `probe2` 启用独立路径。该连接承载协商、提交、进度及设备确认，不需要 LiveKit 房间或轨道 SID。接收端必须持续实际解码，设备 2 秒收不到有效进度即停发直连。信令断开、授权到期、平台撤权或强制中继都会结束直连资格。SFU 仍承担音频、切档及其他原有控制。普通 `probe` 交回原房间，旧终端不能凭预览进入独立播放。
 
 每次观看有独立房间 ipc/{deviceId}/{sessionId} 和设备媒体连接。设备与客户端进入该次观看的同一房间；设备 identity 为 device:{deviceId}，观看者为 viewer:{userId}:{sessionId}。可以共享采集和编码资源，但各观看的停止、失败和回收边界独立。
 
@@ -105,7 +107,7 @@ control_state_file 为私有原子日志，保留最多 128 条命令结果、64
 
 重启后按接单顺序恢复待发回执，旧观看会话不复活。设备不在日志或状态文件中保存 Token。
 
-新板级配置使用 `boards/hi3516cv610-sc4336p/media-1440p.conf` 作为 `media.board_config` 的来源。主路为 SC4336P 原生 2560×1440、30 fps H.265 Main，CBR 起测值 4000 kbps。板端仍识别同规格的显式 H.264 配置，便于对比测试。C 主控经 `<socket_path>.live` 建立副路，首字节低七位 1～4 对应四档，最高位为 1 选择 H.265，后续字节 0 请求 IDR。关闭连接释放副路，TF 主路持续生产。升级时一并核对主控、媒体服务和板级配置。
+新板级配置使用 `boards/hi3516cv610-sc4336p/media-1440p.conf` 作为 `media.board_config` 的来源。主路为 SC4336P 原生 2560×1440、30 fps H.265 Main，CBR 起测值 4000 kbps。板端仍识别同规格的显式 H.264 配置，便于对比测试。C 主控经 `<socket_path>.live` 建立副路，首字节低七位 1～4 对应四档，最高位为 1 选择 H.265，后续字节 0 请求 IDR。标准档 H.264 副路还接受 1（TCP 中继，640 kbps，I/P 超帧重编阈值 12/8 KiB）、2（恢复原设备预算），同时请求 IDR。只有实际上行选中 TCP 中继且 SFU 仍承担视频时才启用限制。分辨率和帧率保持 1280×720、30 fps，直连接管时恢复。旧板无动态调节时仍只申请 IDR。关闭连接释放副路，TF 主路持续生产。升级时一并核对主控、媒体服务和板级配置。
 
 ## 应用版本及启动信息
 

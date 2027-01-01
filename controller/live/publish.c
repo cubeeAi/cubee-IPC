@@ -14,6 +14,9 @@ struct cubee_live {
     // 业务代码不访问其内部队列或套接字。
     struct cubee_source *source;
     struct cubee_room *room;
+    struct cubee_race *race;
+    unsigned caps;
+    char session[513];
     // 音频控制只在实际采集会话中运行。
     // 诊断源可通过已有测试接口使用同一房间。
     struct cubee_voice *voice;
@@ -24,7 +27,7 @@ struct cubee_live {
     struct cubee_frame format;
     enum cubee_live_quality current;
     uint8_t kind;
-    bool acquired;
+    bool acquired, preview;
     // 同一会话允许在多个物理编码器之间切换。
     // 需要保存最后一次成功发送的媒体时间。
     uint64_t last_pts,offset;
@@ -55,6 +58,11 @@ static int cubee_release_source(struct cubee_live *s,bool pause)
 // 撤销旧轨道并等待协商回执，再交还相机，禁止复用旧采集队列。
 int cubee_live_pause(struct cubee_live *s)
 {
+    // 隐私暂停先停止两路媒体。只有已经存在的原房间允许在恢复时重新发布。
+    if (s->race) {
+        int closed=cubee_race_close(&s->race);
+        if (closed || !s->room) return closed ? closed : -ENOTCONN;
+    }
     int rc=cubee_room_pause(s->room); // 只有撤轨成功才能通知控制线程暂停完成。
     return rc ? rc : cubee_release_source(s,true); // 撤轨失败时由 stop 走完整关闭流程。
 }
@@ -65,10 +73,12 @@ int cubee_live_stop(struct cubee_live **live)
     if (!live || !*live) return 0;
     struct cubee_live *s = *live;
     int rc=cubee_release_source(s,false);
+    int race=cubee_race_close(&s->race);
+    if (!rc) rc=race;
     int err = cubee_room_close(&s->room);
     // 未能释放的句柄不能丢失。
     // 外层根据是否为空决定能否归还观看槽。
-    if (!s->source && !s->room) {
+    if (!s->source && !s->room && !s->race) {
         free(s);
         *live = NULL;
     }
@@ -131,7 +141,9 @@ static int cubee_activate(struct cubee_live *s,enum cubee_live_quality q,const s
         .sid=cubee_room_video_sid(s->room),.generation=s->quality.generation+1};
     // 预热阶段结束后重新请求 IDR。
     // 不会把用户等待连接期间积压的内容倒序发送。
+    if (s->source) cubee_source_tcp_relay(s->source,cubee_room_tcp_video(s->room,s->race));
     int rc=s->source ? cubee_source_activate(s->source) : cubee_capture_primary(s->options->capture,true);
+    s->preview=false;
     if (!rc) {
         s->quality=state;
         s->current=q;
@@ -218,12 +230,32 @@ static const char *cubee_change_quality(void *ctx,const char *name,struct cubee_
     return "MEDIA_ERROR";
 }
 
+// 原房间建连期间只消费可独立起播的真实副路，不重复创建编码器。
+// 激活后每轮至多消费一帧，副路阻塞和超龄的处理仍由原采集线程负责。
+static int cubee_live_preview(void *source,struct cubee_room *room,bool idr)
+{
+    struct cubee_live *s=source;
+    if (!s->preview) {
+        int rc=cubee_source_activate(s->source);
+        if (rc) return rc;
+        s->preview=true;
+        idr=false;
+    }
+    const struct cubee_frame *frame=NULL;
+    int rc=cubee_source_next(s->source,idr,&frame);
+    if (!rc && frame) {
+        cubee_room_preview_frame(room,frame);
+        cubee_source_release(s->source);
+    }
+    return rc;
+}
+
 // cubee_live_start 在访问副路前复核授权。准备期间读线程会持续排空编码器。
 // 建轨须使用实际关键帧的尺寸、编码参数和时钟，禁止从请求档位猜测。
 int cubee_live_start(struct cubee_live **out, const struct cubee_admission *auth,
                      const struct cubee_view_options *o,uint8_t kind,const char *session)
 {
-    if (!out || *out || !auth) return -EINVAL;
+    if (!out || *out || !auth || !session || strlen(session)>512) return -EINVAL;
     // 从接单到工作者开始之间，令牌可能已到期。
     // 连接媒体之前再检查一次。
     int rc = cubee_rtc_validate(auth->url,auth->token,auth->expires,auth->ca);
@@ -239,6 +271,8 @@ int cubee_live_start(struct cubee_live **out, const struct cubee_admission *auth
     // 失败路径也使用正常停止函数，避免遗漏部分取得的租约。
     s->options=o;
     s->kind=kind;
+    // 只在本次授权有效且已进入观看线程后预连。取流不等待 DNS、TLS 和 WSS。
+    struct cubee_dial *dial=cubee_room_dial(auth);
     unsigned caps=0;
     if (o->capture) {
         // 拿到观看租约之后才能检查当前主路配置。
@@ -257,11 +291,22 @@ int cubee_live_start(struct cubee_live **out, const struct cubee_admission *auth
         s->format.kind!=CUBEE_FRAME_H265 || s->format.width!=2560 || s->format.height!=1440))
         q=CUBEE_LIVE_STANDARD;
     if (!rc) rc=cubee_choose_source(s,q,&initial,&copy);
-    // 在实际源和能力确认后才允许发起授权入房。
-    // 媒体端点不可用时不会连接业务服务。
-    if (!rc) rc=cubee_room_open(&s->room,auth,initial,o->capture ? (caps&1)!=0 : o->audio);
+    // 激活后队列会重新使用原首帧槽，先复制发布和质量报告需要的帧头。
+    struct cubee_frame header={0};
+    if (!rc && s->source && initial) {
+        header=*initial;
+        initial=&header;
+        cubee_dial_preview(dial,s,cubee_live_preview);
+    }
+    // 无论取流成败都收回信令线程；没有真实恢复帧时不声明轨道。
+    bool audio=o->capture ? (caps&1)!=0 : o->audio;
+    if (!rc) s->race=cubee_race_start(dial,initial,audio);
+    if (s->race) {
+        s->caps=caps;
+        strcpy(s->session,session);
+    } else rc=cubee_room_finish(&s->room,auth,initial,audio,dial,rc);
     if (!rc) rc=cubee_activate(s,q,initial);
-    if (!rc && o->capture) rc=cubee_voice_open(&s->voice,o->capture,s->room,o->device,session,caps);
+    if (!rc && s->room && o->capture) rc=cubee_voice_open(&s->voice,o->capture,s->room,o->device,session,caps);
     free((void *)copy.frame.payload);
     if (rc) {
         // 没有成功移交的资源也必须回收。
@@ -273,6 +318,21 @@ int cubee_live_start(struct cubee_live **out, const struct cubee_admission *auth
     return 0;
 }
 
+// SFU 失败仅撤销依赖它的语音和控制；视频直连只服从平台租约。
+static int cubee_live_transport_lost(struct cubee_live *s,int error)
+{
+    if (!s->race || !s->room) return error;
+    int closed=cubee_voice_close(&s->voice);
+    if (closed) return closed;
+    s->quality.sid=NULL;
+    return cubee_race_lost(s->race,&s->room,error);
+}
+
+bool cubee_live_pending(struct cubee_live *s)
+{
+    return s && cubee_race_pending(s->race);
+}
+
 // cubee_live_step 每轮给信令和视频各一次处理机会。
 // 信令接收会复查观看时限，退出后不能再提交媒体。
 int cubee_live_step(struct cubee_live *s, bool *published)
@@ -281,11 +341,20 @@ int cubee_live_step(struct cubee_live *s, bool *published)
     *published = false;
     // 信令服务限定本轮等待，防止视频长时间积压。
     // 调用返回时已经更新心跳和远端关键帧请求。
-    int rc = cubee_room_service_live(s->room,5);
+    bool had_room=s->room!=NULL;
+    int rc=s->race ? cubee_race_step(s->race,&s->room) : 0;
+    if (rc) return rc;
+    bool attached=!had_room && s->room;
+    if (attached) {
+        s->quality.sid=cubee_room_video_sid(s->room);
+        if (s->options->capture)
+            rc=cubee_voice_open(&s->voice,s->options->capture,s->room,s->options->device,s->session,s->caps);
+    }
+    if (!rc && s->room) rc=cubee_room_service_live(s->room,5);
     // 区分信令关闭和编码源关闭。只记录阶段、规格与错误码，避免泄露入房信息。
     if (rc) {
         fprintf(stderr,"live signaling ended rc=%d\n",rc);
-        return rc;
+        return cubee_live_transport_lost(s,rc);
     }
     const struct cubee_frame *frame = NULL;
     // 无帧是正常的调度结果，不能据此回报发布成功。
@@ -296,13 +365,17 @@ int cubee_live_step(struct cubee_live *s, bool *published)
         // 数据通道失败也会结束观看，须和上一条已经送达的切档回执区分。
         if (rc) {
             fprintf(stderr,"live control ended rc=%d\n",rc);
-            return rc;
+            return cubee_live_transport_lost(s,rc);
         }
     }
     struct cubee_capture_frame copy={0};
     bool idr=cubee_room_idr(s->room);
-    if (s->source) rc=cubee_source_next(s->source,idr,&frame);
-    else {
+    idr=cubee_race_idr(s->race) || idr || attached;
+    if (s->source) {
+        // 并行协商时房间可能晚于编码器激活，直连提交与回退也会改变视频路径。
+        cubee_source_tcp_relay(s->source,cubee_room_tcp_video(s->room,s->race));
+        rc=cubee_source_next(s->source,idr,&frame);
+    } else {
         if (idr) cubee_capture_idr(s->options->capture);
         rc=cubee_capture_view(s->options->capture,&copy,1);
         // 一毫秒内没有主码流属于正常情况。
@@ -321,14 +394,18 @@ int cubee_live_step(struct cubee_live *s, bool *published)
     if (current.timestamp_us+s->offset<=s->last_pts)
         s->offset=s->last_pts+current.duration_us-current.timestamp_us;
     current.timestamp_us+=s->offset;
-    rc=cubee_room_frame(s->room,&current);
+    if (s->race) rc=cubee_race_frame(s->race,s->room,&current,published);
+    else {
+        rc=cubee_room_frame(s->room,&current);
+        *published=!rc;
+    }
     if ((current.flags && s->last_pts==0) || rc)
-        fprintf(stderr,"live frame width=%u height=%u published=%d\n",current.width,current.height,rc);
+        fprintf(stderr,"live frame width=%u height=%u bytes=%zu published=%d\n",
+                current.width,current.height,(size_t)current.payload_size,rc);
     if (!rc) s->last_pts=current.timestamp_us;
     free((void *)copy.frame.payload);
     if (s->source) cubee_source_release(s->source);
-    *published = !rc;
-    return rc;
+    return rc ? cubee_live_transport_lost(s,rc) : 0;
 }
 
 // cubee_live_room 供同一个工作者投递授权音频和控制数据。

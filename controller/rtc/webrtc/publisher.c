@@ -52,7 +52,7 @@ struct cubee_publisher {
     bool receiver;
     // 只有 LiveKit 发布需要数据通道和多媒体段重排。
     bool video_only;
-    // 每条连接只启动一次 ICE，切档和回放换轨复用同一传输。
+    // 建连成功后切档和回放换轨复用同一传输。初次直播无选路时允许重收集一次。
     // 本地候选总数沿用 KVS_ICE_MAX_LOCAL_CANDIDATE_COUNT。
     // 只有有效候选才分配字符串，回调和取出操作共用 lock。
     // ice_started 仅由房间工作者更新，发布和订阅连接各自持有一份。
@@ -122,7 +122,7 @@ int cubee_peer_shutdown(void)
 static void cubee_open_control(UINT64 arg, PRtcDataChannel channel)
 {
     struct cubee_publisher *p = (void *)(uintptr_t)arg;
-    // 数据通道由连接持有，握手完成前不会向业务层交付房间。
+    // 数据通道由连接持有，直播媒体先就绪时也必须等此确认才能发送控制包。
     // 对端确认的是具体流，不能用任一流的 ACK 放行首条回放状态。
     // 即使可靠流就绪，发送时仍要单独核对传输连接是否断开。
     // 回调参数只在当前连接生命周期内有效。
@@ -468,17 +468,21 @@ void cubee_test_voice_input(struct cubee_publisher *p,uint32_t ssrc,uint16_t seq
 
 // 只有隔离测试目标模拟观看端设备，不启用真实解码器或播放链路。
 // 回调仅在抖动缓冲已经重组出完整访问单元后递增接收计数。
-static atomic_uint cubee_test_frames;
+// 每段合成视频有独立计数。迟到的上一代 RTP 只能增加原槽，不能算作新轨首帧。
+static atomic_uint cubee_test_frames[12];
 
-unsigned cubee_test_video_count(void)
+unsigned cubee_test_video_count(unsigned segment)
 {
-    return atomic_load(&cubee_test_frames);
+    return segment>0 && segment<12 ? atomic_load(&cubee_test_frames[segment]) : 0;
 }
 
 static void cubee_test_video_input(UINT64 arg,PFrame frame)
 {
     (void)arg;
-    if (frame && frame->frameData && frame->size>0) atomic_fetch_add(&cubee_test_frames,1);
+    if (!frame || !frame->frameData || frame->size<3) return;
+    const uint8_t *tail=frame->frameData+frame->size-3;
+    if (tail[0]==0xac && tail[1]==0xb7 && tail[2]>0 && tail[2]<12)
+        atomic_fetch_add(&cubee_test_frames[tail[2]],1);
 }
 
 // 与原有订阅端口共用订阅 Peer，发起测试后由 SFU 决定何时协商。
@@ -551,12 +555,26 @@ int cubee_peer_open(struct cubee_publisher **out, uint8_t kind, uint16_t width,
         return -ENOMEM;
     }
     cfg->iceTransportPolicy = ICE_TRANSPORT_POLICY_ALL;
-    // 保持原两秒候选收集窗口。发布端可提前协商，订阅端仍受三秒外层截止限制。
+    // 普通候选仍收集两秒。TURN/TLS 还需 TCP 建连、TLS 与分配往返，
+    // 仅给带视频的 SFU 发布端多留一次重传窗口。选路成功后 SDK 会提前结束。
     cfg->kvsRtcConfiguration.iceLocalCandidateGatheringTimeout = 2 * HUNDREDS_OF_NANOS_IN_A_SECOND;
     // RTP 的分片由核心按 MTU 处理。
     // 上层始终提交完整 AU。
     cfg->kvsRtcConfiguration.maximumTransmissionUnit = 1200;
     int rc = cubee_ice_config(cfg, ice);
+    if (!rc && ice && kind && !ice->video_only) {
+        for (unsigned i=0;i<ice->count;++i) {
+            if (!strncmp(ice->servers[i].url,"turns:",6)) {
+                cfg->kvsRtcConfiguration.iceLocalCandidateGatheringTimeout =
+                    3500 * HUNDREDS_OF_NANOS_IN_A_MILLISECOND;
+                // 多轮 TURN、提名、DTLS 串行推进，减少初次检查跨周期等待。
+                // 进入 READY 后 SDK 仍使用自己的低频保活间隔。
+                cfg->kvsRtcConfiguration.iceConnectionCheckPollingInterval =
+                    25 * HUNDREDS_OF_NANOS_IN_A_MILLISECOND;
+                break;
+            }
+        }
+    }
     // ICE 尚未创建连接时没有活动回调。
     // 直接释放两个分配的对象即可。
     if (rc) {
@@ -656,6 +674,52 @@ int cubee_peer_track(const struct cubee_publisher *p, bool audio, uint16_t *widt
     *width = p->width;
     *height = p->height;
     return 0;
+}
+
+// 只在发布握手完成后查询一次。统计不可用或走 UDP 时保留原编码设置。
+// 不向上层暴露候选地址、TURN URL 或短期凭据。
+bool cubee_peer_tcp_relay(struct cubee_publisher *p)
+{
+    RtcStats stats={.requestedTypeOfStats=RTC_STATS_TYPE_LOCAL_CANDIDATE};
+    if (!p || rtcPeerConnectionGetMetrics(p->pc,NULL,&stats)!=STATUS_SUCCESS) return false;
+    const RtcIceCandidateStats *local=&stats.rtcStatsObject.localIceCandidateStats;
+    return !strcmp(local->candidateType,"relay") && !strcmp(local->relayProtocol,"tcp");
+}
+
+// cubee_peer_restart_pending 仅在初次直播协商中使用。原 Answer、候选结束及排空
+// 均已确认才允许换代。已选路时即使 DTLS 较慢也继续等待，不打断正在进行的握手。
+int cubee_peer_restart_pending(struct cubee_publisher *p)
+{
+    if (!p || !p->video || p->receiver || p->video_only ||
+        !atomic_load(&p->gathered) || atomic_load(&p->connected)) return 0;
+    if (!p->answered) {
+        fprintf(stderr,"live handshake pending_answer\n");
+        return 0;
+    }
+    // 统计不可用时继续原协商。只判断是否选路，候选地址和凭据不出 SDK。
+    RtcStats stats={.requestedTypeOfStats=RTC_STATS_TYPE_CANDIDATE_PAIR};
+    if (rtcPeerConnectionGetMetrics(p->pc,NULL,&stats)!=STATUS_SUCCESS) {
+        fprintf(stderr,"live handshake missing_stats\n");
+        return 0;
+    }
+    const RtcIceCandidatePairStats *pair=&stats.rtcStatsObject.iceCandidatePairStats;
+    if (pair->localCandidateId[0] || atomic_load(&p->connected)) {
+        // 只记录选路进展，便于将 ICE 检查和后续 DTLS 等待区分开。
+        fprintf(stderr,"live handshake selected nominated=%d sent=%llu received=%llu\n",
+                !!pair->nominated,(unsigned long long)pair->packetsSent,(unsigned long long)pair->packetsReceived);
+        return 0;
+    }
+    // restartIce 会同步停止旧收集器，不能在持有候选锁时调用。
+    if (restartIce(p->pc)!=STATUS_SUCCESS) return -EIO;
+    pthread_mutex_lock(&p->lock);
+    // local_read 以前的字符串已移交，不能释放第二次。
+    bool drained=!p->local_error && p->local_count==p->local_read;
+    if (drained) p->local_count=p->local_read=0;
+    pthread_mutex_unlock(&p->lock);
+    if (!drained) return -EIO;
+    atomic_store(&p->gathered,false);
+    p->ice_started=p->offered=p->answered=false;
+    return 1;
 }
 
 // cubee_peer_offer 先生成首轮 Offer，再启动本地收集，避免同一候选同时进入两种消息。

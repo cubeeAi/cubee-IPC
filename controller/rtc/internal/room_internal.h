@@ -7,15 +7,19 @@
 // 避免在业务头文件公开 SDK 特有的内存布局。
 #include "livekit_rtc.pb.h"
 
-// 创建连接时同步借用 JoinResponse 和实际 SPS，调用结束后可释放解码消息。
-int cubee_publisher_create(struct cubee_publisher **out, uint8_t kind, uint16_t width,
-                           uint16_t height, bool audio, const livekit_pb_join_response_t *join,
-                           const char *profile);
+struct cubee_ice_config;
+// 只在入房校验以后展开 ICE 配置。各字段借用当前响应或本次直播授权。
+// 发布与语音连接都完成初始化后，调用者才能释放响应。
+int cubee_room_ice(struct cubee_ice_config *ice, const livekit_pb_join_response_t *join,
+                   const char *stun);
 
 // 交付服务器增量候选并查询已经协商的连接状态，调用者持有发布端。
 int cubee_trickle(struct cubee_publisher *p, livekit_pb_trickle_request_t *t);
 // SDP 字符串归解码后的应答所有，仅借用到本次调用结束。
 int cubee_answer(struct cubee_publisher *p, const livekit_pb_session_description_t *answer);
+
+// 核对 SFU 订阅通知与当前发布 SID，不改变发布或订阅授权。
+int cubee_video_subscribed(const uint8_t *buf,size_t size,const char *sid);
 
 // 只解析官方生成绑定中被裁剪的 track_published 消息。
 // 其他响应返回 -ENOMSG，畸形或轨道不匹配时禁止进入已发布状态。

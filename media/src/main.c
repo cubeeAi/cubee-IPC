@@ -127,7 +127,7 @@ struct cubee_live_socket {
 // cubee_live_serve 首字节低位为档位，最高位选择 H.265。后续字节 0 请求 IDR。
 // EOF、非法命令和慢读者仅关闭直播副路，不经过主录像 socket。
 // 在有效档位出现前不申请任何 SDK 或 VB 资源。
-// 后续字节只表示本连接的关键帧提示，不能修改会话格式。
+// 1、2 为标准档 H.264 本连接的中继和原始预算，不能切换规格或编码。
 // 收流连接的关闭结束本次编码所有权。
 static void cubee_live_serve(struct cubee_live_socket *live, int fd)
 {
@@ -151,8 +151,20 @@ static void cubee_live_serve(struct cubee_live_socket *live, int fd)
         ssize_t n = recv(fd, input, sizeof(input), MSG_DONTWAIT);
         if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) break;
         if (n > 0) {
-            unsigned char zero[sizeof(input)] = {0};
-            if (memcmp(input, zero, (size_t)n)) break;
+            // 先验证完整批次。只采用最后一次预算选择，避免重复设置硬编。
+            unsigned char budget = 0;
+            for (ssize_t i = 0; i < n; ++i) {
+                if (!input[i]) continue;
+                if (quality != CUBEE_LIVE_STANDARD || kind != CUBEE_FRAME_H264 ||
+                    (input[i] != CUBEE_LIVE_TCP && input[i] != CUBEE_LIVE_NORMAL)) {
+                    budget = 0xff;
+                    break;
+                }
+                budget = input[i];
+            }
+            if (budget == 0xff) break;
+            // 旧板无动态能力，保留原码率。SDK 参数错误由后端记录，继续交付有效视频。
+            if (budget && stream.budget) (void)stream.budget(stream.context, budget);
             int64_t now = cubee_now_ms();
             // 软件队列拥塞和 RTCP 可能同时请求，合并到四次每秒以内。
             if (now >= 0 && now - last_idr >= 250) {

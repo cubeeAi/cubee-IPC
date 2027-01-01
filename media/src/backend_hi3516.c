@@ -605,6 +605,9 @@ struct cubee_hi3516_live {
     ot_vb_pool pool;
     int fd;
     int user_vb, attached, enabled, encoder, started, bound;
+    // 首次进入中继时保存该通道的策略，直连恢复无需猜测硬编默认值。
+    ot_venc_super_frame_strategy normal;
+    unsigned bitrate;
 };
 
 // cubee_live_release 在 live_mutex 内执行。清理失败锁存副路故障，防止重用残留通道。
@@ -669,6 +672,40 @@ static int cubee_live_next(void *opaque, struct cubee_frame *frame)
     if (!(wait.revents & POLLIN)) return -EIO;
     // 用状态专属的取流器检查底层 pack 上限及 SPS/PPS。
     return cubee_read_au(&l->reader, frame);
+}
+
+// 仅由持有 VENC2 的取流线程在两帧之间调用。TCP 重传会阻塞后续 RTP，
+// 减少 720p 关键帧尖峰和平均上行负载，分辨率、节拍、GOP 和水印保持不变。
+// 分步更新，只记录失败步骤。超帧策略失败时不撤销已设置的平均码率。
+static int cubee_live_budget_apply(void *opaque, enum cubee_live_budget budget)
+{
+    struct cubee_hi3516_live *l = opaque;
+    ot_venc_chn_attr attr = {0};
+    td_s32 rc = ss_mpi_venc_get_chn_attr(CUBEE_LIVE_VENC, &attr);
+    if (rc != TD_SUCCESS) return cubee_sdk_error("live_attr_get", rc);
+    if (!l->bitrate) {
+        rc = ss_mpi_venc_get_super_frame_strategy(CUBEE_LIVE_VENC, &l->normal);
+        if (rc != TD_SUCCESS) return cubee_sdk_error("live_limits_get", rc);
+        l->bitrate = attr.rc_attr.h264_cbr.bit_rate;
+    }
+    ot_venc_super_frame_strategy strategy = l->normal;
+    unsigned rate = l->bitrate;
+    if (budget == CUBEE_LIVE_TCP) {
+        // 单帧阈值以 bit 计，允许硬编重编完整 AU，不能直接丢弃参考帧。
+        rate = 640;
+        strategy.super_frame_mode = OT_VENC_SUPER_FRAME_REENCODE;
+        strategy.reencode_priority = OT_VENC_REENCODE_FRAME_BITS_FIRST;
+        strategy.i_frame_bits_threshold = 12U * 1024U * 8U;
+        strategy.p_frame_bits_threshold = 8U * 1024U * 8U;
+    }
+    // 先更新码率，超帧策略若不支持仍保留码率保护。
+    attr.rc_attr.h264_cbr.bit_rate = rate;
+    rc = ss_mpi_venc_set_chn_attr(CUBEE_LIVE_VENC, &attr);
+    if (rc != TD_SUCCESS) return cubee_sdk_error("live_attr_set", rc);
+    rc = ss_mpi_venc_set_super_frame_strategy(CUBEE_LIVE_VENC, &strategy);
+    if (rc != TD_SUCCESS) return cubee_sdk_error("live_limits_set", rc);
+    fprintf(stderr, "cubee live budget kbps=%u\n", rate);
+    return 0;
 }
 
 // cubee_live_idr 由副路服务在收到本地 PLI 提示时调用。
@@ -780,7 +817,10 @@ static int cubee_open_live(void *opaque, enum cubee_live_quality quality,
 #undef CUBEE_LIVE_CALL
     // 全部准备成功才把实例通过接口交给 socket 工作者。
     // 失败时留空交付表，由本方法负责逐项撤回。
-    *stream = (struct cubee_live_stream){l, cubee_live_next, cubee_live_idr, cubee_live_close};
+    *stream = (struct cubee_live_stream){.context = l, .next = cubee_live_next,
+        .keyframe = cubee_live_idr, .close = cubee_live_close};
+    if (!legacy && quality == CUBEE_LIVE_STANDARD && kind == CUBEE_FRAME_H264)
+        stream->budget = cubee_live_budget_apply;
     // 这一位同时控制属性线程的封面来源及副路显示更新。
     // 必须在释放 live_mutex 前把 SDK 副路与属性状态一起提交。
     s->live_uses_vpss1 = !share_input;

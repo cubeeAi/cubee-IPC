@@ -38,6 +38,8 @@ struct cubee_source {
     // stop 撤销读取，active 控制预热期丢帧。
     // request 合并尚未消费的恢复提示。
     atomic_bool stop, active, request;
+    // 观看工作者写入目标，取流线程只在发生切换时更新硬编预算。
+    atomic_bool tcp_relay;
     // 两个索引按槽数取模。
     // 读写位置相等时队列为空。
     atomic_uint read, write;
@@ -84,14 +86,19 @@ static void *cubee_capture(void *arg)
     // 建立房间会错过一段参考帧。
     // 恢复前即使队列空闲也不交付增量帧。
     bool waiting = true;
+    bool limited = false;
     int rc = 0;
     while (!atomic_load(&s->stop)) {
         // 合并网络丢包、队列溢出和首次就绪的提示。
-        if (atomic_exchange(&s->request, false)) {
-            uint8_t zero = 0;
-            // 副路控制只有零字节命令。
+        // 先消费 IDR，再取预算。若读到激活请求，必须同时看到激活前提交的预算。
+        bool request = atomic_exchange(&s->request, false);
+        bool relay = atomic_load(&s->tcp_relay);
+        if (request || limited != relay) {
+            // 切换预算本身也提示一次关键帧。普通 PLI 保留原来的零字节。
+            uint8_t cmd = limited == relay ? 0 : relay ? CUBEE_LIVE_TCP : CUBEE_LIVE_NORMAL;
+            limited = relay;
             // 对端关闭时返回错误，避免 SIGPIPE 终止整个设备进程。
-            ssize_t n = send(s->fd, &zero, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+            ssize_t n = send(s->fd, &cmd, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
             if (n != 1) {
                 rc = n < 0 ? -errno : -EPIPE;
                 break;
@@ -211,6 +218,7 @@ int cubee_source_open(struct cubee_source **out, const struct cubee_frame **init
         atomic_init(&s->write, 0);
         atomic_init(&s->active, false);
         atomic_init(&s->request, false);
+        atomic_init(&s->tcp_relay, false);
         atomic_init(&s->stop, false);
         atomic_init(&s->error, 0);
         // pthread_create 直接返回错误号。
@@ -229,11 +237,20 @@ fail:
     return rc;
 }
 
+// 只有标准档 H.264 副路支持动态调整。其它规格的协议和码率不变。
+void cubee_source_tcp_relay(struct cubee_source *s, bool relay)
+{
+    if (s->width == 1280 && s->height == 720 && s->kind == CUBEE_FRAME_H264 &&
+        atomic_load(&s->tcp_relay) != relay)
+        atomic_store(&s->tcp_relay, relay);
+}
+
 // cubee_source_activate 结束预热并请求新的解码参考。
 // 先检查取流线程的错误，防止把已经断开的副路切入发布状态。
 int cubee_source_activate(struct cubee_source *s)
 {
-    if (!s || atomic_load(&s->active)) return -EINVAL;
+    // 同一工作者从早期预览过渡到房间双发时重新请求 IDR，不另启读取者。
+    if (!s) return -EINVAL;
     int rc = atomic_load(&s->error);
     if (rc) return rc;
     atomic_store(&s->request,true);
